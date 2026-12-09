@@ -20,6 +20,7 @@ export interface PlaylistInfo {
   description?: string
   creator?: string
   dirId?: number
+  owned?: boolean
 }
 
 export interface HomeRecommendationSong {

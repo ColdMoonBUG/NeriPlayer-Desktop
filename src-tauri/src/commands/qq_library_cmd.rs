@@ -93,7 +93,7 @@ fn playlist(row: &Value, owned: bool) -> Option<Value> {
     let dir_id = text(row, &["dirId", "dirid"]).parse::<u64>().unwrap_or(0);
     let mut id = text(row, &["tid", "disstid", "dissid", "id"]);
     if id.parse::<u64>().ok().filter(|id| *id > 0).is_none() {
-        if dir_id != FAVORITES_DIR {
+        if !owned || dir_id != FAVORITES_DIR {
             return None;
         }
         id = FAVORITES_ID.to_owned();
@@ -225,13 +225,12 @@ mod tests {
 
     #[test]
     fn qq_favorites_can_be_listed_without_a_public_id() {
-        for owned in [true, false] {
-            let row = json!({"dirid":"201", "tid":0, "dirName":"我喜欢"});
-            let favorite = playlist(&row, owned).unwrap();
-            assert_eq!(favorite["id"], FAVORITES_ID);
-            assert_eq!(favorite["dirId"], FAVORITES_DIR);
-            assert!(playlist(&json!({"dirId":1, "tid":0}), owned).is_none());
-        }
+        let row = json!({"dirid":"201", "tid":0, "dirName":"我喜欢"});
+        let favorite = playlist(&row, true).unwrap();
+        assert_eq!(favorite["id"], FAVORITES_ID);
+        assert_eq!(favorite["dirId"], FAVORITES_DIR);
+        assert!(playlist(&row, false).is_none());
+        assert!(playlist(&json!({"dirId":1, "tid":0}), true).is_none());
     }
 
     struct FavoritePages {

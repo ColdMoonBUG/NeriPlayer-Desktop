@@ -34,9 +34,11 @@ const PENDING_AUTH: CloudListStatus = { loading: true, error: null }
 
 // QQ 的 201 目录属于当前账号。即使普通歌单列表为空或刷新失败，也可以直接读取。
 function qqLibraryCards(playlists: PlaylistInfo[], loggedIn: boolean, likedTitle: string) {
-  const directories = playlists.filter(p => p.dirId === 201)
+  // 收藏别人的“我喜欢”也会带目录号 201，但必须用那个歌单自己的 ID 打开。
+  const isOwnFavorites = (p: PlaylistInfo) => p.dirId === 201 && (p.owned === true || p.id === 'favorites')
+  const directories = playlists.filter(isOwnFavorites)
   const favorite = directories.find(p => p.id !== 'favorites') ?? directories[0]
-  const cards = playlists.filter(p => p.dirId !== 201)
+  const cards = playlists.filter(p => !isOwnFavorites(p))
     .map(p => ({ ...p, webId: p.id }))
   if (loggedIn || favorite) {
     cards.unshift({
