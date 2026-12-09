@@ -1,7 +1,8 @@
 import { computed, onMounted, onUnmounted, watch, type Ref } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { searchMatches } from '@/modules/search/textMatcher'
 import { AUTH_CHANGED_EVENT, useAuthStore } from '@/stores/auth'
-import { useRecommendStore, type CloudListStatus } from '@/stores/recommend'
+import { useRecommendStore, type CloudListStatus, type PlaylistInfo } from '@/stores/recommend'
 import type { NeteaseCategory } from './useLibraryTabs'
 
 type CloudPlatform = 'netease' | 'bilibili' | 'youtube' | 'qq'
@@ -31,6 +32,21 @@ function isCloudPlatform(platform: string): platform is CloudPlatform {
 /// 登录态检查返回之前还不知道要不要拉，按加载中显示，不先闪一下「暂无」
 const PENDING_AUTH: CloudListStatus = { loading: true, error: null }
 
+// QQ 的 201 目录属于当前账号。即使普通歌单列表为空或刷新失败，也可以直接读取。
+function qqLibraryCards(playlists: PlaylistInfo[], loggedIn: boolean, likedTitle: string) {
+  const directories = playlists.filter(p => p.dirId === 201)
+  const favorite = directories.find(p => p.id !== 'favorites') ?? directories[0]
+  const cards = playlists.filter(p => p.dirId !== 201)
+    .map(p => ({ ...p, webId: p.id }))
+  if (loggedIn || favorite) {
+    cards.unshift({
+      ...favorite, coverUrl: favorite?.coverUrl ?? '', trackCount: favorite?.trackCount ?? 0,
+      id: 'favorites', name: favorite?.name || likedTitle, webId: favorite?.id ?? '',
+    })
+  }
+  return cards
+}
+
 /// 平台数据按需拉取
 ///
 /// 绝不能只在 onMounted 判一次登录态：登录状态是启动后异步拉回来的，
@@ -42,6 +58,7 @@ export function usePlatformPlaylistSync(options: PlatformPlaylistSyncOptions) {
   const { activeTab, neteaseCategory, query, reloadFavorites } = options
   const recommend = useRecommendStore()
   const auth = useAuthStore()
+  const { t } = useI18n()
 
   // 网易云用户歌单
   const neteasePlaylists = computed(() => recommend.userPlaylists['netease'] || [])
@@ -50,7 +67,9 @@ export function usePlatformPlaylistSync(options: PlatformPlaylistSyncOptions) {
   // YouTube Music 资料库歌单
   const youtubePlaylists = computed(() => recommend.userPlaylists['youtube'] || [])
   // QQ 音乐歌单
-  const qqPlaylists = computed(() => recommend.userPlaylists['qq'] || [])
+  const qqPlaylists = computed(() =>
+    qqLibraryCards(recommend.userPlaylists.qq || [], auth.qq.loggedIn, t('library.liked_songs')),
+  )
 
   const filteredNeteasePlaylists = computed(() =>
     neteasePlaylists.value.filter((npl) => searchMatches(query.value, npl.name)),

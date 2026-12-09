@@ -26,6 +26,18 @@ async function functions(file, names, context) {
 
 const { collectionWebUrl } = await plainModule('utils/collectionLinks.ts')
 assert.equal(collectionWebUrl('qq', 'playlist', '123456789012345678'), 'https://y.qq.com/n/ryqq/playlist/123456789012345678')
+assert.equal(collectionWebUrl('qq', 'playlist', 'favorites'), '', 'account-only favorites have no public link')
+const { qqLibraryCards } = await functions('components/library/usePlatformPlaylistSync.ts', ['qqLibraryCards'], {})
+assert.deepEqual(qqLibraryCards([], false, 'Liked Songs'), [])
+assert.equal(qqLibraryCards([], true, 'Liked Songs')[0].id, 'favorites')
+const qqCards = qqLibraryCards([
+  { id: 'favorites', dirId: 201 },
+  { id: '987654321012345678', dirId: 201, owned: false, name: '我喜欢' },
+  { id: '201', dirId: 1, name: '普通歌单' },
+], true, 'Liked Songs')
+assert.deepEqual(qqCards.map(p => [p.id, p.webId, p.name]), [
+  ['favorites', '987654321012345678', '我喜欢'], ['201', '201', '普通歌单'],
+])
 assert.equal(collectionWebUrl('youtube', 'album', 'MPREb_demo'), '', 'an album browseId is not a web playlistId')
 const bili = await plainModule('modules/library/biliPlaylistReference.ts')
 const routed = [], menus = [], played = []

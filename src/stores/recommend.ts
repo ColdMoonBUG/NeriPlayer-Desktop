@@ -19,6 +19,7 @@ export interface PlaylistInfo {
   trackCount: number
   description?: string
   creator?: string
+  dirId?: number
 }
 
 export interface HomeRecommendationSong {

@@ -7,6 +7,9 @@ use neri_common::error::{AppError, AppResult};
 use crate::state::AppState;
 use neri_platform::api::qq::client::qq_api_error;
 
+const FAVORITES_ID: &str = "favorites";
+const FAVORITES_DIR: u64 = 201;
+
 fn text(row: &Value, keys: &[&str]) -> String {
     keys.iter().find_map(|key| {
         let value = &row[*key];
@@ -70,7 +73,7 @@ async fn rows(api: &qqmusic_api::Client, credential: &Credential, operation: Acc
         if metadata.is_null() { metadata = data.clone(); }
         let keys: &[&str] = match operation {
             AccountRead::OwnedPlaylists => &["v_playlist", "playlist"],
-            AccountRead::CollectedPlaylists => &["v_list", "v_playlist", "list"],
+            AccountRead::CollectedPlaylists => &["v_list", "v_playlist", "playlist", "list"],
             _ => &["songlist", "tracks"],
         };
         let items = keys.iter().find_map(|key| data[*key].as_array())
@@ -87,14 +90,20 @@ async fn rows(api: &qqmusic_api::Client, credential: &Credential, operation: Acc
 }
 
 fn playlist(row: &Value, owned: bool) -> Option<Value> {
-    let id = text(row, &["tid", "disstid", "dissid", "id"]);
-    if id.parse::<u64>().ok().filter(|id| *id > 0).is_none() { return None; }
+    let dir_id = text(row, &["dirId", "dirid"]).parse::<u64>().unwrap_or(0);
+    let mut id = text(row, &["tid", "disstid", "dissid", "id"]);
+    if id.parse::<u64>().ok().filter(|id| *id > 0).is_none() {
+        if dir_id != FAVORITES_DIR {
+            return None;
+        }
+        id = FAVORITES_ID.to_owned();
+    }
     Some(json!({
         "id": id, "name": text(row, &["dirName", "dissname", "title", "name"]),
         "coverUrl": playlist_cover(row),
         "trackCount": text(row, &["songNum", "songnum", "song_cnt", "song_count", "trackCount"]).parse::<u64>().unwrap_or(0),
         "creator": text(row, &["nick", "nickname"]), "owned": owned,
-        "dirId": text(row, &["dirId", "dirid"]).parse::<u64>().unwrap_or(0),
+        "dirId": dir_id,
     }))
 }
 
@@ -130,25 +139,43 @@ fn track(row: &Value) -> Option<Value> {
 
 #[tauri::command]
 pub async fn get_qq_playlist(id: String, state: State<'_, AppState>) -> AppResult<Value> {
-    if id.parse::<u64>().ok().filter(|id| *id > 0).is_none() {
+    if id != FAVORITES_ID && !id.parse::<u64>().is_ok_and(|id| id > 0) {
         return Err(AppError::Api("Invalid QQ Music playlist ID".into()));
     }
     let credential = match credential(&state) {
         Ok(credential) => credential,
+        Err(error) if id == FAVORITES_ID => return Err(error),
         Err(_) => return public_playlist(&state.qq().api()?, &id).await,
     };
     let api = state.qq().with_credential(Some(credential.clone())).api()?;
-    // Directory IDs are trusted only when obtained from this account's listing.
-    let (owned, _) = match rows(&api, &credential, AccountRead::OwnedPlaylists).await {
-        Ok(result) => result,
-        Err(_) => return public_playlist(&api, &id).await,
+    account_playlist(&api, &credential, id).await
+}
+
+async fn account_playlist(
+    api: &qqmusic_api::Client,
+    credential: &Credential,
+    id: String,
+) -> AppResult<Value> {
+    let (operation, binding) = if id == FAVORITES_ID {
+        (AccountRead::FavoriteSongs, None)
+    } else {
+        // Bind numerical playlist IDs only against this account's own directory listing.
+        let (owned, _) = match rows(api, credential, AccountRead::OwnedPlaylists).await {
+            Ok(result) => result,
+            Err(_) => return public_playlist(api, &id).await,
+        };
+        let binding = owned
+            .iter()
+            .filter_map(|row| playlist(row, true))
+            .find(|row| row["id"] == id);
+        let operation = match binding.as_ref().and_then(|row| row["dirId"].as_u64()) {
+            Some(FAVORITES_DIR) => AccountRead::FavoriteSongs,
+            Some(dir_id) if dir_id > 0 => AccountRead::OwnedPlaylistTracks { tid: id, dir_id },
+            _ => AccountRead::PlaylistTracks { tid: id },
+        };
+        (operation, binding)
     };
-    let binding = owned.iter().filter_map(|row| playlist(row, true)).find(|row| row["id"] == id);
-    let operation = match binding.as_ref().and_then(|row| row["dirId"].as_u64()).filter(|dir| *dir > 0) {
-        Some(dir_id) => AccountRead::OwnedPlaylistTracks { tid: id.clone(), dir_id },
-        None => AccountRead::PlaylistTracks { tid: id },
-    };
-    let (songs, data) = rows(&api, &credential, operation).await?;
+    let (songs, data) = rows(api, credential, operation).await?;
     let info = data.get("dirinfo").or_else(|| data.pointer("/cdlist/0")).unwrap_or(&Value::Null);
     let mut seen = HashSet::new();
     let tracks: Vec<_> = songs.iter().filter_map(track).filter(|track| seen.insert(track["id"].as_str().unwrap_or_default().to_owned())).collect();
@@ -195,6 +222,84 @@ async fn public_playlist(api: &qqmusic_api::Client, id: &str) -> AppResult<Value
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qq_favorites_can_be_listed_without_a_public_id() {
+        for owned in [true, false] {
+            let row = json!({"dirid":"201", "tid":0, "dirName":"我喜欢"});
+            let favorite = playlist(&row, owned).unwrap();
+            assert_eq!(favorite["id"], FAVORITES_ID);
+            assert_eq!(favorite["dirId"], FAVORITES_DIR);
+            assert!(playlist(&json!({"dirId":1, "tid":0}), owned).is_none());
+        }
+    }
+
+    struct FavoritePages {
+        empty: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl qqmusic_api::ApiTransport for FavoritePages {
+        async fn execute(
+            &self,
+            request: qqmusic_api::TransportRequest,
+        ) -> qqmusic_api::Result<qqmusic_api::TransportResponse> {
+            let qqmusic_api::HttpBody::Json(body) = request.body else {
+                panic!("expected a JSON account read")
+            };
+            let params = &body["req"]["param"];
+            assert_eq!(body["req"]["method"], "CgiGetDiss");
+            assert_eq!(params["dirid"], FAVORITES_DIR);
+            assert_eq!(params["disstid"], 0);
+            assert_eq!(params["enc_host_uin"], "fixture-account");
+            let offset = params["song_begin"].as_u64().unwrap();
+            let songs = match (self.empty, offset) {
+                (true, 0) => json!([]),
+                (false, 0) => json!([{"mid":"first"}, {"mid":""}]),
+                (false, 2) => json!([{"mid":"first"}, {"musicData":{"songmid":"second"}}]),
+                _ => panic!("unexpected page offset {offset}"),
+            };
+            let data = json!({
+                "cdlist":[{"title":"我喜欢", "songlist":songs}],
+                "song_begin":offset, "total_song_num":if self.empty { 0 } else { 4 },
+            });
+            Ok(qqmusic_api::TransportResponse {
+                status: 200,
+                final_url: request.url,
+                headers: vec![],
+                body: serde_json::to_vec(&json!({"code":0, "req":{"code":0, "data":data}})).unwrap(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn qq_favorite_songs_reads_the_current_accounts_pages() {
+        let credential = Credential {
+            musicid: 123,
+            musickey: "fixture".into(),
+            encrypt_uin: "fixture-account".into(),
+            ..Default::default()
+        };
+        for empty in [true, false] {
+            let api = qqmusic_api::Client::new_with_transport(
+                None,
+                Some(qqmusic_api::Platform::Web),
+                std::sync::Arc::new(FavoritePages { empty }),
+            );
+            let detail = account_playlist(&api, &credential, FAVORITES_ID.to_owned())
+                .await
+                .unwrap();
+            assert_eq!(detail["name"], "我喜欢");
+            let ids: Vec<_> = detail["tracks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["id"].as_str().unwrap())
+                .collect();
+            assert_eq!(ids, if empty { vec![] } else { vec!["qq:first", "qq:second"] });
+        }
+    }
+
     #[test]
     fn qq_playlist_cover_accepts_provider_variants_and_skips_empty_fields() {
         for row in [

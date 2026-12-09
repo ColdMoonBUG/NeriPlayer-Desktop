@@ -892,7 +892,7 @@ onUnmounted(() => {
           :key="'qq-' + qpl.id"
           class="playlist-item"
           @click="router.push({ name: 'qq-playlist', params: { id: qpl.id } })"
-          @contextmenu="collectionMenuRef?.open($event, { route: { name: 'qq-playlist', params: { id: qpl.id } }, webUrl: collectionWebUrl('qq', 'playlist', qpl.id) })"
+          @contextmenu="collectionMenuRef?.open($event, { route: { name: 'qq-playlist', params: { id: qpl.id } }, webUrl: collectionWebUrl('qq', 'playlist', qpl.webId) })"
         >
           <div class="pl-icon qq" :class="{ 'has-cover': qpl.coverUrl && !isLibraryCoverFailed('qq', qpl.id, qpl.coverUrl) }">
             <img

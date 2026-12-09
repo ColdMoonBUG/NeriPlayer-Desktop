@@ -66,6 +66,15 @@ interface NeteaseDetailCache {
   tracks: TrackInfo[]
 }
 
+interface QqPlaylistDetail {
+  tracks: TrackInfo[]
+  name?: string
+  coverUrl?: string
+  creator?: string
+  description?: string
+  playCount?: number
+}
+
 function applyDetailCache(cache: NeteaseDetailCache) {
   playlistName.value = cache.playlistName
   coverUrl.value = cache.coverUrl
@@ -157,9 +166,10 @@ async function loadDetail() {
     isLoading.value = true
     error.value = null
     try {
-      const data = await invoke<any>('get_qq_playlist', { id: String(route.params.id) })
+      const data = await invoke<QqPlaylistDetail>('get_qq_playlist', { id: String(route.params.id) })
       if (request !== qqDetailRequest) return
       playlistName.value = data.name || (typeof route.query.name === 'string' ? route.query.name : '')
+        || (route.params.id === 'favorites' ? t('library.liked_songs') : '')
       coverUrl.value = data.coverUrl || (typeof route.query.cover === 'string' ? route.query.cover : '')
         || data.tracks?.find((track: TrackInfo) => track.coverUrl)?.coverUrl || ''
       tracks.value = data.tracks || []
@@ -167,8 +177,8 @@ async function loadDetail() {
       playCount.value = data.playCount || 0
       description.value = data.description || ''
       creator.value = data.creator || ''
-    } catch (e: any) {
-      if (request === qqDetailRequest) error.value = e?.toString() || t('player.load_failed')
+    } catch (e) {
+      if (request === qqDetailRequest) error.value = String(e ?? '') || t('player.load_failed')
     } finally {
       if (request === qqDetailRequest) isLoading.value = false
     }

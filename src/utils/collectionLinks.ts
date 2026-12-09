@@ -15,7 +15,7 @@ export function collectionWebUrl(platform: CollectionPlatform, kind: CollectionK
   if (!id) return ''
   switch (platform) {
     case 'qq':
-      return kind === 'playlist' ? `https://y.qq.com/n/ryqq/playlist/${id}` : ''
+      return kind === 'playlist' && /^\d+$/.test(id) ? `https://y.qq.com/n/ryqq/playlist/${id}` : ''
     case 'netease':
       return `https://music.163.com/${kind === 'artist' ? 'artist' : kind}?id=${id}`
     case 'bilibili':
