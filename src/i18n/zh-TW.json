@@ -1890,6 +1890,7 @@
     "local": "應用程式內",
     "global": "全域",
     "global_enable": "啟用全域快捷鍵",
+    "saved_while_disabled": "按鍵已儲存，開啟全域快捷鍵後生效。",
     "global_enable_desc": "視窗不在前景時也能控制播放；可能與其他程式的快捷鍵衝突",
     "record_hint": "點擊按鍵框後按下新的組合鍵，Esc 取消，Backspace 清除",
     "reset_all": "全部恢復預設",

@@ -104,6 +104,11 @@ function onRecordKeydown(event: KeyboardEvent) {
     }
   }
   assign(current.id, current.scope, combo)
+  if (current.scope === 'global' && !settings.globalShortcutsEnabled) {
+    toast.show(t('shortcuts.saved_while_disabled'), 'info', {
+      action: { label: t('shortcuts.global_enable'), handler: () => { settings.globalShortcutsEnabled = true } },
+    })
+  }
   stopRecording()
 }
 
@@ -130,7 +135,7 @@ onBeforeUnmount(stopRecording)
         <div class="setting-desc">{{ t('shortcuts.global_enable_desc') }}</div>
       </div>
       <label class="m3-switch">
-        <input v-model="settings.globalShortcutsEnabled" type="checkbox" />
+        <input v-model="settings.globalShortcutsEnabled" type="checkbox" :aria-label="t('shortcuts.global_enable')" />
         <span class="track"><span class="thumb"><span v-if="settings.globalShortcutsEnabled" class="material-symbols-rounded" style="font-size: 14px">check</span></span></span>
       </label>
     </div>

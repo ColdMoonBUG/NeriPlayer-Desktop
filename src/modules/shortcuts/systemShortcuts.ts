@@ -12,24 +12,36 @@ const log = createLogger('shortcuts')
 export const systemShortcutFailures = ref<ShortcutActionId[]>([])
 
 let generation = 0
+let pending = Promise.resolve()
 
-export async function applySystemShortcuts(
+// Wait for in-flight native registrations before clearing them on rebind or disable.
+function replaceShortcuts(registerLatest?: (current: number) => Promise<void>): Promise<void> {
+  if (!isTauri()) return Promise.resolve()
+  const current = ++generation
+  pending = pending.then(async () => {
+    if (current !== generation) return
+    try {
+      await unregisterAll()
+    } catch (error) {
+      log.warn('unregister global shortcuts failed:', error)
+    }
+    if (current !== generation) return
+    systemShortcutFailures.value = []
+    await registerLatest?.(current)
+  }).catch(error => log.warn('update global shortcuts failed:', error))
+  return pending
+}
+
+export function applySystemShortcuts(
   bindings: ShortcutBindings,
   enabled: boolean,
   actions: ShortcutActions,
 ): Promise<void> {
-  if (!isTauri()) return
-  const current = ++generation
-  try {
-    await unregisterAll()
-  } catch (error) {
-    log.warn('unregister global shortcuts failed:', error)
-  }
-  if (current !== generation) return
-  if (!enabled) {
-    systemShortcutFailures.value = []
-    return
-  }
+  if (!enabled) return clearSystemShortcuts()
+  return replaceShortcuts(current => registerBindings(bindings, actions, current))
+}
+
+async function registerBindings(bindings: ShortcutBindings, actions: ShortcutActions, current: number) {
   const failed: ShortcutActionId[] = []
   const taken = new Set<string>()
   for (const [id, combo] of Object.entries(effectiveShortcuts(bindings, 'global')) as [ShortcutActionId, string][]) {
@@ -43,7 +55,7 @@ export async function applySystemShortcuts(
     taken.add(accelerator)
     try {
       await register(accelerator, (event) => {
-        if (event.state === 'Pressed') runShortcutAction(id, actions)
+        if (current === generation && event.state === 'Pressed') runShortcutAction(id, actions)
       })
     } catch (error) {
       failed.push(id)
@@ -54,8 +66,6 @@ export async function applySystemShortcuts(
   systemShortcutFailures.value = failed
 }
 
-export async function clearSystemShortcuts(): Promise<void> {
-  generation++
-  if (!isTauri()) return
-  await unregisterAll().catch(() => {})
+export function clearSystemShortcuts(): Promise<void> {
+  return replaceShortcuts()
 }

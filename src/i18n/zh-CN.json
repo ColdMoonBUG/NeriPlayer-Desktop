@@ -1890,6 +1890,7 @@
     "local": "应用内",
     "global": "全局",
     "global_enable": "启用全局快捷键",
+    "saved_while_disabled": "键位已保存，开启全局快捷键后生效。",
     "global_enable_desc": "窗口不在前台时也能控制播放；可能与其它程序的热键冲突",
     "record_hint": "点击按键框后按下新的组合键，Esc 取消，Backspace 清除",
     "reset_all": "全部恢复默认",

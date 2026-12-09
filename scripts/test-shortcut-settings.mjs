@@ -58,7 +58,7 @@ function mount() {
     vue,
     'vue-i18n': { useI18n: () => ({ t: key => key }) },
     '@/stores/settings': { useSettingsStore: () => settings },
-    '@/stores/toast': { useToastStore: () => ({ show: message => notices.push(message) }) },
+    '@/stores/toast': { useToastStore: () => ({ show: (message, type, options) => notices.push({ message, type, options }) }) },
     '@/modules/shortcuts/bindings': bindings,
     '@/modules/shortcuts/recording': { shortcutRecording },
     '@/modules/shortcuts/systemShortcuts': { systemShortcutFailures: vue.ref([]) },
@@ -89,6 +89,20 @@ async function test(name, run) {
   try { await run(); console.log(`PASS ${name}`) }
   catch (error) { failed++; console.error(`FAIL ${name}: ${error.stack}`) }
 }
+
+await test('recording a disabled global shortcut offers to enable the saved binding', () => {
+  const r = mount()
+  try {
+    r.settings.globalShortcutsEnabled = false
+    r.state.startRecording('toggle_play', 'global')
+    r.press({ ctrlKey: true, altKey: true })
+    assert.equal(r.settings.shortcutBindings.global.toggle_play, 'Mod+Alt+Space')
+    assert.equal(r.settings.globalShortcutsEnabled, false)
+    assert.equal(r.notices.at(-1).message, 'shortcuts.saved_while_disabled')
+    r.notices.at(-1).options.action.handler()
+    assert.equal(r.settings.globalShortcutsEnabled, true)
+  } finally { r.stop() }
+})
 
 await test('Ctrl+Space normalizes to a supported global accelerator for standard and legacy key values', () => {
   for (const event of [{}, { key: 'Spacebar' }, { code: '' }]) {
@@ -158,6 +172,50 @@ await test('physical letter and digit shortcuts and reserved keys keep their exi
   assert.equal(bindings.comboFromEvent(keyboardEvent({ key: '!', code: 'Digit1', ctrlKey: true, shiftKey: true })), 'Mod+Shift+1')
   assert.equal(bindings.comboFromEvent(keyboardEvent({ key: 'Tab', code: 'Tab', ctrlKey: true })), null)
   assert.equal(bindings.comboFromEvent(keyboardEvent({ key: 'Escape', code: 'Escape' })), null)
+})
+
+await test('a late native registration cannot survive rebinding or trigger a disabled action', async () => {
+  const native = new Map()
+  let started, release
+  const firstStarted = new Promise(resolve => { started = resolve })
+  const firstCanFinish = new Promise(resolve => { release = resolve })
+  const dependencies = {
+    vue, './bindings': bindings,
+    '@tauri-apps/api/core': { isTauri: () => true },
+    '@/utils/logger': { createLogger: () => ({ warn() {} }) },
+    './globalShortcuts': { runShortcutAction: (id, actions) => actions.push(id) },
+    '@tauri-apps/plugin-global-shortcut': {
+      unregisterAll: async () => native.clear(),
+      async register(combo, callback) {
+        if (combo === 'CommandOrControl+Alt+P') {
+          started(callback)
+          await firstCanFinish
+        }
+        if (native.has(combo)) throw new Error('already registered')
+        native.set(combo, callback)
+      },
+    },
+  }
+  const runtime = {}
+  new Function('require', 'exports', compile(await read('../src/modules/shortcuts/systemShortcuts.ts')))(
+    name => dependencies[name], runtime,
+  )
+  const actions = []
+  const initial = runtime.applySystemShortcuts({ local: {}, global: {} }, true, actions)
+  const stale = await firstStarted
+  const rebind = runtime.applySystemShortcuts({ local: {}, global: { toggle_play: 'Mod+Alt+Space' } }, true, actions)
+  stale({ state: 'Pressed' })
+  release()
+  await Promise.all([initial, rebind])
+  assert.equal(native.has('CommandOrControl+Alt+P'), false)
+  const current = native.get('CommandOrControl+Alt+Space')
+  current({ state: 'Pressed' })
+  current({ state: 'Released' })
+  const clear = runtime.clearSystemShortcuts()
+  current({ state: 'Pressed' })
+  await clear
+  assert.deepEqual(actions, ['toggle_play'])
+  assert.equal(native.size, 0)
 })
 
 console.log(`Shortcut settings regressions: ${total - failed} passed, ${failed} failed`)

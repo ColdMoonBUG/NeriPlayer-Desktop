@@ -1890,6 +1890,7 @@
     "local": "In-app",
     "global": "Global",
     "global_enable": "Enable global shortcuts",
+    "saved_while_disabled": "Shortcut saved. Enable global shortcuts to use it.",
     "global_enable_desc": "Control playback while the window is in the background; may conflict with other apps",
     "record_hint": "Click a key box and press a new combination. Esc cancels, Backspace clears",
     "reset_all": "Reset all",
