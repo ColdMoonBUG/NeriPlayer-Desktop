@@ -2920,6 +2920,46 @@ fn spawn_flaky_range_server(body: Arc<Vec<u8>>, fail_first: usize) -> (String, S
     (format!("http://{}/audio.bin", addr), requests)
 }
 
+#[test]
+fn qq_startup_waits_for_the_contiguous_prefix_only() {
+    let mut inner = forbidden_test_inner("http://127.0.0.1:9/unused".into(), 2_000_000);
+    let config = Arc::get_mut(&mut inner).unwrap();
+    config.referer = neri_platform::api::qq::client::PLAYBACK_REFERER.into();
+    config.bitrate_bps = 40_000; // 320 kbps
+    let head_len = 64 * 1024;
+    config.cache.get_mut().unwrap().push(CachedSegment {
+        start: 0,
+        data: vec![1; head_len],
+    });
+    let plan = PrefetchPlan {
+        start: head_len as u64,
+        target_end: inner.total_len,
+    };
+    let (start, end, entry) = claim_prefetch_sequence_start(&inner, plan).unwrap();
+    assert_eq!(end + 1, 200_000, "first range should end at five seconds");
+    let source = RemoteAudioSource {
+        inner: inner.clone(),
+        pos: 0,
+        access_mode: RemoteAccessMode::StandardSeekable,
+        read_cancellation: None,
+    };
+    let (done, ready) = std::sync::mpsc::channel();
+    let reader = source.clone();
+    let worker = thread::spawn(move || done.send(reader.buffer_playback_start()).unwrap());
+    assert!(matches!(
+        ready.recv_timeout(Duration::from_millis(100)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
+    inner.cache.lock().unwrap().push(CachedSegment {
+        start,
+        data: vec![2; (end - start + 1) as usize],
+    });
+    release_prefetch_start(&inner, start, &entry);
+    ready.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+    worker.join().unwrap();
+    assert!(!source.is_fully_cached());
+}
+
 /// 回归：慢网超时/传输中断的需求读绝不 fatal——同一起点折半块大小重试，
 /// 直到成功；解码层只看到一次变慢的 read，而不是会话死亡
 #[test]

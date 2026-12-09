@@ -452,6 +452,11 @@ pub(super) fn prepare_session(
     // LongFormProgressive 源在 clone 前也要能选中该路径（prefers 已兼容），
     // 但最终以 decoder_source 上的状态为准，避免误走 format.seek。
     let decoder_source = source.decoder_source_for_position(start_position_ms, read_cancellation);
+    if clock.is_none() && start_position_ms == 0 {
+        if let AudioSource::Remote(reader, _) = &decoder_source {
+            reader.buffer_playback_start().map_err(|e| e.to_string())?;
+        }
+    }
     let use_byte_seek = start_position_ms > 0 && decoder_source.prefers_remote_virtual_body_seek();
     if start_position_ms > 0 {
         log::info!(

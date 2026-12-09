@@ -325,7 +325,24 @@ struct SeekIndexEntry {
     byte_offset: u64,
 }
 
+/// A warm QQ probe may contain only ~1.6s of 320 kbps MP3. Buffer about five
+/// seconds, with a bounded fallback when the length or duration is unknown.
+/// Other sources retain their own decoder/stream startup thresholds.
+pub fn startup_prefix_bytes(referer: &str, bytes_per_second: u64) -> u64 {
+    if referer == neri_platform::api::qq::client::PLAYBACK_REFERER {
+        bytes_per_second
+            .saturating_mul(5)
+            .clamp(192 * 1024, 1024 * 1024)
+    } else {
+        0
+    }
+}
+
 impl RemoteAudioInner {
+    fn startup_prefix_bytes(&self) -> u64 {
+        startup_prefix_bytes(&self.referer, self.bitrate_bps).min(self.total_len)
+    }
+
     fn throughput_bps(&self) -> u64 {
         self.throughput_ewma_bps.load(Ordering::Acquire)
     }

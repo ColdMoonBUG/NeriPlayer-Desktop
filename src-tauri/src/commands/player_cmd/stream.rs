@@ -1,6 +1,7 @@
 //! 取流请求头与下载：整段下载、临时文件与边下边播
 
 use super::*;
+use neri_platform::api::qq::client as qq;
 
 /// B 站音频流：bilivideo CDN 与 `*.mountaintoys.cn` 边缘节点（对齐 Android BiliStreamUrls）
 fn is_bili_stream_url(url: &str) -> bool {
@@ -21,8 +22,15 @@ pub(crate) fn playback_referer(url: &str) -> &'static str {
         "https://www.bilibili.com"
     } else if url.contains("youtube.com") || url.contains("googlevideo.com") {
         "https://music.youtube.com"
-    } else if url.contains("qqmusic.qq.com") || url.contains("y.qq.com") {
-        "https://y.qq.com"
+    } else if reqwest::Url::parse(url).is_ok_and(|url| {
+        url.host_str().is_some_and(|host| {
+            qq::is_playback_host(host)
+                || host == "y.qq.com"
+                || host.ends_with(".y.qq.com")
+                || host.ends_with(".qqmusic.qq.com")
+        })
+    }) {
+        qq::PLAYBACK_REFERER
     } else {
         "https://music.163.com"
     }
@@ -165,6 +173,7 @@ pub(super) async fn download_url_to_playback_cache(
 
 pub(super) async fn start_streaming_download(
     url: &str,
+    duration_hint_ms: u64,
     state: &State<'_, AppState>,
     tag: &'static str,
     request_generation: u64,
@@ -180,10 +189,11 @@ pub(super) async fn start_streaming_download(
         host,
         cache.is_some(),
     );
+    let referer = playback_referer(url);
     let request = state
         .http()
         .get(url)
-        .header("Referer", playback_referer(url))
+        .header("Referer", referer)
         .header("User-Agent", playback_user_agent(url))
         .send();
     tokio::pin!(request);
@@ -369,6 +379,27 @@ pub(super) async fn start_streaming_download(
         }
     });
 
+    let bytes_per_second = total_len
+        .unwrap_or(0)
+        .saturating_mul(1000)
+        .checked_div(duration_hint_ms)
+        .unwrap_or(0);
+    let target = STREAM_START_BUFFER_BYTES
+        .max(neri_playback::remote::startup_prefix_bytes(referer, bytes_per_second) as usize);
+    let wait_started = std::time::Instant::now();
+    let pending = buffer.clone();
+    let buffered = tokio::task::spawn_blocking(move || {
+        pending.wait_for_buffer(target, STREAM_START_TIMEOUT)
+    })
+    .await
+    .map_err(|e| AppError::Other(e.to_string()))
+    .and_then(|result| result.map_err(AppError::Audio))
+    .inspect_err(|_| buffer.abort())?;
+    log::info!(
+        target: tag,
+        "startup buffer ready generation={}, target_bytes={}, bytes={}, wait_ms={}",
+        request_generation, target, buffered, wait_started.elapsed().as_millis(),
+    );
     Ok(buffer)
 }
 
@@ -380,13 +411,4 @@ async fn wait_for_playback_superseded(generation: &AtomicU64, expected: u64) {
 
 pub(super) fn stream_length_matches(expected: Option<u64>, downloaded: u64) -> bool {
     expected.is_none_or(|expected| expected == downloaded)
-}
-
-pub(super) async fn wait_for_stream_start(buffer: GrowingAudioBuffer) -> AppResult<usize> {
-    tokio::task::spawn_blocking(move || {
-        buffer.wait_for_buffer(STREAM_START_BUFFER_BYTES, STREAM_START_TIMEOUT)
-    })
-    .await
-    .map_err(|e| AppError::Other(e.to_string()))?
-    .map_err(AppError::Audio)
 }

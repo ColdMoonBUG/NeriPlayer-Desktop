@@ -3,6 +3,24 @@
 use super::*;
 
 impl RemoteAudioSource {
+    pub(crate) fn buffer_playback_start(&self) -> io::Result<()> {
+        let target = self.inner.startup_prefix_bytes();
+        if target == 0 {
+            return Ok(());
+        }
+        let mut end = contiguous_cached_end(&self.inner, 0);
+        while end < target {
+            // Shares any in-flight fetch, including the remainder of a cold probe.
+            self.fetch_physical_range(end, (target - end) as usize)?;
+            let next = contiguous_cached_end(&self.inner, end);
+            if next <= end {
+                return Err(io::Error::other("remote startup buffer made no progress"));
+            }
+            end = next;
+        }
+        Ok(())
+    }
+
     /// 正在使用的磁盘缓存条目（未开缓存时为 None）
     pub fn cache_entry_id(&self) -> Option<String> {
         self.inner

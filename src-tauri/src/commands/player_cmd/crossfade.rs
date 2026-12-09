@@ -256,33 +256,13 @@ async fn crossfade_url_streaming_fallback(
     ensure_playback_request(state, request_generation)?;
     let buffer = start_streaming_download(
         url,
+        duration_hint_ms,
         state,
         "crossfade_url_streaming",
         request_generation,
         cache,
     )
     .await?;
-    let buffer_wait_started = std::time::Instant::now();
-    log::info!(
-        target: "crossfade_url_streaming",
-        "startup buffer wait generation={}, target_bytes={}",
-        request_generation,
-        STREAM_START_BUFFER_BYTES,
-    );
-    let buffered = match wait_for_stream_start(buffer.clone()).await {
-        Ok(buffered) => buffered,
-        Err(err) => {
-            buffer.abort();
-            return Err(err);
-        }
-    };
-    log::info!(
-        target: "crossfade_url_streaming",
-        "startup buffer ready generation={}, bytes={}, wait_ms={}",
-        request_generation,
-        buffered,
-        buffer_wait_started.elapsed().as_millis(),
-    );
 
     let reader = buffer.reader();
     if let Err(err) = ensure_playback_request(state, request_generation) {

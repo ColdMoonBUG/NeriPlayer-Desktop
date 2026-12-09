@@ -209,6 +209,12 @@ pub fn qq_api_error(operation: &str, error: &qqmusic_api::QmError) -> AppError {
     AppError::Api(format!("QQ Music {operation} failed ({reason})"))
 }
 
+pub const PLAYBACK_REFERER: &str = "https://y.qq.com";
+
+pub fn is_playback_host(host: &str) -> bool {
+    host.ends_with(".stream.qqmusic.qq.com") || host.ends_with(".music.tc.qq.com")
+}
+
 fn normalize_playback_url(purl: &str) -> AppResult<String> {
     let raw = if purl.starts_with("https://") || purl.starts_with("http://") {
         purl.replacen("http://", "https://", 1)
@@ -224,9 +230,7 @@ fn normalize_playback_url(purl: &str) -> AppResult<String> {
         || url.port_or_known_default() != Some(443)
         || !url.username().is_empty()
         || url.password().is_some()
-        || !url.host_str().is_some_and(|host| {
-            host.ends_with(".stream.qqmusic.qq.com") || host.ends_with(".music.tc.qq.com")
-        })
+        || !url.host_str().is_some_and(is_playback_host)
     {
         return Err(AppError::Api("QQ Music playback host rejected".into()));
     }

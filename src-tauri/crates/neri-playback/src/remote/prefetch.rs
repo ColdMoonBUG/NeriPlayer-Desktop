@@ -138,19 +138,31 @@ fn current_prefetch_block_bytes(inner: &RemoteAudioInner) -> u64 {
 }
 
 /// 预取块长度：夹到窗口/文件边界
-fn prefetch_block_len(block: u64, start: u64, limit: u64) -> u64 {
+fn prefetch_block_len(block: u64, start: u64, limit: u64, startup_end: u64) -> u64 {
+    // A range is published only when its entire body arrives. Let the startup
+    // prefix finish independently of the larger ranges further ahead.
+    let limit = if start < startup_end {
+        limit.min(startup_end)
+    } else {
+        limit
+    };
     block.min(limit.saturating_sub(start))
 }
 
 /// 从共享游标领取下一块 [start, end]。块大小逐次按最新吞吐估计计算，
 /// CAS 推进游标保证变长块之间无空洞、无重叠
-fn take_prefetch_block(cursor: &AtomicU64, limit: u64, block: u64) -> Option<(u64, u64)> {
+fn take_prefetch_block(
+    cursor: &AtomicU64,
+    limit: u64,
+    block: u64,
+    startup_end: u64,
+) -> Option<(u64, u64)> {
     loop {
         let start = cursor.load(Ordering::Acquire);
         if start >= limit {
             return None;
         }
-        let len = prefetch_block_len(block, start, limit);
+        let len = prefetch_block_len(block, start, limit, startup_end);
         if len == 0 {
             return None;
         }
@@ -175,6 +187,7 @@ async fn prefetch_lane(
     preclaimed: Option<(u64, u64, Arc<InflightFetch>)>,
 ) {
     let limit = plan.target_end.min(inner.total_len);
+    let startup_end = inner.startup_prefix_bytes();
     let mut pending = preclaimed;
     loop {
         let lane_cancelled = || {
@@ -195,7 +208,8 @@ async fn prefetch_lane(
                 }
                 // 每块领取时都按最新吞吐估计选块：慢网自动缩小、快网恢复大块
                 let block = current_prefetch_block_bytes(&inner);
-                let Some((start, end)) = take_prefetch_block(&cursor, limit, block) else {
+                let Some((start, end)) = take_prefetch_block(&cursor, limit, block, startup_end)
+                else {
                     break;
                 };
                 match claim_prefetch_start(&inner, start, end) {
@@ -277,7 +291,7 @@ pub(super) fn claim_prefetch_sequence_start(
         return None;
     }
     let block = current_prefetch_block_bytes(inner);
-    let end = start + prefetch_block_len(block, start, limit) - 1;
+    let end = start + prefetch_block_len(block, start, limit, inner.startup_prefix_bytes()) - 1;
     claim_prefetch_start(inner, start, end).map(|entry| (start, end, entry))
 }
 

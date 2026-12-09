@@ -756,30 +756,15 @@ async fn play_url_streaming_fallback(
         return Ok(if dur > 0 { dur } else { duration_hint_ms });
     }
 
-    let buffer =
-        start_streaming_download(url, state, "play_url_streaming", request_generation, cache)
-            .await?;
-    let buffer_wait_started = std::time::Instant::now();
-    log::info!(
-        target: "play_url_streaming",
-        "startup buffer wait generation={}, target_bytes={}",
+    let buffer = start_streaming_download(
+        url,
+        duration_hint_ms,
+        state,
+        "play_url_streaming",
         request_generation,
-        STREAM_START_BUFFER_BYTES,
-    );
-    let buffered = match wait_for_stream_start(buffer.clone()).await {
-        Ok(buffered) => buffered,
-        Err(err) => {
-            buffer.abort();
-            return Err(err);
-        }
-    };
-    log::info!(
-        target: "play_url_streaming",
-        "startup buffer ready generation={}, bytes={}, wait_ms={}",
-        request_generation,
-        buffered,
-        buffer_wait_started.elapsed().as_millis(),
-    );
+        cache,
+    )
+    .await?;
 
     let reader = buffer.reader();
     if let Err(err) = ensure_playback_request(state, request_generation) {

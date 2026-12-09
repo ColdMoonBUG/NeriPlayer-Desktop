@@ -26,6 +26,14 @@ fn balance_is_rounded_to_hundredths_and_rejects_non_finite_values() {
 }
 
 #[test]
+fn qq_stream_cdns_get_the_qq_referer() {
+    for host in ["dl.stream.qqmusic.qq.com", "ws.music.tc.qq.com"] {
+        assert_eq!(playback_referer(&format!("https://{host}/audio.mp3")), "https://y.qq.com");
+    }
+    assert_eq!(playback_referer("https://music.163.com/a?name=dl.stream.qqmusic.qq.com"), "https://music.163.com");
+}
+
+#[test]
 fn bilibili_edge_hosts_get_the_bilibili_referer() {
     for url in [
         "https://b-demo.edge.mountaintoys.cn/upgcxcode/demo.m4s",
