@@ -22,6 +22,7 @@ import CollectionContextMenu from '@/components/CollectionContextMenu.vue'
 import { collectionWebUrl, type CollectionMenuTarget } from '@/utils/collectionLinks'
 import { formatTrackDuration as formatDuration } from '@/utils/timeFormat'
 import { biliCreatorStats } from '@/modules/search/creatorMeta'
+import { isExplorePlatform, useExploreRouteSync } from '@/composables/useExploreRouteSync'
 
 const router = useRouter()
 const route = useRoute()
@@ -41,11 +42,10 @@ const isFocused = ref(false)
 // 平台 Tab
 // 「链接」页对齐 Android LINK_RECOGNITION：粘贴分享链接直接识别出歌曲、歌单或歌手
 type PlatformTab = 'netease' | 'qq' | 'bilibili' | 'youtube' | 'link'
-const PLATFORM_KEYS: PlatformTab[] = ['netease', 'qq', 'bilibili', 'youtube', 'link']
 // 国际化开启时 YouTube Music 为高优先级来源: tab 提前且作为默认平台
 const ytmFirst = settings.internationalizationEnabled
-const initialPlatform = PLATFORM_KEYS.includes(String(route.query.platform) as PlatformTab)
-  ? String(route.query.platform) as PlatformTab
+const initialPlatform: PlatformTab = isExplorePlatform(route.query.platform)
+  ? route.query.platform
   : (ytmFirst ? 'youtube' : 'netease')
 const activeTab = ref<PlatformTab>(initialPlatform)
 
@@ -244,6 +244,10 @@ const isSearching = computed(() => !!searchQuery.value.trim())
 
 let searchTimer: ReturnType<typeof setTimeout> | null = null
 function runSearch() {
+  if (searchTimer) {
+    clearTimeout(searchTimer)
+    searchTimer = null
+  }
   void searchStore.search(activeTab.value, activeKind.value, searchQuery.value)
 }
 watch(searchQuery, (q) => {
@@ -255,13 +259,6 @@ watch(searchQuery, (q) => {
 watch(activeKind, () => {
   if (searchQuery.value.trim()) runSearch()
 })
-
-// 页面被 KeepAlive 缓存：离开探索页时 route.query 属于别的页面，不能据此清空搜索
-watch(() => route.query.q, (q) => {
-  if (route.name !== 'explore') return
-  const value = typeof q === 'string' ? q.trim() : ''
-  if (searchQuery.value !== value) searchQuery.value = value
-}, { immediate: true })
 
 function retrySearch() {
   if (searchQuery.value.trim()) runSearch()
@@ -371,19 +368,6 @@ function searchFromHistory(keyword: string) {
 }
 
 
-watch(() => route.query.platform, (platform) => {
-  if (route.name !== 'explore') return
-  if (typeof platform === 'string' && PLATFORM_KEYS.includes(platform as PlatformTab)) {
-    activeTab.value = platform as PlatformTab
-  }
-})
-
-// 播放页「找不到这位创作者」时带 kind=creators/artists 跳来，直接落在对应分类
-watch(() => route.query.kind, (kind) => {
-  if (route.name !== 'explore' || typeof kind !== 'string' || activeTab.value === 'link') return
-  if (EXPLORE_KINDS[activeTab.value].includes(kind as ExploreKind)) selectKind(kind as ExploreKind)
-}, { immediate: true })
-
 // 切换平台 Tab 时，如果有搜索关键词则重新搜索
 watch(activeTab, (tab) => {
   if (searchQuery.value.trim()) {
@@ -396,6 +380,15 @@ watch(activeTab, (tab) => {
     void loadDiscoveryShelves('youtube')
     void loadYoutubeHomeFeedIfAvailable()
   }
+})
+
+useExploreRouteSync({
+  route,
+  router,
+  searchQuery,
+  activeTab,
+  activeKind,
+  selectKind,
 })
 
 // 工具函数
