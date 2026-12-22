@@ -13,7 +13,6 @@
   <a href="https://github.com/cwuom/NeriPlayer-Desktop/releases">
     <img alt="Release" src="https://img.shields.io/github/v/release/cwuom/NeriPlayer-Desktop?include_prereleases&label=Release" />
   </a>
-  <img alt="Preview" src="https://img.shields.io/badge/status-preview-orange" />
   <img alt="Platforms" src="https://img.shields.io/badge/Windows%20%7C%20macOS%20%7C%20Linux-desktop-4C8BF5" />
   <a href="https://github.com/cwuom/NeriPlayer-Desktop/actions/workflows/build.yml">
     <img alt="CI" src="https://github.com/cwuom/NeriPlayer-Desktop/actions/workflows/build.yml/badge.svg" />
@@ -39,13 +38,12 @@ Development focuses on multi-source discovery, native playback, local control, a
 
 <p>
 This repository is a downstream fork of
-<a href="https://github.com/cwuom/NeriPlayer-Desktop">cwuom/NeriPlayer-Desktop</a>, adding playback
-reliability work, QQ Music integration, and local-experience changes. Upstream commits and
-attribution are preserved in full, and upstream refactors continue to be merged in.
+<a href="https://github.com/cwuom/NeriPlayer-Desktop">cwuom/NeriPlayer-Desktop</a>, adding QQ Music
+integration and local-experience changes. Upstream commits and attribution are preserved in full,
+and upstream refactors continue to be merged in.
 </p>
 
 <strong>🚧 Work in progress / 开发中</strong>
-
 </div>
 
 > [!WARNING]
@@ -60,16 +58,13 @@ attribution are preserved in full, and upstream refactors continue to be merged 
 > [!NOTE]
 > NeriPlayer Desktop does not provide a public cloud music library or media distribution service.
 > Online features depend on third-party APIs, connectivity, accounts, and content permissions. Membership and other restricted content remain subject to the source platform's rules.
-> This is still a Preview release. Back up important playlists and configuration before updating or migrating.
-> The packaging metadata version `1.0.0` does not indicate a stable release. Refer to the relevant build and release notes for changes.
+> Back up important playlists and configuration before updating or migrating, and refer to the release notes of each build for changes.
 
 ---
 
 > [!CAUTION]
-> **The Linux build is a test environment**: rendering depends on WebKitGTK, so it can be unstable, noticeably slower than Windows / macOS, and page switches may flash.
->
 > **Photosensitive epilepsy notice (every Linux build)**: on this environment the player's dynamic background (a WebGL shader) **flickers** when the background or page changes, and no setting can remove it, so it is turned off on the first run together with a notice.
-> If you or someone near you has photosensitive epilepsy, or is sensitive to flashing, do **not** enable it by hand (**Settings → Motion → Dynamic Background**; enabling it shows a severe warning again). The cover-blur background is an alternative.
+> If you or someone near you has photosensitive epilepsy, or is sensitive to flashing, do **not** enable it by hand (**Settings → Now Playing → Dynamic Background**; enabling it shows a severe warning again). The cover-blur background is an alternative.
 > Other platform builds are not affected.
 
 ---
@@ -117,7 +112,7 @@ The current scope:
 - **An audio pipeline independent of the WebView**:
   built-in Symphonia handles common formats, while bundled FFmpeg libraries extend decoding and demuxing.
   Choose an output device, adjust speed and pitch independently, normalize loudness, and use fades or crossfades.
-  On Windows, WASAPI exclusive output is available and falls back to shared mode when the device refuses it.
+  On Windows, WASAPI exclusive output plays each track at its own sample rate and falls back to shared mode when the device refuses it.
 - **Simple controls backed by native DSP**:
   29 built-in presets, a 10-band graphic equalizer, parametric EQ, AutoEQ import, tone and spatial processing,
   compression, limiting, and speaker optimization, with effects remembered per output device.
@@ -125,12 +120,13 @@ The current scope:
 - **Rich word-synced lyrics**:
   AMLL provides word highlighting, translations, and phonetics, with automatic multi-source retrieval,
   manual matching, editing, and offset adjustment. Now Playing includes a cover-colored WebGL fluid background and audio response.
+  Click the cover for a full-size view with touchpad pinch-to-zoom, two-finger panning, and mouse wheel zoom.
 - **A manageable local library**:
   multiple indexed folders, file monitoring and incremental scans, playback from filtered lists,
   playlists and artist grouping, tag editing, and download management work together.
   Removing a library folder does not delete its audio files.
 - **Sync that preserves edits and deletions**:
-  GitHub/WebDAV use three-way merges and V4 chunked archives, retaining deletion and clearing records
+  GitHub/WebDAV use three-way merges and V5 chunked archives, retaining deletion and clearing records
   for playlist membership, recent plays, stats, and skip ranges rather than replacing the whole library with the last write.
 - **Everyday desktop controls**:
   independent desktop lyrics, the system tray, close-to-tray behavior, media keys, system media sessions,
@@ -150,7 +146,7 @@ The current scope:
 
    | Platform | Architecture | Release package | Requirements |
    | --- | --- | --- | --- |
-   | Windows | x64 | `.msi` / NSIS `.exe` | WebView2 runtime required |
+   | Windows | x64 | Installer `*-setup.exe` | 64-bit Windows 10 or later; the installer adds the WebView2 runtime if it is missing |
    | macOS | Apple Silicon / arm64 | `*-adhoc.dmg` | Release build minimum configured as macOS 11.0 |
    | macOS | Intel / x64 | `*-adhoc.dmg` | Release build minimum configured as macOS 10.15 |
    | Linux | x64 | `.deb` / `.rpm` / `.AppImage.tar.gz` | Compatible graphical environment and system libraries required |
@@ -158,6 +154,8 @@ The current scope:
 3. Releases include `SHA256SUMS.txt`, macOS installation notes, and source/build scripts for the bundled FFmpeg libraries
 4. Sign in to NetEase, Bilibili, or YouTube in Settings as needed, or start by importing local music
 5. Adjust the output device, playback quality, download directory, lyrics, and shortcuts; configure sync separately if needed
+
+If NeriPlayer shows no window on Windows, or the window stays blank or black, see [Windows startup and graphics compatibility](#windows-startup-and-graphics-compatibility).
 
 Windows installers are currently unsigned. macOS packages use ad-hoc signing and are not notarized by Apple.
 Read the included `macOS-install.txt` first; for system security prompts, see
@@ -208,14 +206,27 @@ A plain `pnpm tauri build` does not automatically download or bundle FFmpeg shar
 
 ## Key Features
 
-- **Home and Explore**: recent plays, frequently opened playlists, recommendations by section,
-  NetEase/Bilibili/YouTube Music search, and search history that can be cleared or turned off.
+- **Home and Explore**: Private Radio and the daily mix sit on top, Continue listening keeps the playlists you
+  opened last on any platform, and songs and playlists gain columns
+  as the window widens, with hover actions, context menus, and arrow keys. Home sections can be dragged
+  into any order or hidden (from the top right of Home, or Settings → Home & content). NetEase/Bilibili/YouTube
+  Music search, and search history that can be cleared or turned off.
   International mode supports YouTube Music home shelves for signed-in accounts.
+- **Sidebar**: all your local playlists stay one click away. Drag the right edge to resize it,
+  double-click to reset, or collapse it to icons.
+- **NetEase recommendations and Private Radio**: with a NetEase login the home page lists the daily
+  recommendations; "More" shows the reasons and past days. The Private Radio card on Home keeps playing the
+  strategy, scene, mood, genre, or language you pick and refills the queue before it runs out; it can also be switched or stopped
+  from the now playing menu. Personal Radar, charts, and playlist sections open their full lists from "More".
 - **Library and artists**: local playlists, favorite playlists and artists, downloads,
   NetEase playlists/albums, Bilibili favorites, and YouTube Music playlists;
   category search, load-more lists, multi-selection, drag-and-drop, and context menus.
 - **Queue and resume**: shuffle, repeat, reordering, saved playback progress, and long-form resume.
   Shuffle shows the actual playback order; switch to the original order to drag tracks into place.
+- **Heartbeat mode**: with a NetEase login the shuffle button gains a heartbeat step that queues NetEase's
+  official recommendations after the current song, refills before they run out, and restores the original
+  queue when turned off. Songs and artists can be marked as disliked, and disliked artists are shared with
+  the Android app through cloud sync; unavailable in Listen Together rooms.
 - **Native audio and effects**: output devices, channel balance, 0.1x–4x speed, 0.25x–2x independent pitch,
   vinyl mode, loudness normalization, graphic/parametric EQ, AutoEQ, tone and spatial processing,
   user presets, and per-device memory.
@@ -242,8 +253,11 @@ A plain `pnpm tauri build` does not automatically download or bundle FFmpeg shar
   Sort ascending or descending by default order, file modification time, title, artist, album, or duration.
   Sorting preferences are saved, and Play all and Play selected follow the displayed order.
 - **Library interactions**: single-click playback by default, with double-click playback available
-  in Settings → Playback Settings → Double-click to play tracks.
+  in Settings → Playback → Double-click to play tracks.
   The current track keeps its full-row highlight and outline while paused.
+  Drag or use the arrows in Settings → Home & content → Library Tab Order to reorder the tabs at the top
+  of the library. After launch the library opens on the first tab; a tab you switch to stays
+  selected until you restart.
 - **Download management**: individual and batch downloads, 1–8 concurrent tasks (default 6),
   separate quality settings, directories and filename templates, cancellation, retry, redownload,
   file location, and startup recovery.
@@ -258,13 +272,28 @@ A plain `pnpm tauri build` does not automatically download or bundle FFmpeg shar
   or sync multiple skip ranges identified by `bvid + cid`. Automatic skipping pauses during Listen Together.
 - **Backups and stats**: playlist JSON import/export, full configuration import/export, recent-play management,
   play counts and listening time, and GitHub/WebDAV metadata sync.
+- **Music mood** combines NetEase labels, on-device audio analysis and available lyrics in Chinese, English, Japanese and Korean.
+  When lyrics are missing, the title without bracketed notes provides a weak clue.
+  Listening stats show the mood distribution, genre tags, and the most played songs of each mood.
+  You can switch to on-device analysis only or turn it off. Results stay on the device, and each device recognizes songs itself.
 - **Listen Together**: create/join rooms, invitations, playback and queue sync, member controls,
   reconnection, repeat/shuffle modes, custom servers, and configurable session playback URL sharing.
+  LAN Listen Together works without a server: it interoperates with Android (protocol v9),
+  discovers nearby rooms, relays audio from the host, starts everyone at the same clock-aligned
+  moment once all members are ready, and shares the queue, cover art, and volume.
 - **Appearance and languages**: Simplified Chinese, Traditional Chinese, English, and Japanese;
   light/dark themes, cover colors, custom/fluid backgrounds, interface/lyric fonts,
-  interface scaling, and settings search.
+  interface scaling, nine selectable app icons, and settings search.
 - **Desktop integration and diagnostics**: tray, close to tray, single instance, system media sessions,
   media keys, in-app/global shortcuts, macOS menu bar lyrics, recent logs, and diagnostic reports.
+
+Under **Settings → General → Startup & window**, enable **Minimize to Tray on Close** to use
+**Lightweight Mode**. This option is off by default. When enabled, closing to the tray unloads
+the main WebView while music continues playing. Track changes and tray controls can briefly
+reload the interface in the background. Reopening the window restores the previous page and
+playback position. Desktop lyrics, Listen Together, sleep timers, and downloads keep the interface
+loaded while they need it.
+[View the Lightweight Mode settings (Chinese)](docs/lightweight-mode.png)
 
 ### Default shortcuts
 
@@ -331,7 +360,7 @@ check live performances, covers, and edited versions manually.
 
 ### Local data and security
 
-- `neri_user_data.db` stores playlists, favorites, history, the queue, stats, download records,
+- `neri_user_data.db` stores playlists, favorites, history, the queue, stats, music moods, download records,
   sync metadata, and detail/lyric caches.
 - Library folders and the file index are stored separately in `local-library.json`;
   settings and credentials also have separate storage.
@@ -404,17 +433,19 @@ Current sync targets:
 
 ### Technical details
 
-- **V4 archives**: current writes use a ProtoBuf manifest and Zstd chunks.
+- **V5 archives**: writes use a ProtoBuf manifest and Zstd chunks.
   The filename remains `neriplayer-sync-v3.manifest`; it does not indicate the protocol version.
+  Each lyric text is stored once per archive, and later syncs upload only changed records and new lyrics.
 - **Merge policy**: three-way merging, causal membership records, and deletion markers handle conflicts
   rather than replacing the whole library with the last write.
 - **Conditional publication**: reads use a fixed commit, and publication checks the branch head.
   Branch conflicts are reported or trigger a new merge rather than force-overwriting another device's commit.
   The GitHub service must support the relevant GraphQL publication endpoints.
-- **Legacy formats**: reads support legacy JSON, GZIP, historical Base64, and V3 archives.
+- **Legacy formats**: reads support legacy JSON, GZIP, historical Base64, and V3 and V4 archives.
   Corrupt current manifests or unknown versions fail explicitly rather than silently loading an old snapshot.
-- **Cross-device upgrades**: every participating client should support V4.
-  Older clients that keep reading/writing legacy files cannot automatically converge with V4 archives.
+- **Cross-device upgrades**: older clients cannot read V5. While the remote is still in an older format,
+  a dialog asks you to confirm that every device has been updated. Sync continues only after that
+  and rewrites the whole remote as V5; nothing is merged or uploaded before you confirm.
   Update every client and keep backups before migration.
 - **Security boundary**: remote archives are not end-to-end encrypted.
   Audio, downloaded files, platform cookies, and playback tokens are not uploaded.
@@ -436,7 +467,7 @@ Current sync targets:
 
 ## WebDAV Sync
 
-WebDAV uses the same sync targets, V4 archives, and merge rules as GitHub.
+WebDAV uses the same sync targets, V5 archives, and merge rules as GitHub.
 
 1. Select WebDAV in Settings → Backup & Sync and enter the remote URL, username, and password
 2. Test read/write access; HTTPS is recommended
@@ -472,8 +503,9 @@ They have no fixed schedule.
 - [x] AMLL word-synced lyrics, manual multi-source matching, and independent desktop lyrics
 - [x] Multi-folder local libraries, incremental scans, artist management, and tag editing
 - [x] SQLite user data and legacy storage migration
-- [x] GitHub/WebDAV V4 archives, three-way merging, and Android protocol vectors
+- [x] GitHub/WebDAV V5 archives, three-way merging, and Android protocol vectors
 - [x] Listen Together rooms, queues, and playback mode sync
+- [x] LAN Listen Together (interoperable with Android)
 - [x] NetEase/Bilibili comment browsing and signed-in interactions
 - [x] Bilibili parts, download management, and skip ranges
 - [x] Tray, media sessions, global shortcuts, and a multilingual interface
@@ -486,6 +518,8 @@ They have no fixed schedule.
 2. Click the **version number seven times** in Settings to enable developer mode, then open Debug for recent logs, crash reports, or diagnostic report export
 3. For persistent logs, enable file logging in Settings and restart the app before reproducing the issue. The file logging switch takes effect after restart; log-level changes apply immediately
 4. Open [Issues](https://github.com/cwuom/NeriPlayer-Desktop/issues) and use the appropriate template
+5. If the app will not open on Windows, Settings is out of reach: attach the crash reports in `%APPDATA%\NeriPlayer\logs\crashes`
+   and `%APPDATA%\moe.ouom.neriplayer.desktop\startup-guard.json` (see [Windows startup and graphics compatibility](#windows-startup-and-graphics-compatibility))
 
 For playback or lyric issues, include the platform, recording version, and actions taken.
 For interoperability issues, include desktop, Android, and server versions.
@@ -505,7 +539,7 @@ do not attach full configuration exports or databases.
 
 ### Limitations
 
-- **Preview and updates**: there is no in-app automatic updater. Install the relevant Release manually.
+- **Updates**: there is no in-app automatic updater. Install the relevant Release manually.
 - **Decoding and audio devices**: format support depends on built-in and loaded FFmpeg decoders;
   output and media-key behavior also depend on the OS and device.
 - **Download recovery**: unfinished tasks download again without byte-range resume.
@@ -516,16 +550,74 @@ do not attach full configuration exports or databases.
   macOS. Wayland sessions have no standard bitmap clipboard protocol, so the copy may fail there; save the
   PNG file instead.
 - **System integration**: tray behavior, click-through, global shortcuts, and media sessions depend on the OS and desktop environment.
-  Shortcuts may conflict with other applications.
-- **Linux rendering**: the Linux build is a test environment and rendering depends on WebKitGTK; proprietary NVIDIA drivers additionally enable compatibility handling and reduced full-page transitions.
+  Shortcuts may conflict with other applications. On Linux desktops without a tray (GNOME without an extension, tiling
+  compositors without a bar), closing the window quits the app.
+- **Linux rendering**: the interface is rendered by the system's WebKitGTK, so smoothness depends on its version and the graphics driver and is usually below Windows / macOS; proprietary NVIDIA drivers additionally enable compatibility handling and reduced full-page transitions.
+  WebKitGTK caps the interface at 60 fps; on high refresh rate displays, Settings → Performance & diagnostics → High refresh rate tries to lift the cap (experimental and dependent on the driver and WebKitGTK version, applied on restart; GPU usage and power draw rise with the refresh rate).
   Since WebKitGTK 2.54 replaced its compositor, the dynamic background and page switches flicker intermittently (upstream WebKit bug 327524, unfixed in 2.54.x).
   On 2.54.x the app falls back to the previous compositor by default (`WEBKIT_USE_SKIA_FOR_COMPOSITION=0`), but the first run still disables the background and says why.
   If flickering remains, follow the [contribution guide](./CONTRIBUTING_EN.md).
 - **Sync boundary**: remote sync transfers metadata only. Prepare local audio, downloads, device paths, and account authorization separately.
-  Back up and confirm client compatibility before V4 upgrades or concurrent multi-device use.
+  Back up and confirm client compatibility before upgrading to V5 or concurrent multi-device use.
 - **QQ Music streaming**: some tracks are limited by account entitlements, region and upstream APIs, and this
   application does not bypass membership restrictions; credentials renew automatically before they lapse, and a
   sign-in is required again once the renewal material itself expires.
+
+### Windows startup and graphics compatibility
+
+The interface runs in Microsoft Edge WebView2, which renders through the graphics driver. Some drivers (old ones, the
+fallback "Microsoft Basic Display Adapter", or incomplete drivers on LTSC and stripped-down systems) keep WebView2's GPU
+process from starting. NeriPlayer then shows no window after a double-click, or the window stays blank or black.
+When the same installer works on another computer, this is the most likely cause.
+
+- **Automatic handling**: by default WebView2 decides whether to use hardware acceleration for the GPU and driver, and falls back
+  to software rendering on its own for blocklisted drivers. If WebView2 reports during startup that its browser process exited or
+  its GPU process keeps crashing, the app turns hardware acceleration off, switches to compatibility rendering, and restarts.
+  If the process crashes or is ended before it can react, two starts in a row without an interface also switch it on the next start.
+  A notice explains the switch.
+- **WebView2 cannot be created** (the startup error mentions `failed to create webview`, often `0x8000FFFF` "Catastrophic failure"):
+  this usually means the WebView2 data folder has broken permissions or contents. The app first recreates the view once. If that
+  fails, it renames `%LOCALAPPDATA%\moe.ouom.neriplayer.desktop\EBWebView` to `EBWebView.broken-<time>` in the same place so
+  WebView2 builds a fresh one, then restarts once with compatibility rendering, and only explains the problem when all of that fails.
+  Settings, playlists, play history, and sign-ins are stored elsewhere and are not affected; the little data the interface keeps
+  there, such as the unfinished download queue, stays in the renamed folder and has to be added again. The folder is moved at most
+  once per run of failures, and old folders are never deleted automatically; remove them by hand once everything works.
+- **Turning it on by hand**:
+  - Hold Shift while NeriPlayer starts, until the window appears: compatibility rendering is saved and used on later starts;
+  - Add `--safe-mode` (same as `--disable-gpu`) to the shortcut target: applies to that start only;
+  - Set the environment variable `NERI_GRAPHICS_MODE=compatibility` (`auto` restores automatic): applies to starts that carry it;
+  - If the interface opens, use Settings → Performance & diagnostics → Compatibility rendering. It takes effect after a restart.
+- **Costs and conflicts**: compatibility rendering draws the interface on the CPU, so animations are slower than with hardware
+  acceleration; Low performance mode helps. Only the interface is affected, not audio decoding or playback.
+  Launch options and the environment variable take priority over the setting, and a launch option wins over the variable.
+  After updating the driver from the vendor's website (AMD, Intel, NVIDIA), you can turn compatibility rendering off and try again;
+  the generic drivers delivered by Windows Update are sometimes too old.
+- **Other common causes**:
+  - WebView2 removed by "remove Edge" or system-slimming tools: at startup NeriPlayer offers to download and install it from Microsoft
+    (for the current user only, no administrator rights needed, and only after checking Microsoft's signature), and running the
+    installer again also reinstalls it; on offline computers, download the WebView2 Evergreen Standalone Installer from Microsoft.
+  - Software that injects DLLs into other processes (some security suites, recording or game overlays, network accelerators) can crash
+    WebView2 or leave it blank. Add `NeriPlayer.exe` and `msedgewebview2.exe` as exceptions, or use compatibility rendering.
+  - Remote Desktop and virtual machines without GPU passthrough always render WebView2 in software; a slower interface is expected there.
+- **Reporting**: logs and crash reports are in `%APPDATA%\NeriPlayer\logs`. The `crashes\` folder holds panic, native crash
+  (access violations and similar), and startup failure reports with the OS version (including an LTSC marker), CPU, GPU and
+  driver version, WebView2 version, and the faulting module. The start record is `%APPDATA%\moe.ouom.neriplayer.desktop\startup-guard.json`.
+
+### Linux startup and graphics compatibility
+
+The interface runs in WebKitGTK. When the graphics driver does not match the system's Mesa / GLVND, the WebKitGTK web process
+crashes during startup, often with `Could not create default EGL display` in the terminal. There is no window, or it stays blank.
+
+- **Automatic handling**: when the web process keeps crashing before the interface appears, the app switches to compatibility
+  rendering (Mesa software rendering, bypassing the graphics driver) and restarts. If the app itself crashes, two starts in a row
+  without an interface also switch it on the next start. A notice explains the switch, and a dialog explains the failure if
+  compatibility rendering does not start either.
+- **Turning it on by hand**: run `neri-player-desktop --safe-mode` in a terminal (that start only), set the environment variable
+  `NERI_GRAPHICS_MODE=compatibility`, or use Settings → Performance & diagnostics → Compatibility rendering, which takes effect after a restart.
+- **Variables it sets**: `LIBGL_ALWAYS_SOFTWARE`, `__GLX_VENDOR_LIBRARY_NAME`, `__EGL_VENDOR_LIBRARY_FILENAMES`,
+  `WEBKIT_DISABLE_DMABUF_RENDERER`, and `WEBKIT_SKIA_ENABLE_CPU_RENDERING`. Values you set yourself are kept.
+- **Reporting**: logs and crash reports are in `~/.local/share/NeriPlayer/logs`. Reports include the distribution, session type,
+  desktop, graphics driver, and package kind.
 
 ---
 
@@ -536,11 +628,18 @@ do not attach full configuration exports or databases.
   This local-storage boundary does not prevent network requests or session sharing when you use online features.
 - When you enable GitHub/WebDAV sync, metadata is written to your configured remote target.
   Audio, downloaded files, platform cookies, and playback tokens are not uploaded to the maintainers.
-- Local playback history and stats are not written back to third-party music platforms.
+- Playback history and stats are not written back to third-party platforms by default. Only after you turn on
+  listening history sync in Settings → Accounts are song / video IDs, listening time and playback progress sent to
+  NetEase Cloud Music or Bilibili under your account.
   Login, search, playback, comments, and other requests are still processed by the respective platforms.
+- Music mood recognition is on by default. With NetEase Cloud Music as the source, song IDs are sent to NetEase
+  to look up labels; on-device analysis makes no online lookup.
 - Listen Together exchanges session information with the configured server and room members.
   The default server is `https://neriplayer.hancat.work`, and temporary playback URL sharing is enabled by default.
   You can change the server and disable URL sharing in Settings.
+- LAN Listen Together connects directly within the local network: the host listens on one WebSocket
+  port and one media port and announces the room over mDNS. Audio is served only to members that
+  completed the handshake, using a per-session token that stops working when they leave.
 - Release builds use application-encrypted files for platform authorization and sync credentials.
   Debug builds use plaintext credential files; the two have different security boundaries.
 - Full configuration exports support password encryption. Including login state may add cookies, tokens, and sync passwords.
@@ -618,7 +717,7 @@ NeriPlayer Desktop is released under **GPL-3.0-or-later**. See [LICENSE](./LICEN
 
 ## Contributing
 
-Reproducible Issues, PRs, documentation improvements, and Preview validation are all welcome.
+Reproducible Issues, PRs, documentation improvements, and help validating new releases are all welcome.
 Before contributing, read [CONTRIBUTING_EN.md](./CONTRIBUTING_EN.md) and follow the [Code of Conduct](./CODE_OF_CONDUCT.md).
 
 ---

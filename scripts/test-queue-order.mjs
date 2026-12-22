@@ -12,7 +12,7 @@ const parsed = ts.createSourceFile('player.ts', source, ts.ScriptTarget.ES2022, 
 const names = [
   'next', 'previous', 'resume', 'nextPrefetchTracks', 'rebuildShuffleBag', 'pendingReplayIndex',
   'addToQueueNext', 'addToQueueEnd', 'shiftShuffleIndicesForPlayNext', 'shiftShuffleIndicesForRemove',
-  'removeFromQueue', 'moveQueueItem', 'clearQueue', 'playQueueItem', 'playAll', 'shufflePlay', 'applyListenTogetherPlaybackMode',
+  'removeFromQueue', 'moveQueueItem', 'clearQueue', 'playQueueItem', 'rejectsQueueStart', 'playAll', 'shufflePlay', 'applyListenTogetherPlaybackMode',
 ]
 const functions = new Map(), declarations = new Map()
 function visit(node) {
@@ -50,9 +50,10 @@ function fixture({ tracks = ['a', 'b', 'c', 'd', 'e'].map(id => track(id)), curr
   const queue = ref(tracks), queueIndex = ref(current), currentTrack = ref(tracks[current] ?? null)
   const shuffleBag = ref([...bag]), shuffleHistory = ref([...history]), shuffleFuture = ref([...future])
   const context = {
-    ref, computed, buildQueueDisplayOrder, queue, queueIndex, currentTrack,
+    lanTakeover: () => null,
+    ref, computed, buildQueueDisplayOrder, queue, queueEpoch: ref(0), queueIndex, currentTrack,
     shuffleBag, shuffleHistory, shuffleFuture, shuffleEnabled: ref(shuffle), repeatMode: ref('off'),
-    queueSelectionNeedsPlayback: ref(false),
+    queueSelectionNeedsPlayback: ref(false), nextQueueOffset: ref(1),
     positionMs: ref(0), log: { info() {} }, Math: Object.assign(Object.create(Math), { random: () => 0.99 }),
     blockedByListenTogether: () => blocked, blocksLocalSongInRoom: () => false, markCommandSource() {},
     isRemotePlaybackTrack: () => true, getPlaybackSourceKindForPrefetch: () => source,
@@ -62,9 +63,9 @@ function fixture({ tracks = ['a', 'b', 'c', 'd', 'e'].map(id => track(id)), curr
     currentAudioFileMutation: () => null, isLoadingAudio: ref(false), isPlaying: ref(false),
     shouldDeferPlaybackSeek: () => false, shouldRefreshUrlBeforeResume: () => false,
     currentStreamUrl: ref(null), getPlaybackSourceKind: () => source,
-    startInterpolationFromRenderedPosition() {}, useSettingsStore: () => ({ fadeIn: false }),
+    startInterpolationFromRenderedPosition() {}, sendResume: async () => {},
     setLocalPlaylistSource() {}, tracePlaybackUi() {},
-    resolvePlaybackQueueStartIndex, invoke: async () => {},
+    resolvePlaybackQueueStartIndex, invoke: async () => {}, publishMediaMetadata() {},
     settings: { prevRestartsTrack }, shouldRestartOnPrevious,
     play: async (track, commandSource, start, force, remembered, requestedQueueIndex, shuffleNavigation = false) => {
       played.push({ track, index: requestedQueueIndex })
@@ -237,6 +238,15 @@ await test('playAll starts a fresh traversal even when it reuses the previous cu
   assert.deepEqual(state.shuffleHistory.value, [])
   assert.deepEqual(state.shuffleFuture.value, [])
   assert.deepEqual(state.shuffleBag.value, [0, 2, 3, 4])
+})
+
+await test('a room that blocks control keeps the queue when a list is played', () => {
+  const state = fixture({ blocked: true, history: [3], future: [4] })
+  assert.equal(state.playAll([track('x'), track('y')]), false)
+  assert.equal(state.shufflePlay([track('x'), track('y')]), false)
+  assert.deepEqual(state.queue.value.map(item => item.id), ['a', 'b', 'c', 'd', 'e'])
+  assert.deepEqual(state.shuffleHistory.value, [3])
+  assert.deepEqual(state.shuffleFuture.value, [4])
 })
 
 await test('shufflePlay keeps the rebuilt bag and empty history when restarting the same queue', () => {

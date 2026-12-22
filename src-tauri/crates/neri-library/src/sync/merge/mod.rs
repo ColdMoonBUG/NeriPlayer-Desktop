@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use super::models::*;
 
 // 按数据域拆分的子模块，通过 `use super::*` 共享模型与公共工具
+mod dislikes;
 mod equality;
 mod extensions;
 mod favorites;
@@ -12,11 +13,19 @@ mod playlists;
 mod recent;
 mod songs;
 mod stats;
+use dislikes::converge_dislikes;
+pub use dislikes::{
+    disliked_artists, mark_disliked_artist, record_disliked_artist_outcome,
+    unmark_disliked_artists, DislikeEntry,
+};
 pub use equality::has_data_changed;
 use extensions::*;
 pub use extensions::{record_local_playlist_play, record_playlist_open};
 use favorites::*;
 pub use lyrics::{converge_lyrics, record_lyric_override};
+pub(super) use lyrics::{
+    legacy_lyric_candidate, lyric_state_key, strip_container_lyrics, LyricStateKey,
+};
 use playlists::*;
 use recent::*;
 use songs::*;
@@ -96,8 +105,9 @@ pub fn three_way_merge(
         playlist_song_deletions: playlist_deletions,
         extensions: merge_extensions(&local.extensions, &remote.extensions),
     };
-    // 歌词版本独立于歌单重排和歌曲展示元数据
-    let _ = converge_lyrics(&mut result, false);
+    // 歌词版本独立于歌单重排和歌曲展示元数据；两侧的旧歌词候选并在一起后要重新去重
+    let _ = converge_lyrics(&mut result, false)
+        .and_then(|()| super::archive::capture_legacy_lyrics(&mut result));
     result
 }
 

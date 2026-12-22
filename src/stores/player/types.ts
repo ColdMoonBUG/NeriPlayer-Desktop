@@ -47,8 +47,12 @@ export interface PlayerCoreState {
   positionMs: Ref<number>
   durationMs: Ref<number>
   queue: Ref<TrackInfo[]>
+  /** 队列每次被整个换掉（播放别的列表、清空、房间换队列）+1；手动增删、拖动和恢复上次的队列都不变 */
+  queueEpoch: Ref<number>
   queueIndex: Ref<number>
   queueSelectionNeedsPlayback: Ref<boolean>
+  /** 顺序播放的下一首相对 queueIndex 的偏移：平时为 1，正在播的歌被移出队列后选中项就是还没播的下一首，为 0 */
+  nextQueueOffset: Ref<0 | 1>
   repeatMode: Ref<RepeatMode>
   shuffleEnabled: Ref<boolean>
   shuffleBag: Ref<number[]>
@@ -70,4 +74,9 @@ export type PlayFunction = (
 ) => Promise<void>
 
 export type PlaybackControl = (commandSource?: PlaybackCommandSource) => Promise<void>
-export type SeekControl = (ms: number, commandSource?: PlaybackCommandSource) => Promise<void>
+export interface SeekOptions {
+  /** 地址需要换新时是否重新解析并起播；为 false 时只发后端 seek，不会因此开始播放 */
+  refreshStream?: boolean
+}
+
+export type SeekControl = (ms: number, commandSource?: PlaybackCommandSource, options?: SeekOptions) => Promise<void>

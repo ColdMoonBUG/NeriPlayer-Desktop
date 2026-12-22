@@ -14,11 +14,12 @@ packages=(
   # Tauri / WebKitGTK 4.1（libsoup3）
   libwebkit2gtk-4.1-dev
   librsvg2-dev
-  # 托盘：运行时 dlopen，AppImage 打包时要把它带进去
-  libappindicator3-dev
+  # 托盘：运行时 dlopen。libappindicator-sys 优先找 Ayatana；AppImage 由 scripts/linux/appimage-config.mjs
+  # 把它连同依赖的 libdbusmenu 一起打进包，与包里自带的 GLib 配套（#129）
+  libayatana-appindicator3-dev
   # cpal、alsa crate
   libasound2-dev
-  # souvlaki MPRIS、keyring Secret Service 都走 libdbus
+  # 渲染线程的实时调度申请、keyring Secret Service 都走 libdbus
   libdbus-1-dev
   # tokio-tungstenite native-tls
   libssl-dev

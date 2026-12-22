@@ -30,6 +30,7 @@ graph TD
     app --> playback[neri-playback]
     app --> platform[neri-platform]
     app --> lt[neri-listentogether]
+    app --> lan[neri-lanltw]
     app --> model[neri-model]
     app --> common[neri-common]
     library --> playback
@@ -41,6 +42,7 @@ graph TD
     playback --> common
     platform --> common
     lt --> common
+    lan --> dnssd[neri-dnssd]
 ```
 
 | crate | 职责 | 可依赖的项目 crate |
@@ -51,6 +53,8 @@ graph TD
 | [`neri-playback`](../src-tauri/crates/neri-playback/README.md) | 播放引擎、解码、远程拉流缓存、HLS、原生 DSP、队列、媒体会话 | common、model、platform |
 | [`neri-library`](../src-tauri/crates/neri-library/README.md) | SQLite 用户库、本地曲库、歌词、统计、下载元数据、云同步 | common、model、platform、playback |
 | [`neri-listentogether`](../src-tauri/crates/neri-listentogether/README.md) | 一起听协议、会话与 WebSocket 客户端 | common |
+| [`neri-lanltw`](../src-tauri/crates/neri-lanltw/README.md) | 局域网一起听协议、房间状态机、传输与房间发现 | dnssd |
+| [`neri-dnssd`](../src-tauri/crates/neri-dnssd/README.md) | macOS 系统 DNS-SD（mDNSResponder）注册与浏览封装 | — |
 
 ### 依赖规则
 
@@ -75,7 +79,14 @@ graph TD
 
 | 路径 | 职责 |
 | --- | --- |
-| `main.rs` | Tauri Builder、插件、窗口事件、托盘、后台事件推送；唯一的 `generate_handler![...]` 注册表 |
+| `main.rs` | 组装根：Tauri Builder、插件、托管状态与启动步骤的顺序 |
+| `ipc_registry.rs` | 唯一的 `generate_handler![...]` 注册表，以及只放行主窗口（桌面歌词、托盘面板各开放几条只读命令）的 IPC 护栏 |
+| `playback_ticker.rs`、`playback_ticker/media.rs` | 每 200ms 的播放心跳：位置与电平事件、曲终与断流检测；与 SMTC / MPRIS 互相同步曲目、进度和音量 |
+| `startup/` | 启动守护（接连起不来时改用兼容渲染）、WebView 进程失败后的重新加载与恢复、启动失败说明、开机自启、系统信息摘要 |
+| `linux_graphics.rs`、`linux_webkit_compositor.rs`、`linux_high_refresh.rs` | Linux：NVIDIA 与 WebKitGTK 合成器的规避、高刷新率；必须在 GTK 初始化前设置环境变量 |
+| `app_lifecycle.rs` | 运行期事件：关闭收进托盘、退出前落盘 Cookie、红绿灯复位 |
+| `commands/tray_cmd/host.rs` | Linux 桌面当前有没有托盘可用；没有时关闭窗口直接退出，不收进找不回来的托盘 |
+| `commands/tray_cmd/page_visibility.rs` | 主窗口页面的 WebView2 可见性：收进托盘、最小化时暂停渲染，显示窗口时恢复 |
 | `commands/` | 按业务划分的 `#[tauri::command]` 入口，只做参数转换、状态获取与错误映射，业务逻辑放在 crate 中 |
 | `state.rs` | 唯一被 `.manage()` 的 `AppState`：播放引擎、队列、可重建的 HTTP 客户端、Cookie Jar、登录态、一起听会话、下载登记 |
 | `auth/cookies.rs` | 登录凭据持久化与旧版明文 store 迁移 |
@@ -89,7 +100,8 @@ graph TD
 ### 容易出错的地方
 
 - **平台签名与加密**（`neri-platform`）：必须与平台现有方案逐字节一致，改动前对照 Android 端。
-- **ProtoBuf 字段号**（`neri-model`）：与 Android `SyncDataModels.kt` 的 `@ProtoNumber` 手工对齐。
+- **ProtoBuf 字段号**（`neri-model` 与 `neri-library::sync::archive::wire` 的字段表）：与 Android `SyncDataModels.kt` 的 `@ProtoNumber` 手工对齐。
+  归档解码遇到字段表里没有的字段会拒绝同步，避免回写时丢掉数据，Android 新增字段后需同步补表。
 - **同步合并**（`neri-library::sync`）：三路合并（本地、远端、上次同步基线），不能改成最后写入者胜。
 - **播放引擎锁**：命令层触碰 `PlayerEngine` 锁时必须走 `run_player_blocking`，不能在异步命令里直接持锁。
 - **凭据存储**（`neri-common::security`）：按 `cfg(debug_assertions)` 切换实现，debug 与 release 都要检查。
@@ -146,7 +158,7 @@ types → utils → modules → composables / stores / integrations → componen
 ## 常见改动入口
 
 - **新增 IPC 命令**：在 `src-tauri/src/commands/` 实现命令，业务逻辑放进对应 crate；
-  在 `main.rs` 的 `generate_handler!` 注册；前端在 stores / modules 中调用并声明返回类型；
+  在 `ipc_registry.rs` 的 `generate_handler!` 注册；前端在 stores / modules 中调用并声明返回类型；
   运行 IPC 契约门禁。
 - **新增领域 crate**：在 `src-tauri/crates/<name>/` 创建，`Cargo.toml` 使用 workspace 继承；
   写 README；在 `module-boundaries.json` 登记允许的依赖；更新本文的依赖图。

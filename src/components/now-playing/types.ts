@@ -9,7 +9,8 @@ export type PlaybackSource = 'netease' | 'qq' | 'bilibili' | 'youtube' | 'local'
 /** 更多选项面板的子视图 */
 export type MoreSheetView =
   | 'main' | 'offset' | 'fontsize' | 'effects' | 'search' | 'editinfo'
-  | 'quality' | 'lyrics-editor' | 'lyrics-fill' | 'track-detail' | 'bili-subtitles'
+  | 'quality' | 'lyrics-editor' | 'lyrics-fill' | 'track-detail' | 'bili-subtitles' | 'encyclopedia'
+  | 'netease-playlist' | 'dislike-artists' | 'roaming'
 
 export type InfoSearchPlatform = 'netease' | 'bilibili' | 'youtube' | 'qq'
 
@@ -54,7 +55,7 @@ export interface ArtistLink {
 /** 正在播放页用到的后端命令：只在 NowPlaying.vue 实现一次，子模块经注入调用 */
 export interface NowPlayingIpc {
   parseLrc: (content: string) => Promise<unknown[]>
-  search: (query: string, platform: InfoSearchPlatform, includeLyrics: boolean) => Promise<InfoSearchResult[]>
+  search: (query: string, platform: InfoSearchPlatform) => Promise<InfoSearchResult[]>
   getNeteaseSongDetail: (songId: number) => Promise<NeteaseSongDetail | null>
   resolveYoutubeCreators: (artist: string) => Promise<YoutubeCreator[]>
 }

@@ -5,13 +5,17 @@
 use std::collections::BTreeMap;
 
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tauri::{AppHandle, Emitter, State};
 
 use crate::state::AppState;
 use neri_common::error::{AppError, AppResult};
 use neri_library::db::{self, meta, UserDatabase};
 use neri_library::library::{bili_video_skip, lyric_offsets, play_history, playback_queue};
+use neri_library::sync::{merge, storage};
+use neri_platform::api::bilibili::sponsorblock::{
+    BiliSponsorBlockClient, BiliSponsorBlockSegment, BiliSponsorBlockTarget,
+};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,9 +29,12 @@ pub struct LegacyMigrationState {
 #[serde(rename_all = "camelCase")]
 pub struct UserDataSnapshot {
     pub playback_state: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tray_restore: Option<super::tray_cmd::lightweight::TrayRestore>,
     pub history: play_history::PlayHistory,
     pub lyric_offsets: BTreeMap<String, i64>,
     pub bili_video_skip_rules: Vec<bili_video_skip::BiliVideoSkipRule>,
+    pub disliked_artists: Vec<merge::DislikeEntry>,
     pub migrated: LegacyMigrationState,
 }
 
@@ -35,9 +42,11 @@ fn snapshot_from(database: &UserDatabase) -> AppResult<UserDataSnapshot> {
     database.read(|connection| {
         Ok(UserDataSnapshot {
             playback_state: playback_queue::load_from(connection)?,
+            tray_restore: None,
             history: play_history::load_from(connection)?,
             lyric_offsets: lyric_offsets::load_from(connection)?,
             bili_video_skip_rules: bili_video_skip::load_from(connection)?,
+            disliked_artists: load_disliked_artists(connection)?,
             migrated: LegacyMigrationState {
                 playback_state: meta::is_flag_set(connection, playback_queue::LEGACY_IMPORT_KEY)?,
                 history: meta::is_flag_set(connection, play_history::LEGACY_IMPORT_KEY)?,
@@ -45,6 +54,11 @@ fn snapshot_from(database: &UserDatabase) -> AppResult<UserDataSnapshot> {
             },
         })
     })
+}
+
+fn load_disliked_artists(connection: &rusqlite::Connection) -> AppResult<Vec<merge::DislikeEntry>> {
+    let metadata = storage::load_archive_metadata(connection)?;
+    Ok(merge::disliked_artists(&metadata.extensions))
 }
 
 async fn blocking<T: Send + 'static>(
@@ -56,8 +70,10 @@ async fn blocking<T: Send + 'static>(
 }
 
 #[tauri::command]
-pub async fn load_user_data_snapshot() -> AppResult<UserDataSnapshot> {
-    blocking(snapshot_from).await
+pub async fn load_user_data_snapshot(state: State<'_, AppState>) -> AppResult<UserDataSnapshot> {
+    let mut snapshot = blocking(snapshot_from).await?;
+    snapshot.tray_restore = super::tray_cmd::lightweight::restore_state(&state).await;
+    Ok(snapshot)
 }
 
 /// 导入旧版 localStorage 数据；没有旧数据的数据域同样写入迁移标记，
@@ -197,6 +213,24 @@ pub async fn get_bili_video_skip_targets(
     Ok(bili_video_skip::target_options(&info))
 }
 
+/// 查询当前分 P 的 BilibiliSponsorBlock 片段（对齐 Android）：第三方只收到 BV 号哈希前缀，
+/// 不走 B 站客户端、不带账号 Cookie；查询失败时返回空列表
+#[tauri::command]
+pub async fn get_bili_sponsor_segments(
+    bvid: String,
+    cid: u64,
+    duration_ms: Option<u64>,
+    state: State<'_, AppState>,
+) -> AppResult<Vec<BiliSponsorBlockSegment>> {
+    let client = BiliSponsorBlockClient::new(state.transport("bilibili_sponsorblock"));
+    let target = BiliSponsorBlockTarget {
+        bvid,
+        cid,
+        duration_ms: duration_ms.unwrap_or(0),
+    };
+    Ok(client.load_auto_skip_segments(&target).await)
+}
+
 #[tauri::command]
 pub async fn set_bili_video_skip_rule(
     app: AppHandle,
@@ -230,6 +264,83 @@ pub async fn set_bili_video_skip_rule(
     Ok(rule)
 }
 
+/// 心动模式「不喜欢」名单里的歌手，和 Android 共用同步归档里的同一份名单
+#[tauri::command]
+pub async fn get_disliked_artists() -> AppResult<Vec<merge::DislikeEntry>> {
+    blocking(|database| database.read(load_disliked_artists)).await
+}
+
+/// 标记时只写 `keys` 的第一个；取消时把命中的键一起移除，旧键留着仍会拦下这位歌手的歌
+#[tauri::command]
+pub async fn set_artist_dislike(
+    app: AppHandle,
+    keys: Vec<String>,
+    name: String,
+    disliked: bool,
+) -> AppResult<Vec<merge::DislikeEntry>> {
+    edit_disliked_artists(app, move |extensions, now| {
+        let changed = if disliked {
+            let key = keys.first().map_or("", String::as_str);
+            merge::mark_disliked_artist(extensions, key, &name, now)?
+        } else {
+            merge::unmark_disliked_artists(extensions, &keys, now)?
+        };
+        Ok((changed, merge::disliked_artists(extensions)))
+    })
+    .await
+}
+
+#[derive(Debug, Serialize)]
+pub struct ArtistDislikeOutcome {
+    pub entries: Vec<merge::DislikeEntry>,
+    /// 次数刚用完、需要提示一次的歌手
+    pub released: Vec<merge::DislikeEntry>,
+}
+
+/// 一批心动推荐进了队列后，给按次数屏蔽的歌手记一次跳过
+#[tauri::command]
+pub async fn record_artist_dislike_outcome(
+    app: AppHandle,
+    rejected: Vec<merge::DislikeEntry>,
+    released: Vec<merge::DislikeEntry>,
+) -> AppResult<ArtistDislikeOutcome> {
+    edit_disliked_artists(app, move |extensions, now| {
+        let (changed, released) =
+            merge::record_disliked_artist_outcome(extensions, &rejected, &released, now)?;
+        let entries = merge::disliked_artists(extensions);
+        Ok((changed, ArtistDislikeOutcome { entries, released }))
+    })
+    .await
+}
+
+async fn edit_disliked_artists<T: Send + 'static>(
+    app: AppHandle,
+    edit: impl FnOnce(&mut Map<String, Value>, i64) -> AppResult<(bool, T)> + Send + 'static,
+) -> AppResult<T> {
+    let (changed, value) = blocking(move |database| {
+        // 与同步共用写入版本，同步期间的标记不能被旧快照覆盖
+        let _guard = neri_library::library::playlist::lock_io();
+        let mut output = None;
+        database.write(|transaction| {
+            storage::update_archive_extensions(transaction, |extensions| {
+                output = Some(edit(extensions, chrono::Utc::now().timestamp_millis())?);
+                Ok(())
+            })
+        })?;
+        let output =
+            output.ok_or_else(|| AppError::Other("Dislike list edit did not run".into()))?;
+        if output.0 {
+            neri_library::library::playlist::mark_io_changed();
+        }
+        Ok(output)
+    })
+    .await?;
+    if changed {
+        let _ = app.emit("playlists-changed", ());
+    }
+    Ok(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,6 +366,29 @@ mod tests {
             .unwrap();
         let snapshot = serde_json::to_value(snapshot_from(&database).unwrap()).unwrap();
         assert_eq!(snapshot["biliVideoSkipRules"], rules);
+    }
+
+    #[test]
+    fn snapshot_lists_disliked_artists_from_the_synced_archive() {
+        let database = UserDatabase::open_in_memory().unwrap();
+        database
+            .write(|transaction| {
+                storage::update_archive_extensions(transaction, |extensions| {
+                    extensions.insert(
+                        "dislikeEntries".into(),
+                        json!([
+                            {"key": "netease-artist:7", "kind": "ARTIST", "permanent": true, "title": "Alpha"},
+                            {"key": "netease:1", "kind": "SONG", "permanent": true}
+                        ]),
+                    );
+                    Ok(())
+                })
+            })
+            .unwrap();
+        let snapshot = serde_json::to_value(snapshot_from(&database).unwrap()).unwrap();
+        assert_eq!(snapshot["dislikedArtists"].as_array().unwrap().len(), 1);
+        assert_eq!(snapshot["dislikedArtists"][0]["key"], "netease-artist:7");
+        assert_eq!(snapshot["dislikedArtists"][0]["suppressCount"], Value::Null);
     }
 
     #[test]

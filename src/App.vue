@@ -6,13 +6,23 @@ import {
 import { useRoute, useRouter } from 'vue-router'
 import { usePlayerStore, displayAlbum } from '@/stores/player'
 import { usePlaybackStatsStore } from '@/stores/playbackStats'
-import { installGlobalShortcuts, type ShortcutActions } from '@/modules/shortcuts/globalShortcuts'
-import { applySystemShortcuts, clearSystemShortcuts } from '@/modules/shortcuts/systemShortcuts'
+import { installGlobalShortcuts, runShortcutAction, type ShortcutActions } from '@/modules/shortcuts/globalShortcuts'
+import {
+  applySystemShortcuts, clearSystemShortcuts, listenGlobalMouseShortcuts, pressReachedPageShortcuts,
+} from '@/modules/shortcuts/systemShortcuts'
 import { detectPlatform } from '@/utils/platform'
 import { shortcutRecording } from '@/modules/shortcuts/recording'
 import { closeDesktopLyricsWindow, desktopLyricsOpen, openDesktopLyricsWindow } from '@/modules/desktopLyrics/bridge'
 import { installDesktopLyricsBridge } from '@/integrations/desktopLyrics'
 import { installTrayBridge, quitApp } from '@/integrations/tray'
+import { installTrackMoodRecognition } from '@/integrations/trackMood'
+import { installPlatformPlayHistorySync, playHistoryListenedMs, playHistoryNeedsPage } from '@/integrations/platformPlayHistory'
+import { closeHidesToTray } from '@/integrations/closeBehavior'
+import { useLightweightMode } from '@/integrations/lightweightMode'
+import { finishPageReload, savePageReload } from '@/modules/persistence/pageReload'
+import { preloadedUserData } from '@/modules/persistence/userData'
+import { trayPlayHistoryResumeMs } from '@/modules/playback/playerState'
+import { AutoSyncTimers, type AutoSyncTimer } from '@/modules/sync/autoSyncTimers'
 import { syncFrequencyDelayMs, useSyncStore } from '@/stores/sync'
 import { useAuthStore } from '@/stores/auth'
 import { useRecommendStore } from '@/stores/recommend'
@@ -30,10 +40,16 @@ import { convertFileSrc, invoke, isTauri } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import AppBackgroundImage from '@/components/background/AppBackgroundImage.vue'
 import MiniPlayer from '@/components/MiniPlayer.vue'
+import MiniPlayerPanels from '@/components/player/MiniPlayerPanels.vue'
 import NowPlaying from '@/components/NowPlaying.vue'
 import SideNav from '@/components/SideNav.vue'
 import AppToast from '@/components/AppToast.vue'
 import BiliVideoPartsDialog from '@/components/bilibili/BiliVideoPartsDialog.vue'
+import UpdateDialog from '@/components/UpdateDialog.vue'
+import SyncUpgradeDialog from '@/components/SyncUpgradeDialog.vue'
+import GraphicsCompatNotice from '@/components/graphics/GraphicsCompatNotice.vue'
+import { useUpdateStore } from '@/stores/update'
+import { useRoamingStore } from '@/stores/roaming'
 import TitleBar from '@/components/TitleBar.vue'
 import i18n, { setLocale } from '@/i18n'
 import { useToastStore } from '@/stores/toast'
@@ -43,16 +59,13 @@ import { applyTextScale } from '@/modules/settings/textScale'
 import { installHistoryNavigation } from '@/integrations/historyNavigation'
 import { installScrolledState } from '@/integrations/scrolledState'
 import { getTrackCoverUrl } from '@/utils/trackCover'
+import { muteToggledVolume } from '@/utils/volume'
 import { applyDynamicColorFromCover, applyDynamicColorFromSeed, clearDynamicColor, resolveSystemAccentSeed } from '@/utils/colorExtractor'
 import { createLogger } from '@/utils/logger'
 import { hasVisiblePlaybackSession } from '@/modules/playback/playbackRequest'
 import { useUpcomingLyricsPrefetch } from '@/composables/useUpcomingLyricsPrefetch'
-
-type CoverSnapshot = {
-  rect: { left: number; top: number; width: number; height: number }
-  borderRadius: string
-  src: string
-}
+import { CoverFlight, type CoverSnapshot } from '@/modules/layout/coverFlight'
+import { keepPagePosition, slidePageIn, slidePageOut } from '@/modules/layout/pageSlide'
 
 // 根类 platform-mac / platform-windows / platform-linux 驱动平台样式分支（如 macOS 更高的
 // --titlebar-height，红绿灯垂直居中）；窗口在 mount 后才显示，不会闪
@@ -79,22 +92,28 @@ const likedSongs = useLikedSongsStore()
 const route = useRoute()
 const router = useRouter()
 useUpcomingLyricsPrefetch()
-const isNowPlayingOpen = ref(false)
-// 静音前的音量，取消静音时还原
-let volumeBeforeMute = 0.5
+// 漫游要在任何页面、收进托盘再重建后都能接着补歌，不能等首页挂载才创建
+useRoamingStore()
+const trayRestore = preloadedUserData()?.trayRestore
+const isNowPlayingOpen = ref(!!trayRestore?.snapshot.nowPlaying && player.hasPlaybackSession)
+const autoSyncTimers = new AutoSyncTimers(runAutoSync)
+autoSyncTimers.restore(trayRestore?.snapshot.syncDeadlines)
+const lightweightMode = useLightweightMode({
+  view: () => ({ route: route.fullPath, nowPlaying: isNowPlayingOpen.value }),
+  playHistoryListenedMs,
+  syncDeadlines: () => autoSyncTimers.deadlines(),
+  playHistoryNeedsPage,
+})
 let uninstallShortcuts: (() => void) | null = null
+let uninstallGlobalMouseShortcuts: (() => void) | null = null
 let uninstallHistoryNavigation: (() => void) | null = null
 let uninstallScrolledState: (() => void) | null = null
 let stopSystemShortcuts: (() => void) | null = null
 let uninstallDesktopLyrics: (() => void) | null = null
 const contentRef = ref<HTMLElement | null>(null)
 const miniPlayerRef = ref<InstanceType<typeof MiniPlayer> | null>(null)
+const miniPlayerPanelsRef = ref<InstanceType<typeof MiniPlayerPanels> | null>(null)
 const nowPlayingRef = ref<InstanceType<typeof NowPlaying> | null>(null)
-const playerTransitionPulse = ref(0)
-const flipOverlay = ref<CoverSnapshot | null>(null)
-const flipOverlayStyle = ref<Record<string, string> | null>(null)
-const flipTransitionMode = ref<'opening' | 'closing' | null>(null)
-const isFlipAnimating = ref(false)
 const nowPlayingMotionState = ref<'opening' | 'closing' | null>(null)
 // NVIDIA + WebKitGTK：整页滑入/滑出会重绘巨大图层并闪烁，改为瞬时切换
 // NVIDIA + WebKitGTK: sliding the full-screen layer repaints a huge area and
@@ -108,35 +127,36 @@ const hasMiniPlayer = computed(() => hasVisiblePlaybackSession(
   player.hasPlaybackSession,
   player.currentTrack?.id,
 ))
-const transitionTrackKey = computed(() => player.currentTrack?.id || 'empty')
-const hideMiniCoverForFlip = computed(() => isFlipAnimating.value)
 const isNowPlayingMotionActive = computed(() => nowPlayingMotionState.value !== null)
+// 播放页完全盖住之后，下面的页面才停止渲染、不再接受焦点。两件事都要重算整页样式，
+// 放在滑入动画开始的那一刻做，动画起步会顿一下
+const isPageCovered = computed(() => isNowPlayingOpen.value && !isNowPlayingMotionActive.value)
 const skipMiniEnter = ref(false)
 const miniTransitionName = computed(() => skipMiniEnter.value ? 'mini-none' : 'mini-enter')
-let flipAnimationFrame = 0
-let flipCleanupTimer: ReturnType<typeof setTimeout> | null = null
 let nowPlayingMotionTimer: ReturnType<typeof setTimeout> | null = null
+// 封面在播放条和播放页之间飞；连点时下一段从飞到一半的位置接着走
+let coverFlight: CoverFlight | null = null
 
-function cancelFlipAnimation() {
-  if (flipAnimationFrame) {
-    cancelAnimationFrame(flipAnimationFrame)
-    flipAnimationFrame = 0
-  }
-  if (flipCleanupTimer) {
-    clearTimeout(flipCleanupTimer)
-    flipCleanupTimer = null
-  }
+/** 在改完开合状态之后调用：落点要等这次刷新才挂载 */
+function flyCover(
+  from: CoverSnapshot | null | undefined,
+  source: HTMLElement | null | undefined,
+  landing: () => HTMLElement | null | undefined,
+) {
+  const start = coverFlight && !coverFlight.finished ? coverFlight.snapshot() : from
+  coverFlight?.dispose()
+  const flight = coverFlight = CoverFlight.launch(start ?? null)
+  if (!flight) return
+  // 离场的那一边还会显示一会儿，封面已经飞走了，不能留一张在原地。那边随后就卸载，不用还原
+  if (source) source.dataset.coverLanding = ''
+  void nextTick(() => {
+    const target = landing()
+    if (target) void flight.land(target)
+    else flight.dispose()
+  })
 }
 
-function resetFlipState() {
-  cancelFlipAnimation()
-  isFlipAnimating.value = false
-  flipTransitionMode.value = null
-  flipOverlay.value = null
-  flipOverlayStyle.value = null
-}
-
-function scheduleNowPlayingMotionCleanup(delay = nvidiaCompat.value ? 0 : 520) {
+function scheduleNowPlayingMotionCleanup(delay = nvidiaCompat.value ? 0 : 620) {
   if (nowPlayingMotionTimer) {
     clearTimeout(nowPlayingMotionTimer)
   }
@@ -148,12 +168,13 @@ function scheduleNowPlayingMotionCleanup(delay = nvidiaCompat.value ? 0 : 520) {
 
 async function openNowPlaying() {
   if (!hasMiniPlayer.value) return
-  // 动画进行中允许打断，避免连点卡住
-  resetFlipState()
+  const from = miniPlayerRef.value?.getCoverSnapshot()
+  const source = miniPlayerRef.value?.coverElement()
+  keepPagePosition()
   nowPlayingMotionState.value = 'opening'
   scheduleNowPlayingMotionCleanup()
-  playerTransitionPulse.value = Date.now()
   isNowPlayingOpen.value = true
+  flyCover(from, source, () => nowPlayingRef.value?.coverElement())
 }
 
 // 播放页里的组件挂载失败后，外层 <transition> 之后的每次更新都会因为它没有渲染结果而抛错，
@@ -181,18 +202,19 @@ onErrorCaptured((error, instance) => {
 
 async function closeNowPlaying() {
   if (!isNowPlayingOpen.value && nowPlayingMotionState.value !== 'opening') return
-  const from = nowPlayingRef.value?.getCoverSnapshot?.() as CoverSnapshot | null
+  const from = nowPlayingRef.value?.getCoverSnapshot()
+  const source = nowPlayingRef.value?.coverElement()
   if (from?.src && player.currentTrack?.id) {
     lastCoverSnapshot.value = {
       trackId: player.currentTrack.id,
       src: from.src,
     }
   }
-  resetFlipState()
   nowPlayingMotionState.value = 'closing'
   scheduleNowPlayingMotionCleanup()
   skipMiniEnter.value = true
   isNowPlayingOpen.value = false
+  flyCover(from, source, () => miniPlayerRef.value?.coverElement())
   await nextTick()
   requestAnimationFrame(() => { skipMiniEnter.value = false })
 }
@@ -237,23 +259,30 @@ const DEBOUNCE_SYNC_MS = 5_000
 // 长音频进度播放时每 15 秒写一次：比写入间隔长，连续播放时不同步，暂停或停下后再同步
 const HISTORY_PROGRESS_SETTLE_MS = 30_000
 const PERIODIC_SYNC_MS = 60 * 60 * 1000
-let debounceSyncTimer: ReturnType<typeof setTimeout> | null = null
-let historyBatchedTimer: ReturnType<typeof setTimeout> | null = null
-let historyProgressTimer: ReturnType<typeof setTimeout> | null = null
-let periodicSyncTimer: ReturnType<typeof setInterval> | null = null
 let unlistenPlaylistChanged: UnlistenFn | null = null
 let unlistenPlaylistUsage: UnlistenFn | null = null
 let unlistenCloseRequested: UnlistenFn | null = null
 let uninstallTray: (() => void) | null = null
+let uninstallPlayHistorySync: (() => void) | null = null
+let uninstallTrackMood: (() => void) | null = null
 
-function handleBeforeUnload() {
+// 设置改动要等一小段时间才落盘，退出前立即写一次；还没读完设置时写会把默认值盖上去
+function saveSettingsBeforeExit() {
+  return settingsStore.isHydrated ? settingsStore.persistNow() : undefined
+}
+
+function handleBeforeUnload(event: Event) {
   void player.flushPlayerState()
   // 结算最后一段收听，否则关窗前听的时长会丢
   void usePlaybackStatsStore().flushFinal()
+  void saveSettingsBeforeExit()
+  // beforeunload 之后页面不一定真的离开，只在 pagehide 时交出播放会话
+  const session = event.type === 'pagehide' ? lightweightMode.reloadSession() : null
+  if (session) savePageReload(session)
 }
 
 function flushBeforeExit() {
-  return Promise.allSettled([player.flushPlayerState(), usePlaybackStatsStore().flushFinal()])
+  return Promise.allSettled([player.flushPlayerState(), usePlaybackStatsStore().flushFinal(), saveSettingsBeforeExit()])
 }
 
 // 关窗流程进行中：重复的关闭请求不再触发落盘
@@ -266,8 +295,12 @@ async function handleCloseRequested(event: { preventDefault: () => void }) {
   if (closeFlushing) return
   closeFlushing = true
   try {
-    if (settingsStore.closeToTray) await flushBeforeExit()
-    else await quitApp(flushBeforeExit)
+    if (await closeHidesToTray(settingsStore.closeToTray)) {
+      lightweightMode.enterTray()
+      await flushBeforeExit()
+    } else {
+      await quitApp(flushBeforeExit)
+    }
   } catch {
     // 落盘失败不阻塞
   } finally {
@@ -283,11 +316,33 @@ function scheduleDebouncedSync() {
     return
   }
 
-  if (debounceSyncTimer) clearTimeout(debounceSyncTimer)
-  debounceSyncTimer = setTimeout(() => {
-    debounceSyncTimer = null
-    void syncStore.syncAuto(true)
-  }, DEBOUNCE_SYNC_MS)
+  autoSyncTimers.reschedule('debounce', DEBOUNCE_SYNC_MS)
+}
+
+function runAutoSync(timer: AutoSyncTimer) {
+  if (timer !== 'periodic') {
+    triggerSilentSync()
+    return
+  }
+  autoSyncTimers.schedule('periodic', PERIODIC_SYNC_MS)
+  void useSyncStore().syncAuto(true)
+}
+
+function refreshOnLaunch() {
+  // 自动同步（配置开启且已配置），静默模式
+  void useSyncStore().syncAuto(true)
+
+  // 云端歌单先用上次的缓存显示，这里在后台按已登录的账号各刷新一份，进音乐库时就是新的。
+  // 关了国际化就没有 YouTube 入口，不去请求它
+  const authStore = useAuthStore()
+  const recommend = useRecommendStore()
+  const prefetched = settingsStore.internationalizationEnabled
+    ? ['netease', 'bilibili', 'youtube'] as const
+    : ['netease', 'bilibili'] as const
+  for (const platform of prefetched) {
+    if (authStore[platform].loggedIn) void recommend.ensureUserPlaylists(platform, { quiet: true })
+  }
+  if (authStore.netease.loggedIn) void recommend.ensureUserAlbums({ quiet: true })
 }
 
 function triggerSilentSync() {
@@ -313,27 +368,16 @@ function scheduleHistorySync(event: Event) {
   const delay = syncFrequencyDelayMs(syncStore.syncFrequency)
   if (delay === 0) {
     if (type === 'progress') {
-      if (historyProgressTimer) clearTimeout(historyProgressTimer)
-      historyProgressTimer = setTimeout(() => {
-        historyProgressTimer = null
-        triggerSilentSync()
-      }, HISTORY_PROGRESS_SETTLE_MS)
+      autoSyncTimers.reschedule('historyProgress', HISTORY_PROGRESS_SETTLE_MS)
       return
     }
-    if (historyProgressTimer) {
-      clearTimeout(historyProgressTimer)
-      historyProgressTimer = null
-    }
+    autoSyncTimers.cancel('historyProgress')
     triggerSilentSync()
     return
   }
 
   // 批量窗口从第一条修改开始计时；每次播放都重新计时的话，连续听歌时永远等不到同步
-  if (historyBatchedTimer) return
-  historyBatchedTimer = setTimeout(() => {
-    historyBatchedTimer = null
-    triggerSilentSync()
-  }, delay)
+  autoSyncTimers.schedule('historyBatch', delay)
 }
 
 // 滚动位置保持（UI-009）：.content 是各路由共享的滚动容器，keep-alive 只缓存组件状态、
@@ -387,6 +431,7 @@ async function applySystemAccent() {
 
 // 切回窗口时重新读一次，用户在系统设置里换了强调色能跟上
 function handleWindowFocus() {
+  lightweightMode.cancelRelease()
   if (settingsStore.colorMode === 'system') void applySystemAccent()
 }
 
@@ -416,6 +461,8 @@ watch(
 )
 
 // 启动时初始化：加载同步配置 + 检查登录状态 + 自动同步
+let updateCheckTimer: ReturnType<typeof setTimeout> | null = null
+
 onMounted(async () => {
   // NVIDIA + WebKitGTK 下整页 opacity/transform 过渡会触发大面积重绘并闪烁；
   // 后端确认是 NVIDIA 后加类，让 CSS 把路由切换降为瞬时切换（不动画整页）。
@@ -452,23 +499,20 @@ onMounted(async () => {
       void router.push({ name: 'settings', query: { section: 'desktop_lyrics', focus: 'desktop-lyrics', at: String(Date.now()) } })
     },
   })
-  uninstallTray = installTrayBridge({
-    openNowPlaying: () => void openNowPlaying(),
-    flushBeforeQuit: flushBeforeExit,
-  })
   const syncStore = useSyncStore()
   const authStore = useAuthStore()
   window.addEventListener('beforeunload', handleBeforeUnload)
   window.addEventListener('pagehide', handleBeforeUnload)
   // 播放统计和媒体键在首曲之前接入，托盘也可以启动刚恢复的队列
-  usePlaybackStatsStore().attach()
+  usePlaybackStatsStore().attach(trayRestore)
+  finishPageReload()
+  uninstallPlayHistorySync = installPlatformPlayHistorySync(
+    trayPlayHistoryResumeMs(trayRestore, player.loadedPlaybackTrackKey),
+  )
+  uninstallTrackMood = installTrackMoodRecognition()
   if (isTauri()) player.initEvents()
-  try {
-    unlistenCloseRequested = await getCurrentWindow().onCloseRequested(handleCloseRequested)
-  } catch {
-    // 浏览器开发模式没有原生窗口事件时依赖 pagehide/beforeunload
-  }
-
+  // 启动后稍等再检查更新，不和首屏加载、恢复播放抢网络；从托盘重建页面不是新的启动
+  if (isTauri() && !trayRestore) updateCheckTimer = setTimeout(() => void useUpdateStore().checkOnLaunch(), 8_000)
   // Rust 配置是启动后的规范来源，本地影子只负责首屏快速显示
   const shortcutActions: ShortcutActions = {
     togglePlay: () => void player.togglePlayPause(),
@@ -482,14 +526,7 @@ onMounted(async () => {
     adjustVolume: (delta) => {
       void player.setVolume(Math.max(0, Math.min(1, player.volume + delta)))
     },
-    toggleMute: () => {
-      if (player.volume > 0) {
-        volumeBeforeMute = player.volume
-        void player.setVolume(0)
-      } else {
-        void player.setVolume(volumeBeforeMute || 0.5)
-      }
-    },
+    toggleMute: () => void player.setVolume(muteToggledVolume(player.volume)),
     toggleNowPlaying: () => {
       if (isNowPlayingOpen.value) void closeNowPlaying()
       else if (player.hasPlaybackSession) openNowPlaying()
@@ -505,9 +542,9 @@ onMounted(async () => {
         input?.focus()
         input?.select()
       })
-      // 已在探索页 / 首页时直接聚焦页内搜索框，不能重新 push 把 ?q= 冲掉
-      const routeName = router.currentRoute.value.name
-      if ((routeName === 'explore' || routeName === 'home') && !isNowPlayingOpen.value) focusInput()
+      // 页面自己有搜索框（首页、探索页、设置）时直接聚焦，不能重新 push 把 ?q= 冲掉
+      const searchable = ['explore', 'home', 'settings'].includes(String(router.currentRoute.value.name))
+      if (searchable && !isNowPlayingOpen.value) focusInput()
       else void router.push({ name: 'explore' }).then(focusInput)
     },
     toggleShuffle: () => player.toggleShuffle(),
@@ -520,18 +557,41 @@ onMounted(async () => {
       void toggle.catch(() => useToastStore().error(i18n.global.t('player.desktop_lyrics_failed')))
     },
     showWindow: () => {
-      const appWindow = getCurrentWindow()
-      void appWindow.unminimize().then(() => appWindow.show()).then(() => appWindow.setFocus()).catch(() => {})
+      void invoke('reveal_main_window').catch(() => { /* 浏览器开发模式没有原生窗口 */ })
     },
     // 覆盖所有实际存在的弹层根类，弹层打开时不响应全局播放快捷键（UI-002）
     isOverlayOpen: () => document.querySelector(
-      '.m3-dialog-overlay, .dialog-overlay, .context-menu-overlay, .atp-overlay, .lt-overlay, .queue-overlay, .comments-overlay, .notif-overlay, .debug-dialog-overlay',
+      '.m3-dialog-overlay, .dialog-overlay, .context-menu-overlay, .atp-overlay, .lt-overlay, .queue-overlay, .comments-overlay, .home-panel-overlay, .debug-dialog-overlay',
     ) !== null,
   }
-  uninstallShortcuts = installGlobalShortcuts(shortcutActions, () => settingsStore.shortcutBindings)
+  uninstallShortcuts = installGlobalShortcuts(
+    shortcutActions,
+    () => settingsStore.shortcutBindings,
+    () => settingsStore.globalShortcutsEnabled,
+  )
+  uninstallGlobalMouseShortcuts = listenGlobalMouseShortcuts(
+    shortcutActions,
+    () => settingsStore.shortcutBindings,
+    () => settingsStore.globalShortcutsEnabled,
+  )
+  // 在第一次 await 之前发起所有播放、托盘和快捷键监听，重建窗口时才能接到待处理的事件。
+  uninstallTray = installTrayBridge({
+    openNowPlaying: () => void openNowPlaying(),
+    onShow: lightweightMode.cancelRelease,
+    onShortcut: (action, pressedAt) => {
+      if (!pressReachedPageShortcuts(pressedAt)) runShortcutAction(action, shortcutActions)
+    },
+    flushBeforeQuit: flushBeforeExit,
+  })
+  try {
+    unlistenCloseRequested = await getCurrentWindow().onCloseRequested(handleCloseRequested)
+  } catch {
+    // 浏览器开发模式没有原生窗口事件时依赖 pagehide/beforeunload
+  }
   // 背景图模式下吸顶栏只在正文滚到它下面时才显示玻璃
   if (contentRef.value) uninstallScrolledState = installScrolledState(contentRef.value)
-  // 鼠标侧键 / Alt+←→：后退时先收起播放页，再走路由历史
+  // 鼠标侧键 / Alt+←→：后退时先收起播放页，再走路由历史。
+  // 必须在快捷键之后注册：按键或侧键绑了快捷键时由快捷键先 preventDefault 认领，历史导航据此让位
   uninstallHistoryNavigation = installHistoryNavigation({
     back: () => {
       if (isNowPlayingOpen.value) void closeNowPlaying()
@@ -566,8 +626,8 @@ onMounted(async () => {
   window.addEventListener('focus', handleWindowFocus)
   setLocale(settingsStore.locale, false)
   void adoptManagedBackgroundImage()
-  await player.applyPersistedSettings()
-  if (route.name === 'home' && settingsStore.defaultScreen !== 'home') {
+  if (!trayRestore) await player.applyPersistedSettings()
+  if (!trayRestore && route.name === 'home' && settingsStore.defaultScreen !== 'home') {
     await router.replace({ name: settingsStore.defaultScreen })
   }
   try {
@@ -583,26 +643,15 @@ onMounted(async () => {
     likedSongs.start(),
   ])
 
-  periodicSyncTimer = setInterval(() => {
-    void syncStore.syncAuto(true)
-  }, PERIODIC_SYNC_MS)
-
-  // 自动同步（配置开启且已配置），静默模式
-  void syncStore.syncAuto(true)
+  // 从托盘重建的页面接着上一个页面的计时；释放期间到期的同步在这里立即补上
+  autoSyncTimers.schedule('periodic', PERIODIC_SYNC_MS)
+  autoSyncTimers.start()
 
   // 账号状态就绪后再接着下上次没下完的任务（解析地址需要登录态）
   void useDownloadStore().resumePendingDownloads().catch(error => appLog.warn('Resume pending downloads failed:', error))
 
-  // 云端歌单先用上次的缓存显示，这里在后台按已登录的账号各刷新一份，进音乐库时就是新的。
-  // 关了国际化就没有 YouTube 入口，不去请求它
-  const recommend = useRecommendStore()
-  const prefetched = settingsStore.internationalizationEnabled
-    ? ['netease', 'bilibili', 'youtube'] as const
-    : ['netease', 'bilibili'] as const
-  for (const platform of prefetched) {
-    if (authStore[platform].loggedIn) void recommend.ensureUserPlaylists(platform, { quiet: true })
-  }
-  if (authStore.netease.loggedIn) void recommend.ensureUserAlbums({ quiet: true })
+  // 轻量模式下切歌、媒体键都会重建页面，启动时的同步和预取只在真正启动、或用户主动刷新页面时跑一次
+  if (!trayRestore || trayRestore.pageReload) refreshOnLaunch()
 
   // 监听后端 playlists-changed 事件，防抖触发自动同步；同步自己写回的歌单带 "sync" 标记，不再触发
   unlistenPlaylistChanged = await listen<string | null>('playlists-changed', (event) => {
@@ -617,11 +666,14 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  if (updateCheckTimer) clearTimeout(updateCheckTimer)
   uninstallDesktopLyrics?.()
   uninstallDesktopLyrics = null
   void player.flushPlayerState()
   uninstallShortcuts?.()
   uninstallShortcuts = null
+  uninstallGlobalMouseShortcuts?.()
+  uninstallGlobalMouseShortcuts = null
   uninstallHistoryNavigation?.()
   uninstallHistoryNavigation = null
   uninstallScrolledState?.()
@@ -632,12 +684,9 @@ onUnmounted(() => {
   window.removeEventListener('beforeunload', handleBeforeUnload)
   window.removeEventListener('pagehide', handleBeforeUnload)
   window.removeEventListener('focus', handleWindowFocus)
-  resetFlipState()
+  coverFlight?.dispose()
   if (nowPlayingMotionTimer) clearTimeout(nowPlayingMotionTimer)
-  if (debounceSyncTimer) clearTimeout(debounceSyncTimer)
-  if (historyBatchedTimer) clearTimeout(historyBatchedTimer)
-  if (historyProgressTimer) clearTimeout(historyProgressTimer)
-  if (periodicSyncTimer) clearInterval(periodicSyncTimer)
+  autoSyncTimers.dispose()
   likedSongs.stop()
   window.removeEventListener(HISTORY_CHANGED_EVENT, scheduleHistorySync)
   if (unlistenPlaylistChanged) unlistenPlaylistChanged()
@@ -645,6 +694,10 @@ onUnmounted(() => {
   if (unlistenCloseRequested) unlistenCloseRequested()
   uninstallTray?.()
   uninstallTray = null
+  uninstallPlayHistorySync?.()
+  uninstallPlayHistorySync = null
+  uninstallTrackMood?.()
+  uninstallTrackMood = null
 })
 </script>
 
@@ -658,12 +711,12 @@ onUnmounted(() => {
       :opacity="settingsStore.backgroundImageAlpha"
       :dim="settingsStore.backgroundImageDim"
     />
-    <SideNav class="app-side-nav" :inert="isNowPlayingOpen || undefined" />
+    <SideNav class="app-side-nav" :class="{ covered: isPageCovered }" :inert="isPageCovered || undefined" />
     <main
       ref="contentRef"
       class="content"
-      :class="{ 'has-mini-player': hasMiniPlayer }"
-      :inert="isNowPlayingOpen || undefined"
+      :class="{ 'has-mini-player': hasMiniPlayer, covered: isPageCovered }"
+      :inert="isPageCovered || undefined"
     >
       <!-- 顶栏这一行的窗口拖动区：吸附在滚动区顶部，页面的吸顶栏会盖在它上面并自带拖动区 -->
       <div class="content-drag-strip" data-tauri-drag-region aria-hidden="true" />
@@ -687,15 +740,21 @@ onUnmounted(() => {
       <MiniPlayer
         v-if="hasMiniPlayer && !isNowPlayingOpen"
         ref="miniPlayerRef"
-        :cover-hidden-by-flip="hideMiniCoverForFlip"
         :cover-fallback-src="miniCoverFallbackSrc"
-        :key="`mini:${transitionTrackKey}:${playerTransitionPulse}`"
         @expand="openNowPlaying()"
+        @toggle-queue="miniPlayerPanelsRef?.toggleQueue()"
+        @toggle-listen-together="miniPlayerPanelsRef?.toggleListenTogether()"
+        @open-track-menu="miniPlayerPanelsRef?.openTrackMenu($event)"
       />
     </transition>
+    <MiniPlayerPanels
+      v-if="hasMiniPlayer && !isNowPlayingOpen"
+      ref="miniPlayerPanelsRef"
+      @expand="openNowPlaying()"
+    />
 
     <!-- NowPlaying 全屏覆盖 -->
-    <transition :key="nowPlayingBoundaryKey" name="slide-up">
+    <transition :key="nowPlayingBoundaryKey" :css="false" @enter="slidePageIn" @leave="slidePageOut">
       <NowPlaying
         v-if="isNowPlayingOpen"
         ref="nowPlayingRef"
@@ -719,32 +778,21 @@ onUnmounted(() => {
       @toggle-more="nowPlayingRef?.toggleMore?.()"
     />
 
-    <Transition name="flip-cover-fade">
-      <div
-        v-if="flipOverlay && flipOverlayStyle"
-        class="flip-cover-overlay"
-        :class="{
-          'flip-cover-overlay--opening': flipTransitionMode === 'opening',
-          'flip-cover-overlay--closing': flipTransitionMode === 'closing',
-        }"
-        :style="flipOverlayStyle"
-      >
-        <img :src="flipOverlay.src" class="flip-cover-img" referrerpolicy="no-referrer" />
-      </div>
-    </Transition>
-
     <M3Dialog
       :open="linuxNoticeOpen"
       icon="info"
-      :title="t('settings.linux_test_notice_title')"
+      :title="t('settings.linux_notice_title')"
       :cancel-text="t('common.close')"
-      :confirm-text="t('settings.linux_test_notice_ack')"
+      :confirm-text="t('settings.linux_notice_ack')"
       @cancel="linuxNoticeOpen = false"
       @confirm="linuxNoticeOpen = false"
-    >{{ t('settings.linux_test_notice_body') }}</M3Dialog>
+    >{{ t('settings.linux_notice_body') }}</M3Dialog>
 
     <AppToast />
     <BiliVideoPartsDialog />
+    <UpdateDialog />
+    <SyncUpgradeDialog />
+    <GraphicsCompatNotice />
   </div>
 </template>
 
@@ -762,6 +810,10 @@ onUnmounted(() => {
   position: relative;
   z-index: 2;
 }
+
+/* 被播放页盖住时不渲染：里面的动画、模糊都不再占 CPU，滚动位置保留 */
+.app-side-nav.covered,
+.content.covered { content-visibility: hidden; }
 
 .content {
   flex: 1;
@@ -816,7 +868,8 @@ onUnmounted(() => {
 
   &.np-underlay-scrim--visible {
     opacity: 1;
-    transition-duration: 320ms;
+    /* 播放页要等第一帧画完才起步，遮罩晚一点跟上，不会先黑一下 */
+    transition: opacity 360ms ease-in-out 80ms;
   }
 }
 
@@ -835,49 +888,6 @@ onUnmounted(() => {
 }
 .mini-enter-leave-to {
   transform: translateY(100%);
-  opacity: 0;
-}
-
-.flip-cover-overlay {
-  position: fixed;
-  z-index: 350;
-  overflow: hidden;
-  pointer-events: none;
-  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.36);
-  transition:
-    left 520ms cubic-bezier(0.22, 1, 0.36, 1),
-    top 520ms cubic-bezier(0.22, 1, 0.36, 1),
-    width 520ms cubic-bezier(0.22, 1, 0.36, 1),
-    height 520ms cubic-bezier(0.22, 1, 0.36, 1),
-    border-radius 520ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 180ms ease;
-}
-
-.flip-cover-overlay--opening {
-  box-shadow: none;
-  transition:
-    left 360ms cubic-bezier(0.22, 1, 0.36, 1),
-    top 360ms cubic-bezier(0.22, 1, 0.36, 1),
-    width 360ms cubic-bezier(0.22, 1, 0.36, 1),
-    height 360ms cubic-bezier(0.22, 1, 0.36, 1),
-    border-radius 360ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 120ms ease;
-}
-
-.flip-cover-img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  display: block;
-}
-
-.flip-cover-fade-enter-active,
-.flip-cover-fade-leave-active {
-  transition: opacity 160ms ease;
-}
-
-.flip-cover-fade-enter-from,
-.flip-cover-fade-leave-to {
   opacity: 0;
 }
 </style>

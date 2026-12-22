@@ -474,70 +474,104 @@ impl PlaylistStore {
         ) {
             return false;
         }
-        let len = self.playlists.len();
+        let modified_at = self
+            .playlists
+            .iter()
+            .filter(|playlist| playlist.id == id)
+            .map(|playlist| clamp_u64(playlist.modified_at))
+            .max();
+        let Some(modified_at) = modified_at else {
+            return false;
+        };
         self.playlists.retain(|p| p.id != id);
-        let deleted = self.playlists.len() < len;
-        if deleted {
-            if !self.deleted_playlist_ids.contains(&id) {
-                self.deleted_playlist_ids.push(id);
-            }
-            // 删除时间只在第一次删除时记下，再删一次不会把它往后推
-            self.deleted_playlist_times
-                .entry(id)
-                .or_insert_with(|| chrono::Utc::now().timestamp_millis());
+        if !self.deleted_playlist_ids.contains(&id) {
+            self.deleted_playlist_ids.push(id);
         }
-        deleted
+        // 删除时间只在第一次删除时记下，再删一次不会把它往后推。
+        // 歌单可能由时钟偏快的设备改过，删除不能早于最后修改，否则同步时会输给云端那份而复活
+        self.deleted_playlist_times
+            .entry(id)
+            .or_insert_with(|| chrono::Utc::now().timestamp_millis().max(modified_at));
+        true
     }
 
     pub fn record_playlist_song_deletion(&mut self, deletion: SyncPlaylistSongDeletion) {
-        let mut deletion = deletion;
-        deletion.removed_membership_tokens =
-            normalize_sync_causal_tokens(&deletion.removed_membership_tokens);
-        let identity = deletion.identity();
+        self.record_playlist_song_deletions([deletion]);
+    }
 
-        if deletion.removed_membership_tokens.is_empty() {
-            if let Some(existing) = self.playlist_song_deletions.iter_mut().find(|existing| {
-                existing.identity() == identity && existing.removed_membership_tokens.is_empty()
-            }) {
-                if deletion_snapshot_cmp(&deletion, existing).is_ge() {
-                    *existing = deletion;
-                }
-            } else {
-                self.playlist_song_deletions.push(deletion);
-            }
-            return;
+    /// 依次记下删除：同一首歌不带令牌的墓碑留较新的一条，带令牌的合并成一条
+    pub fn record_playlist_song_deletions(
+        &mut self,
+        deletions: impl IntoIterator<Item = SyncPlaylistSongDeletion>,
+    ) {
+        #[derive(Default)]
+        struct Slots {
+            legacy: Option<usize>,
+            causal: Vec<usize>,
         }
-
-        let mut causal_snapshots: Vec<SyncPlaylistSongDeletion> = self
-            .playlist_song_deletions
-            .iter()
-            .filter(|existing| {
-                existing.identity() == identity && !existing.removed_membership_tokens.is_empty()
-            })
-            .cloned()
-            .collect();
-        causal_snapshots.push(deletion);
-        let mut merged = causal_snapshots
-            .iter()
-            .max_by(|left, right| deletion_snapshot_cmp(left, right))
-            .cloned()
-            .expect("causal deletion snapshot must exist");
-        merged.removed_membership_tokens = normalize_sync_causal_tokens(
-            &causal_snapshots
-                .iter()
-                .flat_map(|snapshot| snapshot.removed_membership_tokens.iter().cloned())
-                .collect::<Vec<_>>(),
-        );
-        self.playlist_song_deletions.retain(|existing| {
-            existing.identity() != identity || existing.removed_membership_tokens.is_empty()
-        });
-        self.playlist_song_deletions.push(merged);
+        let mut slots: Vec<Option<SyncPlaylistSongDeletion>> =
+            std::mem::take(&mut self.playlist_song_deletions)
+                .into_iter()
+                .map(Some)
+                .collect();
+        let mut index: HashMap<String, Slots> = HashMap::new();
+        for (position, existing) in slots.iter().flatten().enumerate() {
+            let known = index.entry(existing.identity()).or_default();
+            if !existing.removed_membership_tokens.is_empty() {
+                known.causal.push(position);
+            } else if known.legacy.is_none() {
+                known.legacy = Some(position);
+            }
+        }
+        for mut deletion in deletions {
+            deletion.removed_membership_tokens =
+                normalize_sync_causal_tokens(&deletion.removed_membership_tokens);
+            let known = index.entry(deletion.identity()).or_default();
+            if deletion.removed_membership_tokens.is_empty() {
+                match known.legacy {
+                    Some(position) => {
+                        if slots[position].as_ref().is_none_or(|existing| {
+                            deletion_snapshot_cmp(&deletion, existing).is_ge()
+                        }) {
+                            slots[position] = Some(deletion);
+                        }
+                    }
+                    None => {
+                        known.legacy = Some(slots.len());
+                        slots.push(Some(deletion));
+                    }
+                }
+                continue;
+            }
+            let mut tokens = deletion.removed_membership_tokens.clone();
+            let mut merged = deletion;
+            for position in known.causal.drain(..).rev() {
+                let Some(existing) = slots[position].take() else {
+                    continue;
+                };
+                tokens.extend_from_slice(&existing.removed_membership_tokens);
+                if deletion_snapshot_cmp(&existing, &merged).is_gt() {
+                    merged = existing;
+                }
+            }
+            merged.removed_membership_tokens = normalize_sync_causal_tokens(&tokens);
+            known.causal.push(slots.len());
+            slots.push(Some(merged));
+        }
+        self.playlist_song_deletions = slots.into_iter().flatten().collect();
     }
 
     pub fn clear_playlist_song_deletion(&mut self, playlist_id: &str, song: &SyncSong) {
+        self.clear_playlist_song_deletions(playlist_id, std::slice::from_ref(song));
+    }
+
+    /// 重新加入歌曲时撤掉不带令牌的墓碑；带令牌的只作用于被删的那次加入，继续保留
+    pub fn clear_playlist_song_deletions(&mut self, playlist_id: &str, songs: &[SyncSong]) {
+        let keys: HashSet<String> = songs.iter().flat_map(SyncSong::identity_keys).collect();
         self.playlist_song_deletions.retain(|deletion| {
-            !deletion.matches_song(playlist_id, song)
+            deletion.playlist_id != playlist_id
                 || !deletion.removed_membership_tokens.is_empty()
+                || !keys.contains(&deletion.song_identity_key())
         });
     }
 
@@ -599,13 +633,52 @@ fn list_summaries_from(connection: &Connection) -> AppResult<Vec<PlaylistSummary
 
 /// 单个歌单的成员；歌单不存在时返回 None
 pub fn load_playlist_tracks(playlist_id: i64) -> AppResult<Option<Vec<TrackInfo>>> {
-    db::user_db()?.read(|connection| load_playlist_tracks_from(connection, playlist_id))
+    // 占着连接时只把原文读出来，几百首歌的 JSON 放到外面解析，不挡住别的读写
+    db::user_db()?
+        .read(|connection| load_member_payloads(connection, playlist_id))?
+        .map(|payloads| {
+            payloads
+                .iter()
+                .map(|payload| parse_member(payload))
+                .collect()
+        })
+        .transpose()
 }
 
-fn load_playlist_tracks_from(
+/// 给界面的歌单内容：去掉重复成员、补上歌单内的键，直接转成 JSON 文本。
+/// 只用来认歌的地方不需要歌词，去掉后内容小一个数量级
+pub fn playlist_tracks_json(playlist_id: i64, without_lyrics: bool) -> AppResult<(usize, String)> {
+    let stored = load_playlist_tracks(playlist_id)?
+        .ok_or_else(|| AppError::NotFound("Playlist not found".into()))?;
+    let tracks = displayed_tracks(stored, without_lyrics);
+    Ok((tracks.len(), serde_json::to_string(&tracks)?))
+}
+
+fn displayed_tracks(stored: Vec<TrackInfo>, without_lyrics: bool) -> Vec<TrackInfo> {
+    let mut seen = HashSet::new();
+    stored
+        .into_iter()
+        .filter_map(|mut track| {
+            let key = crate::sync::manager::playlist_track_identity_key_pub(&track);
+            if track.id.is_empty() || !seen.insert(key.clone()) {
+                return None;
+            }
+            track.playlist_key = Some(key);
+            if let Some(song) = track.sync_payload.as_mut().filter(|_| without_lyrics) {
+                song.matched_lyric = None;
+                song.matched_translated_lyric = None;
+                song.original_lyric = None;
+                song.original_translated_lyric = None;
+            }
+            Some(track)
+        })
+        .collect()
+}
+
+fn load_member_payloads(
     connection: &Connection,
     playlist_id: i64,
-) -> AppResult<Option<Vec<TrackInfo>>> {
+) -> AppResult<Option<Vec<String>>> {
     let exists = connection
         .query_row(
             "SELECT 1 FROM local_playlist WHERE playlist_id = ?1",
@@ -624,11 +697,7 @@ fn load_playlist_tracks_from(
     let payloads = statement
         .query_map([playlist_id], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
-    payloads
-        .iter()
-        .map(|payload| parse_member(payload))
-        .collect::<AppResult<_>>()
-        .map(Some)
+    Ok(Some(payloads))
 }
 
 /// 全部歌单成员（按歌单展示顺序拼接），可选按来源过滤
@@ -845,6 +914,31 @@ mod tests {
     }
 
     #[test]
+    fn displayed_tracks_drop_duplicates_and_optionally_lyrics() {
+        let mut liked = track("netease:1", "");
+        liked.sync_payload = Some(crate::sync::models::SyncSong {
+            id: "1".into(),
+            matched_lyric: Some("[00:01]词".into()),
+            original_translated_lyric: Some("[00:01]译".into()),
+            audio_id: Some("BV1".into()),
+            ..Default::default()
+        });
+        let stored = || vec![liked.clone(), liked.clone(), track("", "")];
+
+        let full = displayed_tracks(stored(), false);
+        assert_eq!(full.len(), 1);
+        assert!(full[0].playlist_key.is_some());
+        let song = full[0].sync_payload.as_ref().unwrap();
+        assert_eq!(song.matched_lyric.as_deref(), Some("[00:01]词"));
+
+        let slim = displayed_tracks(stored(), true);
+        assert_eq!(slim[0].playlist_key, full[0].playlist_key);
+        let song = slim[0].sync_payload.as_ref().unwrap();
+        assert!(song.matched_lyric.is_none() && song.original_translated_lyric.is_none());
+        assert_eq!(song.audio_id.as_deref(), Some("BV1"));
+    }
+
+    #[test]
     fn removed_playlists_cascade_their_members() {
         let database = UserDatabase::open_in_memory().unwrap();
         let mut store = PlaylistStore::default();
@@ -898,14 +992,14 @@ mod tests {
         let first = store.playlists[0].id;
         assert_eq!(
             database
-                .read(|connection| load_playlist_tracks_from(connection, first))
+                .read(|connection| load_member_payloads(connection, first))
                 .unwrap()
                 .unwrap()
                 .len(),
             1
         );
         assert!(database
-            .read(|connection| load_playlist_tracks_from(connection, 404))
+            .read(|connection| load_member_payloads(connection, 404))
             .unwrap()
             .is_none());
     }
@@ -1103,6 +1197,106 @@ mod tests {
             merged.removed_membership_tokens,
             vec![token("desktop", 1), token("phone", 1)]
         );
+    }
+
+    /// 逐条记录、逐首清理的原有做法，用来核对批量版本
+    fn record_one_by_one(
+        known: &mut Vec<SyncPlaylistSongDeletion>,
+        mut deletion: SyncPlaylistSongDeletion,
+    ) {
+        deletion.removed_membership_tokens =
+            normalize_sync_causal_tokens(&deletion.removed_membership_tokens);
+        let identity = deletion.identity();
+        if deletion.removed_membership_tokens.is_empty() {
+            let existing = known.iter_mut().find(|existing| {
+                existing.identity() == identity && existing.removed_membership_tokens.is_empty()
+            });
+            match existing {
+                Some(existing) if deletion_snapshot_cmp(&deletion, existing).is_ge() => {
+                    *existing = deletion;
+                }
+                Some(_) => {}
+                None => known.push(deletion),
+            }
+            return;
+        }
+        let same = |existing: &SyncPlaylistSongDeletion| {
+            existing.identity() == identity && !existing.removed_membership_tokens.is_empty()
+        };
+        let mut snapshots: Vec<_> = known.iter().filter(|e| same(e)).cloned().collect();
+        snapshots.push(deletion);
+        let latest = snapshots.iter().max_by(|a, b| deletion_snapshot_cmp(a, b));
+        let mut merged = latest.unwrap().clone();
+        let tokens: Vec<_> = snapshots
+            .iter()
+            .flat_map(|snapshot| snapshot.removed_membership_tokens.clone())
+            .collect();
+        merged.removed_membership_tokens = normalize_sync_causal_tokens(&tokens);
+        known.retain(|existing| !same(existing));
+        known.push(merged);
+    }
+
+    #[test]
+    fn batched_song_deletions_match_recording_them_one_by_one() {
+        let deletions: Vec<SyncPlaylistSongDeletion> = (0..300_i64)
+            .map(|index| {
+                let tokens = (0..index % 3)
+                    .map(|offset| token("phone", index * 7 % 11 + offset))
+                    .collect();
+                SyncPlaylistSongDeletion {
+                    playlist_id: (1 + index % 2).to_string(),
+                    song_id: (index * 5 % 13).to_string(),
+                    ..deletion(index * 17 % 40, ["a", "b"][index as usize % 2], tokens)
+                }
+            })
+            .collect();
+        let (earlier, added) = deletions.split_at(100);
+        let mut expected = Vec::new();
+        for deletion in &deletions {
+            record_one_by_one(&mut expected, deletion.clone());
+        }
+        let mut store = PlaylistStore::default();
+        store.record_playlist_song_deletions(earlier.iter().cloned());
+        store.record_playlist_song_deletions(added.iter().cloned());
+        let json =
+            |deletions: &[SyncPlaylistSongDeletion]| serde_json::to_value(deletions).unwrap();
+        assert_eq!(json(&store.playlist_song_deletions), json(&expected));
+
+        let songs: Vec<SyncSong> = [2, 3, 5, 40]
+            .iter()
+            .map(|id| SyncSong {
+                id: id.to_string(),
+                album: "netease".into(),
+                ..Default::default()
+            })
+            .collect();
+        for song in &songs {
+            expected.retain(|deletion| {
+                !deletion.matches_song("1", song) || !deletion.removed_membership_tokens.is_empty()
+            });
+        }
+        let before = store.playlist_song_deletions.len();
+        store.clear_playlist_song_deletions("1", &songs);
+        assert!(store.playlist_song_deletions.len() < before);
+        assert_eq!(json(&store.playlist_song_deletions), json(&expected));
+    }
+
+    /// 时钟偏快的设备刚改过的歌单，在本机看来修改时间在未来；删除必须不早于它才能在同步时成立
+    #[test]
+    fn deleting_a_playlist_edited_by_a_fast_clock_is_not_older_than_the_edit() {
+        let mut store = PlaylistStore::default();
+        let id = store.create("Mix".into()).id;
+        let future = chrono::Utc::now().timestamp_millis() + 600_000;
+        store.playlists[0].modified_at = future as u64;
+        assert!(store.delete(id));
+        assert_eq!(store.deletion_time(id), Some(future));
+
+        let id = store.create("Past".into()).id;
+        store.playlists[0].modified_at = 1;
+        let before = chrono::Utc::now().timestamp_millis();
+        assert!(store.delete(id));
+        assert!(store.deletion_time(id).unwrap() >= before);
+        assert!(!store.delete(id));
     }
 
     #[test]

@@ -24,6 +24,7 @@ use crate::metrics::{
     self, CommandStamps, FirstFrameProbe, MetricsReporter, OutputMetrics, StartKind,
 };
 use crate::pcm::PcmSource;
+use crate::processing::safety_limiter::SafetyLimiter;
 use crate::remote::{
     RemoteAudioSource, RemoteReadCancellation, SourceAudioInfo, SymphoniaAudioDecoder,
 };
@@ -38,7 +39,10 @@ mod loudness;
 mod output;
 mod output_device;
 mod pipeline;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+mod render_priority;
 mod resample;
+pub mod start_gate;
 mod transition;
 #[cfg(target_os = "windows")]
 mod wasapi_exclusive;
@@ -46,8 +50,10 @@ use control_loop::*;
 pub use exclusive_format::{
     exclusive_output_requested, set_exclusive_output, EXCLUSIVE_OUTPUT_SUPPORTED,
 };
+pub(crate) use loudness::register_file_scan;
 use loudness::*;
 use output::*;
+pub use output::{active_output_format, OutputFormatInfo};
 use output_device::*;
 pub use output_device::{list_audio_output_devices, AudioOutputDevice, OutputDeviceChangeRequest};
 use pipeline::*;
@@ -74,6 +80,8 @@ const DECODE_FULL_WAIT: Duration = Duration::from_millis(10);
 const DECODE_PAUSED_WAIT: Duration = Duration::from_millis(20);
 const READY_POLL: Duration = Duration::from_millis(20);
 const FADE_STEP: Duration = Duration::from_millis(10);
+/// 流出错后每次错误回调歇这么久再返回
+const STREAM_ERROR_BACKOFF: Duration = Duration::from_millis(20);
 const ANALYSIS_FRAME_SIZE: usize = 2_048;
 const PLAYBACK_SUPERSEDED: &str = "Playback request superseded";
 const SEEK_SUPERSEDED: &str = "Seek request superseded";
@@ -102,9 +110,19 @@ impl GenerationToken {
 
 struct GrowingSourceLifetime(GrowingAudioReader);
 
+impl GrowingSourceLifetime {
+    fn new(reader: GrowingAudioReader) -> Self {
+        reader.attach_source();
+        Self(reader)
+    }
+}
+
 impl Drop for GrowingSourceLifetime {
     fn drop(&mut self) {
-        self.0.abort();
+        // 换源时新源可能沿用同一块缓冲：只有最后一个源释放才中止
+        if self.0.detach_source() {
+            self.0.abort();
+        }
     }
 }
 
@@ -119,7 +137,7 @@ enum AudioSource {
 impl AudioSource {
     fn growing(reader: GrowingAudioReader, hint: u64) -> Self {
         // seek 重建会共享下载缓冲，只有最后一个源释放时才停止生产者
-        let lifetime = Arc::new(GrowingSourceLifetime(reader.clone()));
+        let lifetime = Arc::new(GrowingSourceLifetime::new(reader.clone()));
         Self::Growing(reader, hint, lifetime)
     }
 
@@ -209,6 +227,12 @@ impl AudioSource {
 }
 
 /// 读本地文件开头一段用于嗅探编码；读不了时交给后续的打开流程报告错误
+/// 从头打开一个本地文件的解码器，与播放走同一套嗅探和 FFmpeg 兜底
+pub(crate) fn open_file_decoder(path: &Path) -> Result<Box<dyn AudioDecoder>, String> {
+    let source = AudioSource::File(path.to_string_lossy().into_owned(), 0);
+    make_decoder_for_position(&source, 0, false)
+}
+
 fn sniff_file(path: &Path) -> Option<decoder::SniffedCodec> {
     let mut header = Vec::with_capacity(decoder::SNIFF_BYTES);
     std::fs::File::open(path)
@@ -284,14 +308,32 @@ enum AudioCmd {
     OutputDevicesListed {
         available: Vec<String>,
         default: Option<String>,
+        /// Linux 声音服务器下播放中在用的默认 sink 已消失（ALSA 枚举看不出来）
+        sound_server_sink_removed: bool,
+        /// 这轮观察开始时的共享播放代际，用来排除已被新播放请求取代的观察
+        observed_playback_generation: u64,
     },
     /// 输出设备失效（拔掉耳机/蓝牙断连等，由 cpal 流错误回调上报）。
     /// 控制线程收到后丢弃缓存的设备档案并以当前默认设备原地重建会话
     DeviceLost {
         playback_generation: u64,
         session_cancelled: Arc<AtomicBool>,
+        /// 设备本身没了（而不是流出了别的错）：正在播放就先暂停，不能改从外放出声
+        device_removed: bool,
     },
 }
+
+/// 控制线程因输出设备被拔出而自行暂停的那一刻；引擎据此把 `is_playing` 对齐为暂停
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OutputRemovedPause {
+    playback_generation: u64,
+    transition_generation: u64,
+}
+
+type OutputRemovedSignal = Arc<Mutex<Option<OutputRemovedPause>>>;
+
+/// 输出会话重建失败、会话已被丢弃的那次播放代际
+type OutputSessionLostSignal = Arc<Mutex<Option<u64>>>;
 
 #[derive(Clone)]
 pub struct PlaybackStarted {
@@ -362,9 +404,26 @@ struct PlaybackShared {
     effects: Arc<EffectsControl>,
     /// 这首歌的响度统计：解码线程写，输出回调读；同一首歌重建会话时沿用
     loudness: Arc<TrackLoudness>,
+    /// 从暂停恢复后，输出回调要丢掉暂停前记下的增益：暂停时设备不再回调，
+    /// 回调里来不及清掉它，否则恢复淡入的第一段会从暂停前的音量往下走
+    gain_reset: AtomicBool,
 }
 
 impl PlaybackShared {
+    /// 解除暂停；之前确实暂停过时让输出回调从当前目标增益起步
+    fn resume(&self) {
+        if self.paused.load(Ordering::Acquire) {
+            self.gain_reset.store(true, Ordering::Release);
+        }
+        self.paused.store(false, Ordering::Release);
+    }
+
+    /// 不带淡入的继续：淡出暂停停在 0 增益，不恢复的话整首歌都没有声音
+    fn resume_at_full_gain(&self) {
+        self.fade_gain.store(1.0);
+        self.resume();
+    }
+
     fn buffered_frames(&self) -> usize {
         self.ring.readable_samples() / self.channels.max(1)
     }
@@ -415,6 +474,9 @@ impl PlaybackShared {
 struct PlaybackSession {
     source: AudioSource,
     stream: OutputStream,
+    /// 本会话发布输出格式用的编号，见 [`OutputFormatSlot`]
+    output_id: u64,
+    output_format: OutputFormatInfo,
     shared: Arc<PlaybackShared>,
     worker: Option<JoinHandle<()>>,
     duration_ms: u64,
@@ -429,6 +491,11 @@ struct OutputDeviceProfile {
     name: String,
     /// 打开时是否请求了独占输出，切换开关后通过强制重建生效
     exclusive: bool,
+    /// 声音服务器（PipeWire / PulseAudio）的 ALSA PCM 按当前声道与格式接受的采样率范围；
+    /// 其他设备和平台为空。打开设备时查一次，换歌时不再探测
+    server_rates: Vec<(u32, u32)>,
+    /// 经正在运行的 PipeWire / PulseAudio 输出（只有 Linux 会为 true），共享流按它选设备缓冲
+    via_sound_server: bool,
 }
 
 impl OutputDeviceProfile {
@@ -458,13 +525,17 @@ impl OutputDeviceProfile {
             .default_output_config()
             .map_err(|error| format!("Could not query output format: {error}"))?;
         let sample_format = supported.sample_format();
-        let config = supported.into();
+        let config: StreamConfig = supported.into();
+        let server_rates = sound_server_rates(&device, &name, &config, sample_format);
+        let via_sound_server = served_by_running_sound_server(&name);
         Ok(Self {
             device,
             config,
             sample_format,
             name,
             exclusive: EXCLUSIVE_OUTPUT_SUPPORTED && exclusive_output_requested(),
+            server_rates,
+            via_sound_server,
         })
     }
 }
@@ -483,7 +554,7 @@ impl FileReleaseRequest {
 
 impl PlaybackSession {
     fn play(&self) -> Result<(), String> {
-        self.shared.paused.store(false, Ordering::Release);
+        self.shared.resume();
         // 唤醒可能在暂停态长睡的解码线程（见 spawn_decode_worker 的暂停等待）
         self.shared.wake.notify_all();
         self.stream.play()
@@ -503,6 +574,8 @@ impl PlaybackSession {
         // stop 是会话终态，此后只会读它的 source 重建新会话（seek 回滚也是）。
         // 独占流不能等会话 drop 才归还设备，否则同一设备上的新会话打不开
         self.stream.release_exclusive();
+        // 新会话可能要等远程数据好几秒才提交，这期间不能还报着已经停掉的格式
+        withdraw_output_format(self.output_id);
         if let Some(worker) = self.worker.take() {
             finish_decode_worker(&self.source, &self.shared, worker);
         }
@@ -514,7 +587,17 @@ impl PlaybackSession {
 
     /// 为新流让出设备、保留会话本身（源、时钟、响度），失败时仍能据此重建
     fn release_output_before_reopen(&mut self, next_exclusive: bool) -> bool {
-        self.stream.release_before_reopen(next_exclusive)
+        let released = self.stream.release_before_reopen(next_exclusive);
+        if released {
+            withdraw_output_format(self.output_id);
+        }
+        released
+    }
+
+    /// 正在用的输出格式；会话已停止或输出流已让出设备时没有
+    fn live_output_format(&self) -> Option<(u64, &OutputFormatInfo)> {
+        let live = !self.stream.is_released() && !self.shared.cancelled.load(Ordering::Acquire);
+        live.then_some((self.output_id, &self.output_format))
     }
 
     fn is_empty(&self) -> bool {
@@ -527,6 +610,7 @@ impl PlaybackSession {
 impl Drop for PlaybackSession {
     fn drop(&mut self) {
         self.stop();
+        self.stream.close();
     }
 }
 
@@ -560,6 +644,14 @@ pub struct PlayerEngine {
     ended_transition: Option<u64>,
     clock: Option<Arc<PlaybackClock>>,
     audio_info: Option<SourceAudioInfo>,
+    output_removed: OutputRemovedSignal,
+    /// 因拔出而暂停后的切换代际；seek 会带着它前进，其余控制推进代际即失效
+    output_removed_transition: Option<u64>,
+    /// 两段式淡入继续已发出、尚未 finish_fade_resume 时的切换代际
+    fade_resume_transition: Option<u64>,
+    /// 两段式淡出暂停已发出、尚未 finish_fade_pause 时的切换代际
+    fade_pause_transition: Option<u64>,
+    output_session_lost: OutputSessionLostSignal,
 }
 
 impl Default for PlayerEngine {

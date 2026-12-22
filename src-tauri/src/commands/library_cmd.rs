@@ -1,6 +1,7 @@
 use crate::state::{AppState, TrackInfo, TrackSource};
 use neri_common::error::{AppError, AppResult};
 use neri_library::library::{
+    favorite_playlist,
     playlist::{self, PlaylistStore},
     scanner,
 };
@@ -27,9 +28,9 @@ pub async fn scan_music_directory(
 #[tauri::command]
 pub async fn get_playlist_usage_stats() -> AppResult<Value> {
     tokio::task::spawn_blocking(|| {
-        let metadata = neri_library::db::user_db()?
-            .read(neri_library::sync::storage::load_archive_metadata)?;
-        playlist_usage_stats_value(&metadata.extensions)
+        let usage = neri_library::db::user_db()?
+            .read(neri_library::sync::storage::load_usage_extensions)?;
+        playlist_usage_stats_value(&usage)
     })
     .await
     .map_err(|error| AppError::Other(error.to_string()))?
@@ -321,49 +322,27 @@ fn reorder_store_playlists(store: &mut PlaylistStore, ordered_ids: &[i64], now: 
 }
 
 #[tauri::command]
-pub async fn get_playlist_tracks(id: PlaylistId) -> AppResult<Vec<TrackInfo>> {
+pub async fn get_playlist_tracks(
+    id: PlaylistId,
+    without_lyrics: Option<bool>,
+) -> AppResult<tauri::ipc::Response> {
     let id = id.into_i64()?;
     let started = Instant::now();
     log::info!(target: "playlist-io", "tracks begin playlist_id={}", id);
-    let queued_at = Instant::now();
-    let tracks = tokio::task::spawn_blocking(move || {
-        let worker_started = Instant::now();
-        log::info!(
-            target: "playlist-io",
-            "tracks worker started playlist_id={}, queued_ms={}",
-            id,
-            queued_at.elapsed().as_millis(),
-        );
-        let stored = playlist::load_playlist_tracks(id)?
-            .ok_or_else(|| AppError::NotFound("Playlist not found".into()))?;
-        let mut seen = std::collections::HashSet::new();
-        let tracks: Vec<TrackInfo> = stored
-            .into_iter()
-            .filter(|track| !track.id.is_empty() && seen.insert(playlist_track_key(track)))
-            .map(|mut track| {
-                track.playlist_key = Some(playlist_track_key(&track));
-                track
-            })
-            .collect();
-        log::info!(
-            target: "playlist-io",
-            "tracks worker finished playlist_id={}, count={}, worker_ms={}",
-            id,
-            tracks.len(),
-            worker_started.elapsed().as_millis(),
-        );
-        Ok::<Vec<TrackInfo>, AppError>(tracks)
+    let (count, json) = tokio::task::spawn_blocking(move || {
+        playlist::playlist_tracks_json(id, without_lyrics.unwrap_or(false))
     })
     .await
     .map_err(|e| AppError::Other(e.to_string()))??;
     log::info!(
         target: "playlist-io",
-        "tracks end playlist_id={}, count={}, elapsed_ms={}",
+        "tracks end playlist_id={}, count={}, bytes={}, elapsed_ms={}",
         id,
-        tracks.len(),
+        count,
+        json.len(),
         started.elapsed().as_millis(),
     );
-    Ok(tracks)
+    Ok(tauri::ipc::Response::new(json))
 }
 
 #[tauri::command]
@@ -418,72 +397,101 @@ pub async fn add_tracks_to_playlist(
     tracks: Vec<TrackInfo>,
 ) -> AppResult<usize> {
     let added = PlaylistStore::update(|store| {
-        let mut seen = std::collections::HashSet::new();
-        let new_tracks: Vec<TrackInfo> = {
-            let pl = store
-                .playlists
-                .iter()
-                .find(|p| p.id == playlist_id)
-                .ok_or_else(|| AppError::NotFound("Playlist not found".into()))?;
-            tracks
-                .into_iter()
-                .filter(|track| {
-                    let key = playlist_track_key(track);
-                    !track.id.is_empty()
-                        && !pl
-                            .tracks
-                            .iter()
-                            .any(|current| playlist_track_key(current) == key)
-                        && seen.insert(key)
-                })
-                .collect()
-        };
-
-        let added = new_tracks.len();
-        if added == 0 {
-            return Ok((0, false));
-        }
-        let newest_added_at = {
-            let pl = store
-                .playlists
-                .iter()
-                .find(|p| p.id == playlist_id)
-                .ok_or_else(|| AppError::NotFound("Playlist not found".into()))?;
-            next_track_added_at(&pl.tracks, added)
-        };
-        let tokens =
-            manager::next_sync_causal_tokens_pub(&crate::sync_state::TauriSyncState(&app), added)?;
-        let stamped_tracks: Vec<TrackInfo> = new_tracks
-            .into_iter()
-            .zip(tokens)
-            .enumerate()
-            .map(|(index, (track, token))| {
-                let added_at = newest_added_at.saturating_sub(index as i64).max(1);
-                stamp_track_for_playlist_insert(track, added_at, token)
-            })
-            .collect();
-        for track in &stamped_tracks {
-            if let Some(sync_song) = manager::tracks_to_sync_songs_pub(std::slice::from_ref(track))
-                .into_iter()
-                .next()
-            {
-                store.clear_playlist_song_deletion(&playlist_id.to_string(), &sync_song);
-            }
-        }
-        let pl = store
-            .playlists
-            .iter_mut()
-            .find(|p| p.id == playlist_id)
-            .ok_or_else(|| AppError::NotFound("Playlist not found".into()))?;
-        for track in stamped_tracks.into_iter().rev() {
-            pl.tracks.insert(0, track);
-        }
-        pl.modified_at = newest_added_at as u64;
-        Ok((added, true))
+        let added = insert_tracks(store, playlist_id, tracks, |count| sync_tokens(&app, count))?;
+        Ok((added, added > 0))
     })?;
     if added > 0 {
         let _ = app.emit("playlists-changed", ());
     }
+    Ok(added)
+}
+
+/// 新建歌单并放入歌曲，返回 (歌单 id, 实际名字, 加入的歌曲数)
+///
+/// 两步在同一次歌单读写里完成：加歌失败时什么都不保存，不会留下一个空歌单
+pub(crate) fn create_playlist_with_tracks(
+    app: &AppHandle,
+    name: &str,
+    tracks: Vec<TrackInfo>,
+) -> AppResult<(i64, String, usize)> {
+    let created = PlaylistStore::update(|store| {
+        let created = create_with_tracks(store, name, tracks, |count| sync_tokens(app, count))?;
+        Ok((created, true))
+    })?;
+    let _ = app.emit("playlists-changed", ());
+    Ok(created)
+}
+
+fn create_with_tracks(
+    store: &mut PlaylistStore,
+    name: &str,
+    tracks: Vec<TrackInfo>,
+    next_tokens: impl FnOnce(usize) -> AppResult<Vec<SyncCausalToken>>,
+) -> AppResult<(i64, String, usize)> {
+    let name = store.sanitized_name(name, None)?;
+    let id = store.create(name.clone()).id;
+    let added = insert_tracks(store, id, tracks, next_tokens)?;
+    Ok((id, name, added))
+}
+
+fn sync_tokens(app: &AppHandle, count: usize) -> AppResult<Vec<SyncCausalToken>> {
+    manager::next_sync_causal_tokens_pub(&crate::sync_state::TauriSyncState(app), count)
+}
+
+/// 把歌单里还没有的歌曲按给定顺序放到最前面，返回加入的数量
+fn insert_tracks(
+    store: &mut PlaylistStore,
+    playlist_id: i64,
+    tracks: Vec<TrackInfo>,
+    next_tokens: impl FnOnce(usize) -> AppResult<Vec<SyncCausalToken>>,
+) -> AppResult<usize> {
+    let new_tracks: Vec<TrackInfo> = {
+        let pl = store
+            .playlists
+            .iter()
+            .find(|p| p.id == playlist_id)
+            .ok_or_else(|| AppError::NotFound("Playlist not found".into()))?;
+        let mut seen: std::collections::HashSet<String> =
+            pl.tracks.iter().map(playlist_track_key).collect();
+        tracks
+            .into_iter()
+            .filter(|track| !track.id.is_empty() && seen.insert(playlist_track_key(track)))
+            .collect()
+    };
+
+    let added = new_tracks.len();
+    if added == 0 {
+        return Ok(0);
+    }
+    let newest_added_at = {
+        let pl = store
+            .playlists
+            .iter()
+            .find(|p| p.id == playlist_id)
+            .ok_or_else(|| AppError::NotFound("Playlist not found".into()))?;
+        next_track_added_at(&pl.tracks, added)
+    };
+    let tokens = next_tokens(added)?;
+    let stamped_tracks: Vec<TrackInfo> = new_tracks
+        .into_iter()
+        .zip(tokens)
+        .enumerate()
+        .map(|(index, (track, token))| {
+            let added_at = newest_added_at.saturating_sub(index as i64).max(1);
+            stamp_track_for_playlist_insert(track, added_at, token)
+        })
+        .collect();
+    store.clear_playlist_song_deletions(
+        &playlist_id.to_string(),
+        &manager::tracks_to_sync_songs_pub(&stamped_tracks),
+    );
+    let pl = store
+        .playlists
+        .iter_mut()
+        .find(|p| p.id == playlist_id)
+        .ok_or_else(|| AppError::NotFound("Playlist not found".into()))?;
+    pl.tracks.splice(0..0, stamped_tracks);
+    pl.modified_at = newest_added_at as u64;
     Ok(added)
 }
 
@@ -540,11 +548,10 @@ pub async fn record_playlist_open(
         let _guard = neri_library::library::playlist::lock_io();
         let mut changed = false;
         neri_library::db::user_db()?.write(|transaction| {
-            neri_library::sync::storage::update_archive_extensions(transaction, |extensions| {
+            neri_library::sync::storage::update_usage_extensions(transaction, |extensions| {
                 changed = neri_library::sync::merge::record_playlist_open(
                     extensions, &usage, &device_id, now,
                 );
-                Ok(())
             })
         })?;
         if changed {
@@ -728,11 +735,9 @@ pub async fn remove_tracks_from_playlist(
         pl.modified_at = chrono::Utc::now().timestamp_millis() as u64;
         let device_id =
             manager::get_or_create_device_id_pub(&crate::sync_state::TauriSyncState(&app));
-        for track in &removed_tracks {
-            let deletion =
-                manager::track_to_playlist_song_deletion_pub(playlist_id, track, device_id.clone());
-            store.record_playlist_song_deletion(deletion);
-        }
+        store.record_playlist_song_deletions(removed_tracks.iter().map(|track| {
+            manager::track_to_playlist_song_deletion_pub(playlist_id, track, device_id.clone())
+        }));
         Ok((removed, true))
     })?;
     if removed > 0 {
@@ -882,6 +887,83 @@ mod tests {
             tracks: Vec::new(),
             modified_at: 1,
         }
+    }
+
+    #[test]
+    fn creating_with_tracks_fails_as_a_whole() {
+        let mut store = PlaylistStore::default();
+        // PlaylistStore::update 只在闭包返回 Ok 时保存：取同步令牌失败必须让整次新建失败
+        let failed = create_with_tracks(&mut store, "Mix", vec![track("a", "A", None)], |_| {
+            Err(AppError::Other("sync state".into()))
+        });
+        assert!(failed.is_err());
+
+        let mut store = PlaylistStore::default();
+        store.playlists = vec![playlist(1, "Mix")];
+        let tokens = |count: usize| Ok((0..count).map(|_| SyncCausalToken::default()).collect());
+        let tracks = ["a", "b", "a"].map(|id| track(id, "A", None)).to_vec();
+        let (id, name, added) = create_with_tracks(&mut store, "Mix", tracks, tokens).unwrap();
+        assert_eq!((name.as_str(), added), ("Mix_2", 2));
+        let created = store.playlists.iter().find(|p| p.id == id).unwrap();
+        let ids: Vec<_> = created.tracks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["a", "b"],
+            "list order is kept and repeats are dropped"
+        );
+    }
+
+    #[test]
+    fn inserted_tracks_go_on_top_once_and_lift_only_their_own_legacy_deletions() {
+        let online = |id: u32| TrackInfo {
+            source: TrackSource::Netease,
+            ..track(&format!("netease:{id}"), "", None)
+        };
+        let mut store = PlaylistStore::default();
+        store.playlists = vec![playlist(1, "Mix")];
+        store.playlists[0].tracks = vec![online(9), online(1)];
+        let deletion = |id: u32, token: Option<i64>| {
+            let mut deletion =
+                manager::track_to_playlist_song_deletion_pub(1, &online(id), "phone".into());
+            deletion.removed_membership_tokens = token
+                .map(|counter| SyncCausalToken {
+                    device_id: "phone".into(),
+                    counter,
+                })
+                .into_iter()
+                .collect();
+            deletion
+        };
+        store.record_playlist_song_deletions([
+            deletion(2, None),
+            deletion(2, Some(1)),
+            deletion(4, None),
+        ]);
+
+        let tokens = |count: usize| {
+            Ok((1..=count)
+                .map(|counter| SyncCausalToken {
+                    device_id: "desktop".into(),
+                    counter: counter as i64,
+                })
+                .collect())
+        };
+        let tracks = [1, 2, 3, 2].map(online).to_vec();
+        assert_eq!(insert_tracks(&mut store, 1, tracks, tokens).unwrap(), 2);
+
+        let tracks = &store.playlists[0].tracks;
+        let ids: Vec<_> = tracks.iter().map(|track| track.id.as_str()).collect();
+        assert_eq!(ids, ["netease:2", "netease:3", "netease:9", "netease:1"]);
+        assert!(tracks[0].added_at > tracks[1].added_at);
+        let left: Vec<_> = store
+            .playlist_song_deletions
+            .iter()
+            .map(|deletion| {
+                let causal = !deletion.removed_membership_tokens.is_empty();
+                (deletion.song_id.as_str(), causal)
+            })
+            .collect();
+        assert_eq!(left, [("2", true), ("4", false)]);
     }
 
     #[test]
@@ -1139,6 +1221,89 @@ pub async fn set_artist_favorite(
     Ok(following)
 }
 
+fn resolve_playlist_favorite(
+    state: &AppState,
+    playlist: &favorite_playlist::PlaylistFavoriteInput,
+) -> AppResult<favorite_playlist::ResolvedPlaylistFavorite> {
+    let own_bili_mid = state
+        .auth
+        .lock()
+        .bilibili
+        .as_ref()
+        .and_then(|auth| auth.mid);
+    playlist.resolve(own_bili_mid)
+}
+
+/// 收藏 / 取消收藏平台歌单；曲目快照一起存下，同步到其它设备后离线也能打开
+#[tauri::command]
+pub async fn set_playlist_favorite(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    playlist: favorite_playlist::PlaylistFavoriteInput,
+    tracks: Vec<TrackInfo>,
+    favorite: bool,
+) -> AppResult<bool> {
+    let resolved = resolve_playlist_favorite(&state, &playlist)?;
+    let now = chrono::Utc::now().timestamp_millis();
+    let songs = manager::tracks_to_sync_songs_pub(&tracks);
+    let changed = manager::update_favorite_playlists(|favorites| {
+        if favorite {
+            favorite_playlist::add(favorites, resolved, songs, now);
+            Ok(true)
+        } else {
+            Ok(favorite_playlist::remove(
+                favorites,
+                &resolved.source,
+                &resolved.id,
+                now,
+            ))
+        }
+    })?;
+    if changed {
+        let _ = app.emit("playlists-changed", ());
+    }
+    Ok(favorite)
+}
+
+/// 已收藏的歌单打开后同步最新的名称、封面与曲目；未收藏时什么也不做
+#[tauri::command]
+pub async fn refresh_playlist_favorite(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    playlist: favorite_playlist::PlaylistFavoriteInput,
+    tracks: Vec<TrackInfo>,
+) -> AppResult<bool> {
+    let resolved = resolve_playlist_favorite(&state, &playlist)?;
+    let now = chrono::Utc::now().timestamp_millis();
+    let songs = manager::tracks_to_sync_songs_pub(&tracks);
+    // 每次打开歌单都会调用：先在副本上试算，没变化就不写库，也不让进行中的同步快照失效
+    let mut preview = manager::load_favorite_playlists()?;
+    if !favorite_playlist::refresh(&mut preview, resolved.clone(), songs.clone(), now) {
+        return Ok(false);
+    }
+    let changed = manager::update_favorite_playlists(|favorites| {
+        Ok(favorite_playlist::refresh(favorites, resolved, songs, now))
+    })?;
+    if changed {
+        let _ = app.emit("playlists-changed", ());
+    }
+    Ok(changed)
+}
+
+#[tauri::command]
+pub async fn is_playlist_favorite(
+    state: State<'_, AppState>,
+    playlist: favorite_playlist::PlaylistFavoriteInput,
+) -> AppResult<bool> {
+    let resolved = resolve_playlist_favorite(&state, &playlist)?;
+    let favorites = manager::load_favorite_playlists()?;
+    Ok(favorite_playlist::is_favorite(
+        &favorites,
+        &resolved.source,
+        &resolved.id,
+    ))
+}
+
 fn merge_followed_artists(
     favorites: &mut Vec<SyncFavoritePlaylist>,
     artists: Vec<ArtistFavoriteInput>,
@@ -1170,6 +1335,18 @@ fn merge_followed_artists(
 }
 
 fn artist_account_fingerprint(state: &AppState, source: &str) -> Option<Vec<(String, String)>> {
+    if source == "youtubeMusicArtist" {
+        let operations = state.auth_operations.lock();
+        let auth = state.auth.lock();
+        let generation = operations
+            .current(neri_platform::auth::coordination::AuthPlatform::Youtube)
+            .generation();
+        return auth
+            .youtube
+            .as_ref()
+            .filter(|auth| auth.has_login())
+            .map(|auth| youtube_account_fingerprint(generation, auth));
+    }
     let auth = state.auth.lock();
     let cookies = match source {
         "neteaseArtist" => {
@@ -1179,28 +1356,33 @@ fn artist_account_fingerprint(state: &AppState, source: &str) -> Option<Vec<(Str
                 .filter(|auth| auth.has_login())?
                 .cookies
         }
-        "youtubeMusicArtist" => {
-            &auth
-                .youtube
-                .as_ref()
-                .filter(|auth| auth.has_login())?
-                .cookies
-        }
         _ => return None,
     };
     let mut identity: Vec<_> = cookies
         .iter()
-        .filter(|cookie| match source {
-            "neteaseArtist" => cookie.name == "MUSIC_U",
-            _ => matches!(
-                cookie.name.as_str(),
-                "SAPISID" | "__Secure-3PAPISID" | "SID" | "LOGIN_INFO" | "authuser"
-            ),
-        })
+        .filter(|cookie| cookie.name == "MUSIC_U")
         .map(|cookie| (cookie.name.clone(), cookie.value.clone()))
         .collect();
     identity.sort();
     Some(identity)
+}
+
+/// 换号必然开启新的操作代际；SID、LOGIN_INFO 会随拉取时提交的会话更新正常轮换，不能拿来判断换号
+fn youtube_account_fingerprint(
+    generation: u64,
+    auth: &neri_platform::auth::state::YouTubeAuth,
+) -> Vec<(String, String)> {
+    vec![
+        ("generation".into(), generation.to_string()),
+        (
+            "SAPISID".into(),
+            auth.get_sapisid().unwrap_or_default().to_string(),
+        ),
+        (
+            "authuser".into(),
+            auth.selected_auth_user().unwrap_or("0").to_string(),
+        ),
+    ]
 }
 
 #[tauri::command]
@@ -1215,16 +1397,19 @@ pub async fn import_followed_artists(
     let artists = match source.as_str() {
         "neteaseArtist" => load_netease_followed_artists(&state).await?,
         "youtubeMusicArtist" => {
-            let auth = state
-                .auth
-                .lock()
-                .youtube
-                .clone()
-                .ok_or_else(|| AppError::Other("请先登录 YouTube".into()))?;
-            state
-                .youtube()
-                .get_followed_artists(&auth)
-                .await?
+            let (operation, auth) = crate::commands::auth_cmd::youtube_catalog_session(&state);
+            let auth = auth.ok_or_else(|| AppError::Other("请先登录 YouTube".into()))?;
+            let (artists, refreshed_auth) =
+                crate::commands::auth_cmd::youtube_catalog_client(&app, &state, operation)
+                    .get_followed_artists(&auth)
+                    .await?;
+            crate::commands::auth_cmd::commit_youtube_catalog_session(
+                &app,
+                &state,
+                operation,
+                refreshed_auth,
+            );
+            artists
                 .into_iter()
                 .map(|artist| ArtistFavoriteInput {
                     source: source.clone(),
@@ -1446,33 +1631,69 @@ fn parse_bili_artist_detail(profile: &Value, videos: &Value, page: u32) -> BiliA
 
 #[tauri::command]
 pub async fn get_youtube_artist_detail(
+    app: AppHandle,
     browse_id: String,
     state: State<'_, AppState>,
 ) -> AppResult<Value> {
-    let auth = state.auth.lock().youtube.clone();
-    state
-        .youtube()
-        .get_creator_detail(&browse_id, auth.as_ref())
-        .await
+    let (operation, auth) = youtube_artist_session(&app, &state).await;
+    let (data, refreshed_auth) =
+        crate::commands::auth_cmd::youtube_catalog_client(&app, &state, operation)
+            .get_creator_detail(&browse_id, auth.as_ref())
+            .await?;
+    crate::commands::auth_cmd::commit_youtube_catalog_session(
+        &app,
+        &state,
+        operation,
+        refreshed_auth,
+    );
+    Ok(data)
 }
 
 #[tauri::command]
 pub async fn get_youtube_artist_items(
+    app: AppHandle,
     browse_id: String,
     params: Option<String>,
     continuation: Option<String>,
     state: State<'_, AppState>,
 ) -> AppResult<Value> {
-    let auth = state.auth.lock().youtube.clone();
-    state
-        .youtube()
-        .get_creator_items(
-            &browse_id,
-            params.as_deref(),
-            continuation.as_deref(),
-            auth.as_ref(),
-        )
-        .await
+    let (operation, auth) = youtube_artist_session(&app, &state).await;
+    let (data, refreshed_auth) =
+        crate::commands::auth_cmd::youtube_catalog_client(&app, &state, operation)
+            .get_creator_items(
+                &browse_id,
+                params.as_deref(),
+                continuation.as_deref(),
+                auth.as_ref(),
+            )
+            .await?;
+    crate::commands::auth_cmd::commit_youtube_catalog_session(
+        &app,
+        &state,
+        operation,
+        refreshed_auth,
+    );
+    Ok(data)
+}
+
+/// 登录态歌手页先按节奏保鲜再取会话和操作代际（对齐 Android getCreatorDetail 的 refreshIfNeeded(force = false)）
+async fn youtube_artist_session(
+    app: &AppHandle,
+    state: &AppState,
+) -> (
+    neri_platform::auth::coordination::AuthOperation,
+    Option<neri_platform::auth::state::YouTubeAuth>,
+) {
+    let logged_in = state
+        .auth
+        .lock()
+        .youtube
+        .as_ref()
+        .is_some_and(neri_platform::auth::state::YouTubeAuth::has_login);
+    if logged_in {
+        crate::commands::auth_cmd::maybe_refresh_youtube_session(app, state, false).await;
+    }
+    crate::commands::auth_cmd::youtube_catalog_session(state)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1621,6 +1842,37 @@ fn parse_bili_artist_collection(raw: &Value, page: u32) -> BiliArtistCollection 
 mod artist_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn youtube_artist_import_treats_session_rotation_as_the_same_account() {
+        use neri_platform::auth::state::{CookieEntry, YouTubeAuth};
+        let auth = |sapisid: &str, sid: &str, auth_user: Option<&str>| YouTubeAuth {
+            cookies: [("SAPISID", sapisid), ("SID", sid), ("LOGIN_INFO", sid)]
+                .into_iter()
+                .map(|(name, value)| CookieEntry {
+                    name: name.into(),
+                    value: value.into(),
+                    domain: ".youtube.com".into(),
+                })
+                .collect(),
+            nickname: None,
+            avatar_url: None,
+            auth_user: auth_user.map(String::from),
+        };
+        let before = youtube_account_fingerprint(3, &auth("account", "sid-old", None));
+        // 拉取期间提交的会话更新换了 SID / LOGIN_INFO，账号没变
+        assert_eq!(
+            youtube_account_fingerprint(3, &auth("account", "sid-new", Some("0"))),
+            before
+        );
+        for changed in [
+            youtube_account_fingerprint(4, &auth("account", "sid-old", None)),
+            youtube_account_fingerprint(3, &auth("other", "sid-old", None)),
+            youtube_account_fingerprint(3, &auth("account", "sid-old", Some("1"))),
+        ] {
+            assert_ne!(changed, before);
+        }
+    }
 
     fn artist(id: &str) -> ArtistFavoriteInput {
         ArtistFavoriteInput {

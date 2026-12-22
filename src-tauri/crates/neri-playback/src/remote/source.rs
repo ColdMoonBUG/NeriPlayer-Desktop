@@ -11,7 +11,7 @@ impl RemoteAudioSource {
         let mut end = contiguous_cached_end(&self.inner, 0);
         while end < target {
             // Shares any in-flight fetch, including the remainder of a cold probe.
-            self.fetch_physical_range(end, (target - end) as usize)?;
+            self.fetch_physical_range(end)?;
             let next = contiguous_cached_end(&self.inner, end);
             if next <= end {
                 return Err(io::Error::other("remote startup buffer made no progress"));
@@ -61,6 +61,7 @@ impl RemoteAudioSource {
         if playback_generation.load(Ordering::Acquire) != expected_generation {
             return Err(AppError::Audio("Playback request superseded".into()));
         }
+        note_playback_candidate(expected_generation, &url);
         let initial_block = initial_block_bytes(duration_hint_ms);
         let probe_started = Instant::now();
         tokio::select! {
@@ -166,10 +167,11 @@ impl RemoteAudioSource {
                 .max(1),
         );
 
+        let mut disk_cache = disk_cache;
         if let Some(cache) = disk_cache.as_ref().cloned() {
             let cache_started = Instant::now();
             let queued_at = Instant::now();
-            tokio::task::spawn_blocking(move || {
+            let prepared = tokio::task::spawn_blocking(move || {
                 log::info!(
                     target: "remote-cache",
                     "prepare worker started queued_ms={}",
@@ -178,15 +180,31 @@ impl RemoteAudioSource {
                 cache.prepare(total_len)
             })
             .await
-            .map_err(|error| AppError::Other(error.to_string()))?
-            .map_err(|error| AppError::Other(error.to_string()))?;
-            log::info!(
-                target: "remote-cache",
-                "prepare host={}, total_len={}, elapsed_ms={}",
-                host,
-                total_len,
-                cache_started.elapsed().as_millis(),
-            );
+            .unwrap_or_else(|error| Err(io::Error::other(error)));
+            match prepared {
+                Ok(()) => log::info!(
+                    target: "remote-cache",
+                    "prepare host={}, total_len={}, elapsed_ms={}",
+                    host,
+                    total_len,
+                    cache_started.elapsed().as_millis(),
+                ),
+                // 远端给的不是要播的那个文件，换掉缓存也不能播
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                    return Err(AppError::Other(error.to_string()));
+                }
+                // 磁盘满、目录不可写：缓存只是加速，没有它照样能边下边播
+                Err(error) => {
+                    log::warn!(
+                        target: "remote-cache",
+                        "disk cache unavailable, streaming without it host={}, total_len={}, error={}",
+                        host,
+                        total_len,
+                        error,
+                    );
+                    disk_cache = None;
+                }
+            }
         }
 
         let head_len = initial_segment
@@ -250,11 +268,11 @@ impl RemoteAudioSource {
             disk_cache,
             cache_finalize_started: AtomicBool::new(false),
             prefetch_epoch: AtomicU64::new(0),
+            prefetch_lanes: Mutex::default(),
             remote_forbidden: AtomicBool::new(false),
-            demuxer_open_sequential: AtomicBool::new(false),
-            virtual_body_origin: AtomicU64::new(0),
             seek_index: Mutex::new(None),
             throughput_ewma_bps: AtomicU64::new(initial_throughput_bps),
+            range_block_cap: AtomicU64::new(0),
             bitrate_bps: total_len
                 .saturating_mul(1000)
                 .checked_div(duration_hint_ms)
@@ -271,10 +289,6 @@ impl RemoteAudioSource {
             );
         }
         if sniffed_fragmented {
-            // 打开阶段隐藏 seekable，避免 symphonia 顺着 moof 链把整个文件读完；
-            // sidx 位于 header_end 之前，顺序读同样能拿到，不影响后续按 sidx seek。
-            // finish_demuxer_open() 会在打开完成后恢复可 seek。
-            inner.demuxer_open_sequential.store(true, Ordering::Release);
             log::info!(
                 target: "remote-audio",
                 "fragmented mp4 sniffed from payload host={}, mode={:?}, opening sequentially",
@@ -382,7 +396,10 @@ impl RemoteAudioSource {
         );
 
         Ok(Self {
-            inner,
+            // 嗅探出的分片流打开阶段隐藏 seekable，避免 symphonia 顺着 moof 链把整个文件读完；
+            // sidx 位于 header_end 之前，顺序读同样能拿到，不影响后续按 sidx seek。
+            // finish_demuxer_open() 会在打开完成后恢复可 seek。
+            inner: RemoteAudioView::new(inner, sniffed_fragmented),
             pos: 0,
             access_mode,
             read_cancellation: None,
@@ -405,13 +422,9 @@ impl RemoteAudioSource {
         invalidate_prefetch_epoch(&self.inner);
         // 长内容/分片升级：demuxer 打开必须假装不可 seek，否则会扫完整 mdat
         // 短内容本身就是 StandardSeekable，moov 可能在尾部，不能强制顺序打开
-        if sequential_demuxer_open {
-            self.inner
-                .demuxer_open_sequential
-                .store(true, Ordering::Release);
-        }
+        let sequential = sequential_demuxer_open || self.is_demuxer_open_sequential();
         Self {
-            inner: Arc::clone(&self.inner),
+            inner: RemoteAudioView::new(Arc::clone(&self.inner.shared), sequential),
             pos: 0,
             access_mode,
             read_cancellation: self.read_cancellation.clone(),
@@ -722,7 +735,19 @@ impl RemoteAudioSource {
         let Some(len) = disk_cached_len(&self.inner, physical, out.len()) else {
             return 0;
         };
-        cache.read_cached(physical, &mut out[..len]).unwrap_or(0)
+        match cache.read_cached(physical, &mut out[..len]) {
+            Ok(read) if read > 0 => read,
+            result => {
+                forget_disk_ranges(&self.inner);
+                log::warn!(
+                    target: "remote-cache",
+                    "disk copy unreadable, falling back to the network position={}, error={:?}",
+                    physical,
+                    result.err().map(|error| error.kind()),
+                );
+                0
+            }
+        }
     }
 
     fn has_cached_physical(&self, physical: u64) -> bool {
@@ -738,7 +763,7 @@ impl RemoteAudioSource {
     }
 
     /// 按物理偏移拉取；全程不改 self.pos（self.pos 只存逻辑坐标）
-    fn fetch_physical_range(&self, physical: u64, _wanted_len: usize) -> io::Result<()> {
+    fn fetch_physical_range(&self, physical: u64) -> io::Result<()> {
         self.ensure_read_current()?;
         if physical >= self.inner.total_len {
             return Ok(());
@@ -750,15 +775,26 @@ impl RemoteAudioSource {
         } else {
             self.access_mode.demand_fetch_block_bytes()
         };
-        // 慢网自适应：按近期吞吐缩块（8s 可完成），mode 块只作上限；
+        // 慢网自适应：按近期吞吐缩块，mode 块只作上限，后面的部分交给并发的预取；
         // 无样本时保持 mode 默认块，冷启动行为不变
-        let block = adaptive_block_bytes(self.inner.throughput_bps(), mode_block, mode_block)
-            .min(REMOTE_INTERACTIVE_BLOCK_BYTES);
-        let wanted = block;
+        let adaptive = adaptive_block_bytes(
+            self.inner.throughput_bps(),
+            mode_block,
+            mode_block,
+            REMOTE_URGENT_FILL_TARGET_SECS,
+        );
+        // QQ 音源保持小块交互读，其它平台按上游自适应逻辑走
+        let block = if self.inner.referer == neri_platform::api::qq::client::PLAYBACK_REFERER {
+            adaptive.min(REMOTE_INTERACTIVE_BLOCK_BYTES)
+        } else {
+            adaptive
+        };
         let end = physical
-            .saturating_add(wanted)
+            .saturating_add(self.inner.capped_block_bytes(block))
             .saturating_sub(1)
             .min(self.inner.total_len.saturating_sub(1));
+        // 预取和缓存裁剪都以读头为准，等数据期间就要指到这里
+        remember_read_pos(&self.inner, physical);
 
         // 「查缓存 → 等在途共享 → claim 亲拉」最多三轮：
         // 同一块已有请求在途时等待并共享其结果，绝不重复发起（重复只会把
@@ -775,112 +811,67 @@ impl RemoteAudioSource {
                 return Ok(());
             }
             self.ensure_read_current()?;
+            let end = clip_to_gap(&self.inner, physical, end);
             if let Some(entry) = claim_prefetch_start(&self.inner, physical, end) {
-                claimed = Some(entry);
+                claimed = Some((end, entry));
                 break;
             }
         }
-        let Some(entry) = claimed else {
+        let Some((end, entry)) = claimed else {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "remote range is already being fetched",
             ));
         };
 
-        // 需求读在网标记：预取 lane 看到后暂缓开新请求，带宽让给解码急需的数据
+        // 等第一段数据期间预取 lane 暂缓开新请求，带宽让给解码急需的数据
         let demand_guard = DemandFetchGuard::new(&self.inner);
-        // 超时/传输中断绝不直接 fatal：对同一起点折半块大小重试（短退避），
-        // 连续 REMOTE_DEMAND_MAX_ATTEMPTS 次失败才把错误抛给解码层。
-        // 播放侧表现为 rebuffering（read 阻塞在重试循环里）而非会话死亡
-        let mut attempt_end = end;
-        let mut attempt = 0usize;
-        let fetched = loop {
-            attempt += 1;
-            match fetch_range_block(
-                &self.inner,
-                physical,
-                attempt_end,
-                self.read_cancellation.as_ref(),
-            ) {
-                Ok(data) => break Ok(data),
-                Err(err)
-                    if attempt < REMOTE_DEMAND_MAX_ATTEMPTS && is_transient_fetch_error(&err) =>
-                {
-                    let current_len = attempt_end.saturating_sub(physical).saturating_add(1);
-                    let next_len = halved_fetch_len(current_len);
-                    attempt_end = physical
-                        .saturating_add(next_len)
-                        .saturating_sub(1)
-                        .min(self.inner.total_len.saturating_sub(1));
-                    // 收缩在途登记边界并唤醒等待方：落在收缩区外的等待方
-                    // 立即改走自己的 claim，不悬挂在本重试循环上
-                    entry.end.store(attempt_end, Ordering::Release);
-                    self.inner.range_available.notify_all();
-                    log::warn!(
-                        target: "remote-range",
-                        "demand fetch retry attempt={}/{} range={}..{} next_len={} error={}",
-                        attempt,
-                        REMOTE_DEMAND_MAX_ATTEMPTS,
-                        physical,
-                        attempt_end,
-                        next_len,
-                        summarize_remote_error(&err),
-                    );
-                    // 短退避（按次数放大），期间保持取消即时性
-                    let backoff =
-                        Duration::from_millis(REMOTE_DEMAND_RETRY_BACKOFF_MS * attempt as u64);
-                    let backoff_started = Instant::now();
-                    while backoff_started.elapsed() < backoff {
-                        if self.ensure_read_current().is_err() {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
-                    if let Err(cancelled) = self.ensure_read_current() {
-                        break Err(cancelled);
-                    }
+        let finished = spawn_demand_fetch(
+            &self.inner.shared,
+            physical,
+            end,
+            entry,
+            self.read_cancellation.clone(),
+        );
+        loop {
+            self.ensure_read_current()?;
+            if self.has_cached_physical(physical) {
+                break;
+            }
+            match finished.try_recv() {
+                Ok(result) => {
+                    result?;
+                    break;
                 }
-                Err(err) => break Err(err),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return Err(io::Error::other("remote demand fetch aborted"));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
-        };
-        drop(demand_guard);
-        let data = match fetched {
-            Ok(data) => data,
-            Err(err) => {
-                release_prefetch_start(&self.inner, physical, &entry);
-                return Err(err);
-            }
-        };
-
-        if data.is_empty() {
-            release_prefetch_start(&self.inner, physical, &entry);
-            return Ok(());
+            self.wait_for_data(physical, || false)?;
         }
-
-        // 先入缓存再发布 done：共享等待方醒来即可命中，不会空等一场
-        let insert_result = (|| -> io::Result<()> {
-            let mut cache = self
-                .inner
-                .cache
-                .lock()
-                .map_err(|_| io::Error::other("remote cache lock poisoned"))?;
-            if !cache_contains_position(&cache, physical) {
-                cache.push(CachedSegment {
-                    start: physical,
-                    data,
-                });
-                cache.sort_by_key(|segment| segment.start);
-                trim_cache(&self.inner, &mut cache, cache_center(&self.inner, physical));
-            }
-            Ok(())
-        })();
-        release_prefetch_start(&self.inner, physical, &entry);
-        insert_result?;
-        replenish_prefetch_window(&self.inner, physical);
+        drop(demand_guard);
+        replenish_prefetch_window(&self.inner.shared, physical);
         Ok(())
     }
 
-    /// 等待覆盖 start 的在途请求完成并共享其缓存结果。
+    /// 睡到有新数据或在途请求变化为止，最多 40ms。在登记锁里复查后才睡，不会错过通知
+    fn wait_for_data(&self, physical: u64, ready: impl Fn() -> bool) -> io::Result<()> {
+        let guard = self
+            .inner
+            .in_flight
+            .lock()
+            .map_err(|_| io::Error::other("in-flight registry lock poisoned"))?;
+        if !ready() && !self.has_cached_physical(physical) {
+            let _ = self
+                .inner
+                .range_available
+                .wait_timeout(guard, Duration::from_millis(40));
+        }
+        Ok(())
+    }
+
+    /// 等覆盖 start 的在途请求把数据送到这里，共享它的结果；边收边入缓存，不必等整块收完。
     ///
     /// 旧实现只等 800ms 就强抢重发同一 range，慢链路上必然双请求并发、
     /// 带宽减半；这里改为等到发布方置 done。seek 换代时
@@ -905,28 +896,13 @@ impl RemoteAudioSource {
         // 防御上限：发布方的请求超时上限为 REMOTE_REQUEST_TIMEOUT_CEILING，
         // 正常路径必在此之前发布结果
         let wait_budget = REMOTE_REQUEST_TIMEOUT_CEILING + Duration::from_secs(5);
-        while !entry.done.load(Ordering::Acquire) && started.elapsed() < wait_budget {
-            if self.read_cancelled() {
+        // 发布方折半重试收缩了区间、本偏移已不被覆盖时也要退出，
+        // 走自己的 claim 拉取，不陪发布方的重试循环空等
+        let settled =
+            || entry.done.load(Ordering::Acquire) || start > entry.end.load(Ordering::Acquire);
+        while !settled() && !self.has_cached_physical(start) && started.elapsed() < wait_budget {
+            if self.read_cancelled() || self.wait_for_data(start, settled).is_err() {
                 return false;
-            }
-            // 发布方折半重试收缩了区间、本偏移已不被覆盖：立即退出等待，
-            // 走自己的 claim 拉取，不陪发布方的重试循环空等
-            if start > entry.end.load(Ordering::Acquire) {
-                break;
-            }
-            let Ok(guard) = self.inner.in_flight.lock() else {
-                return false;
-            };
-            // 拿锁后复查，避免错过 done 置位与 notify 之间的竞态窗口
-            if entry.done.load(Ordering::Acquire) {
-                break;
-            }
-            match self
-                .inner
-                .range_available
-                .wait_timeout(guard, Duration::from_millis(40))
-            {
-                Ok(_) | Err(_) => {}
             }
         }
 
@@ -975,7 +951,7 @@ impl Read for RemoteAudioSource {
                 break;
             }
             if read == 0 {
-                match self.fetch_physical_range(physical, limit) {
+                match self.fetch_physical_range(physical) {
                     Ok(()) => {
                         read = self.read_cached_at(physical, &mut out[total_read..window]);
                         if read == 0 {
@@ -998,7 +974,7 @@ impl Read for RemoteAudioSource {
             total_read += read;
             remember_read_pos(&self.inner, physical.saturating_add(read as u64));
             if !self.is_demuxer_open_sequential() {
-                replenish_prefetch_window(&self.inner, physical.saturating_add(read as u64));
+                replenish_prefetch_window(&self.inner.shared, physical.saturating_add(read as u64));
             }
         }
 

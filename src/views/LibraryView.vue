@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 
 defineOptions({ name: 'LibraryView' })
@@ -23,15 +23,23 @@ import {
   type ArtistFavoriteSource,
   type FavoritePlaylist,
 } from '@/modules/library/favoriteArtists'
-import { favoriteRoute, favoriteWebUrl } from '@/components/library/favoriteLinks'
+import { biliPlaylistWebUrl, favoriteRoute, favoriteWebUrl } from '@/components/library/favoriteLinks'
 import { isProtectedPlaylist, playlistDragKey, type LocalPlaylistSummary } from '@/components/library/libraryPlaylists'
 import { hasProxiedCoverFallback, toDisplayableLibraryCoverUrl, useLibraryCovers } from '@/components/library/useLibraryCovers'
 import { useLibraryTabs } from '@/components/library/useLibraryTabs'
 import { useLocalPlaylists } from '@/components/library/useLocalPlaylists'
 import { usePlaylistActions } from '@/components/library/usePlaylistActions'
+import { usePlaylistFileDrop } from '@/composables/usePlaylistFileDrop'
 import { useLocalArtists } from '@/components/library/useLocalArtists'
-import { useFavoritePlaylists } from '@/components/library/useFavoritePlaylists'
+import { FAVORITE_CATEGORIES, useFavoritePlaylists, type FavoriteCategory } from '@/components/library/useFavoritePlaylists'
+import { usePlaybackStatsStore } from '@/stores/playbackStats'
+import { buildHotPlaylist, HOT_PLAYLIST_PERIODS, type HotPlaylistPeriod } from '@/modules/library/hotPlaylists'
+import { biliPlaylistRoute, type BiliPlaylistKind } from '@/modules/library/biliPlaylistReference'
+import { biliLibraryCategoryOf, biliPlaylistKindOf, type BiliLibraryCategory } from '@/modules/library/biliLibraryPlaylists'
+import type { PlaylistInfo } from '@/stores/recommend'
+import { platformPlaylistFavoriteTarget } from '@/modules/library/playlistFavorite'
 import { usePlatformPlaylistSync } from '@/components/library/usePlatformPlaylistSync'
+import { useBiliWatchLaterEntry } from '@/components/library/useBiliWatchLaterEntry'
 
 const router = useRouter()
 const { t } = useI18n()
@@ -105,6 +113,9 @@ const {
   showBatchDeleteDialog,
   requestDeleteSelected,
   confirmDeleteSelected,
+  importingM3u,
+  importPlaylistFiles,
+  pickPlaylistFiles,
 } = usePlaylistActions({ ipc: libraryIpc, local: localPlaylists, createInputRef: inputRef, renameInputRef })
 
 const collectionMenuRef = ref<InstanceType<typeof CollectionContextMenu> | null>(null)
@@ -125,7 +136,13 @@ const {
 } = useLocalArtists({ isMultiSelectMode, exitMultiSelect })
 
 // 所有 tab（含下载页与本地的两个分类）共用同一搜索栏，位置固定不动
-const isLocalArtistSearch = computed(() => activeTab.value === 0 && localCategory.value === 'artists')
+const isLocalArtistSearch = computed(() => activeTab.value === 'local' && localCategory.value === 'artists')
+
+// 把 .m3u / .m3u8 拖到本地歌单列表上导入为新歌单（#101）
+const { active: m3uDropActive } = usePlaylistFileDrop({
+  enabled: () => activeTab.value === 'local' && localCategory.value === 'playlists' && !isMultiSelectMode.value,
+  onDrop: paths => void importPlaylistFiles(paths),
+})
 const tabSearchModel = computed({
   get: () => (isLocalArtistSearch.value ? localArtistQuery.value : tabQuery.value),
   set: (value: string) => {
@@ -135,13 +152,14 @@ const tabSearchModel = computed({
 })
 const tabSearchHint = computed(() =>
   isLocalArtistSearch.value ? t('library.local_artist_search_hint')
-  : activeTab.value === 0 && localCategory.value === 'files' ? t('library.local_scan_search')
-  : activeTab.value === 2 ? t('library.download_search_hint')
+  : activeTab.value === 'local' && localCategory.value === 'files' ? t('library.local_scan_search')
+  : activeTab.value === 'downloads' ? t('library.download_search_hint')
   : t('library.tab_search_hint'),
 )
 
 // 收藏歌单（从同步数据中获取）
 const {
+  playlistFavorites,
   favoriteCategory,
   favoriteArtistSource,
   importingArtists,
@@ -155,6 +173,32 @@ const {
   cancelPendingFavoritesLoad,
   importFollowedArtists,
 } = useFavoritePlaylists({ ipc: libraryIpc, query: tabQuery })
+
+const FAVORITE_CATEGORY_ICONS: Record<FavoriteCategory, string> = {
+  playlists: 'queue_music',
+  artists: 'account_circle',
+  hot: 'bolt',
+}
+const FAVORITE_CATEGORY_LABELS: Record<FavoriteCategory, string> = {
+  playlists: 'library.local_category_playlists',
+  artists: 'library.local_category_artists',
+  hot: 'library.favorite_category_hot',
+}
+
+// 热点：本周 / 本月的播放统计生成的歌单（对齐 Android 收藏页「热点」分类）
+const playbackStats = usePlaybackStatsStore()
+const hotPlaylists = computed(() =>
+  HOT_PLAYLIST_PERIODS.map(period => buildHotPlaylist(playbackStats.summaries[period], period)),
+)
+watch(
+  () => activeTab.value === 'favorite' && favoriteCategory.value === 'hot',
+  (showingHot) => { if (showingHot) void playbackStats.flushAndRefresh() },
+  { immediate: true },
+)
+
+function openHotPlaylist(period: HotPlaylistPeriod) {
+  void router.push({ name: 'hot-playlist', params: { period } })
+}
 
 function openFavorite(fpl: FavoritePlaylist) {
   const target = favoriteRoute(fpl)
@@ -188,6 +232,58 @@ const {
   neteaseRefreshStatus,
   retryNeteaseRefresh,
 } = usePlatformPlaylistSync({ activeTab, neteaseCategory, query: tabQuery, reloadFavorites: loadFavorites })
+
+// 哔哩哔哩：收藏夹（自建 + 订阅）/ 合集（含视频列表）两个分类
+const BILI_CATEGORIES: readonly BiliLibraryCategory[] = ['favorites', 'collections']
+const biliCategory = ref<BiliLibraryCategory>('favorites')
+const biliCategoryPlaylists = computed(() =>
+  filteredBiliPlaylists.value.filter(bpl => biliLibraryCategoryOf(bpl) === biliCategory.value),
+)
+const BILI_KIND_LABELS: Record<BiliPlaylistKind, string> = {
+  CREATED_FAVORITE: 'library.bili_created_favorite',
+  COLLECTED_FAVORITE: 'library.bili_collected_favorite',
+  COLLECTION: 'library.bili_collection',
+  SERIES: 'library.bili_series',
+}
+
+/** 对齐 Android：种类 · UP 主 · 视频数 */
+function biliPlaylistSubtitle(bpl: PlaylistInfo): string {
+  return [
+    t(BILI_KIND_LABELS[biliPlaylistKindOf(bpl)]),
+    bpl.uploader ?? '',
+    t('player.video_count', { count: bpl.trackCount || 0 }),
+  ].filter(Boolean).join(' · ')
+}
+
+function biliRouteOf(bpl: PlaylistInfo) {
+  return biliPlaylistRoute({
+    id: String(bpl.id), kind: biliPlaylistKindOf(bpl), mid: bpl.mid,
+    name: bpl.name, coverUrl: bpl.coverUrl, trackCount: bpl.trackCount, uploader: bpl.uploader,
+  })
+}
+
+function openBiliPlaylist(bpl: PlaylistInfo) {
+  const target = biliRouteOf(bpl)
+  if (target) void router.push(target)
+  else toast.show(t('player.load_failed'), 'error')
+}
+
+// 稍后再看是账号级入口：钉在标签顶部，和 Android 一样不进首页使用记录、不能收藏成歌单
+const biliWatchLaterRoute = useBiliWatchLaterEntry()
+
+function openBiliWatchLater() {
+  if (biliWatchLaterRoute.value) void router.push(biliWatchLaterRoute.value)
+}
+
+function openBiliPlaylistMenu(event: MouseEvent, bpl: PlaylistInfo) {
+  const target = biliRouteOf(bpl)
+  if (!target) return
+  collectionMenuRef.value?.open(
+    event,
+    { route: target, webUrl: biliPlaylistWebUrl(biliPlaylistKindOf(bpl), bpl.id, bpl.mid) },
+    platformPlaylistFavoriteTarget('bilibili', { ...bpl, kind: biliPlaylistKindOf(bpl) }),
+  )
+}
 
 // 监听同步完成后的歌单变更事件
 let unlistenPlaylistsChanged: UnlistenFn | null = null
@@ -231,7 +327,7 @@ onUnmounted(() => {
         >
           <span class="material-symbols-rounded">history</span>
         </button>
-        <button v-if="activeTab === 0 && localCategory === 'playlists' && !isMultiSelectMode" class="header-action" @click="enterMultiSelect()" :title="t('common.multi_select')">
+        <button v-if="activeTab === 'local' && localCategory === 'playlists' && !isMultiSelectMode" class="header-action" @click="enterMultiSelect()" :title="t('common.multi_select')">
           <span class="material-symbols-rounded">checklist</span>
         </button>
         <button v-if="isMultiSelectMode" class="header-action" @click="selectAll" :title="t('common.select_all')">
@@ -248,14 +344,14 @@ onUnmounted(() => {
 
     <div class="tab-bar">
       <button
-        v-for="(tab, i) in tabs"
-        :key="tab.label"
+        v-for="tab in tabs"
+        :key="tab.key"
         class="tab-chip"
-        :class="{ active: activeTab === i }"
-        @click="activeTab = i"
+        :class="{ active: activeTab === tab.key }"
+        @click="activeTab = tab.key"
       >
         <span v-if="tab.brandIcon" class="tab-brand-icon" :style="{ maskImage: `url('${tab.brandIcon}')` }" aria-hidden="true" />
-        <span v-else class="material-symbols-rounded" :class="{ filled: activeTab === i }" style="font-size: 18px">{{ tab.icon }}</span>
+        <span v-else class="material-symbols-rounded" :class="{ filled: activeTab === tab.key }" style="font-size: 18px">{{ tab.icon }}</span>
         <span>{{ tab.label }}</span>
       </button>
     </div>
@@ -289,7 +385,7 @@ onUnmounted(() => {
     <Transition name="fade" mode="out-in">
 
     <!-- Tab: 本地 -->
-    <div v-if="activeTab === 0" key="tab-local" class="playlist-list">
+    <div v-if="activeTab === 'local'" key="tab-local" class="playlist-list">
       <!-- 歌单 / 歌手分类（对齐 Android 本地页分类切换）；
            排序按钮常驻在同一行右侧，只在歌手视图内以缩放过渡出现 -->
       <div class="local-category-bar">
@@ -389,12 +485,31 @@ onUnmounted(() => {
       <LocalFilesView v-else-if="localCategory === 'files'" key="local-files" embedded :search-query="tabQuery" />
 
       <!-- 歌单视图 -->
-      <div v-else key="local-playlists" class="local-subview">
-      <!-- 新建歌单（对齐 Android：+ 新建歌单 行） -->
+      <div v-else key="local-playlists" class="local-subview local-playlists-view" :class="{ 'm3u-drop-active': m3uDropActive }">
+      <!-- 新建歌单（对齐 Android：+ 新建歌单 行）；右侧从 M3U 文件导入 -->
       <div class="new-playlist-row" @click="openCreateDialog">
         <span class="material-symbols-rounded" style="font-size: 20px">add</span>
         <span>{{ t('library.create_playlist') }}</span>
+        <button
+          type="button"
+          class="import-m3u-btn"
+          :disabled="importingM3u"
+          :title="t('library.import_m3u_hint')"
+          @click.stop="pickPlaylistFiles"
+        >
+          <span class="material-symbols-rounded" style="font-size: 18px" aria-hidden="true">{{ importingM3u ? 'hourglass_top' : 'playlist_add' }}</span>
+          <span>{{ t('library.import_m3u') }}</span>
+        </button>
       </div>
+      <Transition name="m3u-drop">
+        <div v-if="m3uDropActive" class="m3u-drop-overlay" role="status" aria-live="polite">
+          <div class="m3u-drop-message">
+            <span class="material-symbols-rounded" aria-hidden="true">playlist_add</span>
+            <strong>{{ t('library.m3u_drop_hint') }}</strong>
+            <span>{{ t('library.m3u_drop_detail') }}</span>
+          </div>
+        </div>
+      </Transition>
       <div class="list-divider" />
 
       <!-- 歌单列表：进入 / 移除走 TransitionGroup；拖拽重排与歌单详情页
@@ -503,20 +618,18 @@ onUnmounted(() => {
     </div>
 
     <!-- Tab: 收藏（同步的收藏歌单） -->
-    <div v-else-if="activeTab === 1" key="tab-favorites" class="playlist-list">
-      <!-- 歌单 / 歌手分类 (对齐 Android 收藏页分类切换) -->
+    <div v-else-if="activeTab === 'favorite'" key="tab-favorites" class="playlist-list">
+      <!-- 歌单 / 歌手 / 热点分类 (对齐 Android 收藏页分类切换) -->
       <div class="local-category-bar">
         <button
-          v-for="category in (['playlists', 'artists'] as const)"
+          v-for="category in FAVORITE_CATEGORIES"
           :key="category"
           class="local-category-chip"
           :class="{ active: favoriteCategory === category }"
           @click="favoriteCategory = category"
         >
-          <span class="material-symbols-rounded" style="font-size: 17px">
-            {{ category === 'playlists' ? 'queue_music' : 'account_circle' }}
-          </span>
-          <span>{{ category === 'playlists' ? t('library.local_category_playlists') : t('library.local_category_artists') }}</span>
+          <span class="material-symbols-rounded" style="font-size: 17px">{{ FAVORITE_CATEGORY_ICONS[category] }}</span>
+          <span>{{ t(FAVORITE_CATEGORY_LABELS[category]) }}</span>
         </button>
       </div>
 
@@ -551,8 +664,42 @@ onUnmounted(() => {
       </section>
 
       <Transition name="fade" mode="out-in">
+      <!-- 热点：本周 / 本月按播放统计生成的歌单，与 Android 一致不依赖任何账号 -->
+      <div v-if="favoriteCategory === 'hot'" key="fav-hot" class="lib-list">
+        <div
+          v-for="hot in hotPlaylists"
+          :key="hot.period"
+          class="playlist-item hot-item"
+          role="button"
+          tabindex="0"
+          @click="openHotPlaylist(hot.period)"
+          @keydown.enter="openHotPlaylist(hot.period)"
+          @keydown.space.prevent="openHotPlaylist(hot.period)"
+        >
+          <div class="pl-icon hot-icon">
+            <span class="material-symbols-rounded filled" style="font-size: 24px">bolt</span>
+          </div>
+          <div class="pl-info">
+            <div class="pl-name">{{ t(`library.hot_playlist_${hot.period}`) }}</div>
+            <div class="pl-count">
+              {{ hot.tracks.length
+                ? t('library.hot_playlist_summary', { count: hot.tracks.length, plays: hot.totalPlayCount })
+                : t('library.hot_empty_hint') }}
+            </div>
+          </div>
+          <div v-if="hot.tracks.length" class="hot-covers" aria-hidden="true">
+            <span v-for="stat in hot.tracks.slice(0, 4)" :key="stat.identityKey" class="hot-cover">
+              <BilibiliCoverImage v-if="stat.coverUrl" :src="stat.coverUrl" loading="lazy">
+                <span class="material-symbols-rounded filled">music_note</span>
+              </BilibiliCoverImage>
+              <span v-else class="material-symbols-rounded filled">music_note</span>
+            </span>
+          </div>
+          <span class="material-symbols-rounded" style="font-size: 18px; opacity: 0.3">chevron_right</span>
+        </div>
+      </div>
       <TransitionGroup
-        v-if="filteredFavoritePlaylists.length > 0"
+        v-else-if="filteredFavoritePlaylists.length > 0"
         :key="'fav-' + favoriteCategory + (favoriteCategory === 'artists' ? favoriteArtistSource : '')"
         tag="div"
         name="lib-list"
@@ -597,24 +744,27 @@ onUnmounted(() => {
             {{ favoriteCategory === 'artists' ? 'account_circle' : 'bookmark' }}
           </span>
         </div>
+        <!-- 收藏歌单存在本地、经 GitHub / WebDAV 同步，与平台登录无关 -->
         <p class="empty-title">{{ t(favoriteCategory === 'artists'
           ? (tabQuery.trim() ? 'library.artist_search_empty' : 'library.artist_empty')
-          : (tabQuery.trim() ? 'player.no_results' : 'explore.no_playlists')) }}</p>
-        <p v-if="!tabQuery.trim()" class="empty-desc">{{ t(favoriteCategory === 'artists' ? 'library.artist_empty_hint' : 'explore.login_for_playlists') }}</p>
+          : (tabQuery.trim() && playlistFavorites.length ? 'player.no_results' : 'library.favorite_empty')) }}</p>
+        <p v-if="!tabQuery.trim() || (favoriteCategory === 'playlists' && !playlistFavorites.length)" class="empty-desc">
+          {{ t(favoriteCategory === 'artists' ? 'library.artist_empty_hint' : 'library.favorite_empty_hint') }}
+        </p>
       </div>
       </Transition>
       <button
-        v-if="visibleFavoritePlaylists.length < filteredFavoritePlaylists.length"
+        v-if="favoriteCategory !== 'hot' && visibleFavoritePlaylists.length < filteredFavoritePlaylists.length"
         class="favorite-artist-import"
         @click="favoriteRenderCount += 100"
       >{{ t('player.artist_load_more') }}</button>
     </div>
 
     <!-- Tab: 下载 -->
-    <DownloadsView v-else-if="activeTab === 2" key="tab-downloads" embedded :search-query="tabQuery" />
+    <DownloadsView v-else-if="activeTab === 'downloads'" key="tab-downloads" embedded :search-query="tabQuery" />
 
     <!-- Tab: 网易云-歌单 -->
-    <div v-else-if="activeTab === 3" key="tab-netease" class="playlist-list">
+    <div v-else-if="activeTab === 'netease'" key="tab-netease" class="playlist-list">
       <!-- 歌单 / 专辑 分类（对齐 Android 网易云板块内部分类） -->
       <div class="local-category-bar">
         <button
@@ -641,7 +791,7 @@ onUnmounted(() => {
             :key="album.id"
             class="playlist-item"
             @click="router.push({ name: 'netease-album', params: { id: album.id } })"
-            @contextmenu="collectionMenuRef?.open($event, { route: { name: 'netease-album', params: { id: album.id } }, webUrl: collectionWebUrl('netease', 'album', album.id) })"
+            @contextmenu="collectionMenuRef?.open($event, { route: { name: 'netease-album', params: { id: album.id } }, webUrl: collectionWebUrl('netease', 'album', album.id) }, platformPlaylistFavoriteTarget('netease', album, { album: true }))"
           >
             <div class="pl-icon" :class="{ 'has-cover': album.coverUrl && !isLibraryCoverFailed('netease-album', album.id, album.coverUrl) }">
               <img
@@ -687,13 +837,32 @@ onUnmounted(() => {
       </div>
 
       <div v-else key="ne-playlists" class="local-subview">
+      <!-- 云盘入口：登录后且没在搜索时置顶（对齐 Android LibraryScreenNeteaseContent） -->
+      <div
+        v-if="cloudSignedIn('netease') && !tabQuery.trim()"
+        class="playlist-item"
+        role="button"
+        tabindex="0"
+        @click="router.push({ name: 'netease-cloud' })"
+        @keydown.enter="router.push({ name: 'netease-cloud' })"
+        @keydown.space.prevent="router.push({ name: 'netease-cloud' })"
+      >
+        <div class="pl-icon netease">
+          <span class="material-symbols-rounded filled" style="font-size: 22px">cloud</span>
+        </div>
+        <div class="pl-info">
+          <div class="pl-name">{{ t('library.netease_cloud_entry') }}</div>
+          <div class="pl-count">{{ t('library.netease_cloud_entry_hint') }}</div>
+        </div>
+        <span class="material-symbols-rounded" style="font-size: 18px; opacity: 0.3">chevron_right</span>
+      </div>
       <TransitionGroup v-if="filteredNeteasePlaylists.length > 0 && cloudSignedIn('netease')" tag="div" name="lib-list" class="lib-list">
         <div
           v-for="npl in filteredNeteasePlaylists"
           :key="'ne-' + npl.id"
           class="playlist-item"
           @click="router.push({ name: 'netease-playlist', params: { id: npl.id } })"
-          @contextmenu="collectionMenuRef?.open($event, { route: { name: 'netease-playlist', params: { id: npl.id } }, webUrl: collectionWebUrl('netease', 'playlist', npl.id) })"
+          @contextmenu="collectionMenuRef?.open($event, { route: { name: 'netease-playlist', params: { id: npl.id } }, webUrl: collectionWebUrl('netease', 'playlist', npl.id) }, platformPlaylistFavoriteTarget('netease', npl))"
         >
           <div class="pl-icon netease">
             <img
@@ -737,48 +906,85 @@ onUnmounted(() => {
       </Transition>
     </div>
 
-    <!-- Tab: Bili 收藏夹 -->
-    <div v-else-if="activeTab === 4" key="tab-bilibili" class="playlist-list">
-      <template v-if="biliPlaylists.length > 0 && cloudSignedIn('bilibili')">
-        <div class="platform-summary bilibili">
-          <span class="platform-icon-mask" style="mask-image: url('/icons/ic_bilibili.svg')"></span>
-          <div>
-            <div class="platform-title">{{ t('library.bilibili_favorites') }}</div>
-            <div class="platform-desc">{{ t('player.video_count', { count: biliPlaylists.reduce((sum, p) => sum + (p.trackCount || 0), 0) }) }}</div>
-          </div>
-          <CloudListState
-            class="platform-sync"
-            variant="banner"
-            :status="recommend.userPlaylistsStatus.bilibili"
-            @retry="recommend.fetchUserPlaylists('bilibili')"
-          />
+    <!-- Tab: Bili 收藏夹 / 合集（对齐 Android：自建、订阅的收藏夹与收藏的合集） -->
+    <div v-else-if="activeTab === 'bilibili'" key="tab-bilibili" class="playlist-list">
+      <div class="local-category-bar">
+        <button
+          v-for="category in BILI_CATEGORIES"
+          :key="category"
+          class="local-category-chip"
+          :class="{ active: biliCategory === category }"
+          @click="biliCategory = category"
+        >
+          <span class="material-symbols-rounded" style="font-size: 17px">{{ category === 'favorites' ? 'video_library' : 'stacks' }}</span>
+          <span>{{ t(category === 'favorites' ? 'library.bili_category_favorites' : 'library.bili_category_collections') }}</span>
+        </button>
+        <CloudListState
+          v-if="biliPlaylists.length > 0 && cloudSignedIn('bilibili')"
+          class="platform-sync"
+          variant="banner"
+          :status="recommend.userPlaylistsStatus.bilibili"
+          @retry="recommend.fetchUserPlaylists('bilibili')"
+        />
+      </div>
+
+      <div
+        v-if="biliWatchLaterRoute && !tabQuery.trim()"
+        class="playlist-item"
+        role="button"
+        tabindex="0"
+        @click="openBiliWatchLater"
+        @keydown.enter="openBiliWatchLater"
+        @keydown.space.prevent="openBiliWatchLater"
+      >
+        <div class="pl-icon bilibili">
+          <span class="material-symbols-rounded filled" style="font-size: 22px">watch_later</span>
         </div>
-        <TransitionGroup tag="div" name="lib-list" class="lib-list">
+        <div class="pl-info">
+          <div class="pl-name">{{ t('library.bili_watch_later') }}</div>
+          <div class="pl-count">{{ t('library.bili_watch_later_hint') }}</div>
+        </div>
+        <span class="material-symbols-rounded" style="font-size: 18px; opacity: 0.3">chevron_right</span>
+      </div>
+
+      <Transition name="fade" mode="out-in">
+      <div :key="'bili-' + biliCategory" class="local-subview">
+      <TransitionGroup v-if="biliCategoryPlaylists.length > 0 && cloudSignedIn('bilibili')" tag="div" name="lib-list" class="lib-list">
         <div
-          v-for="bpl in filteredBiliPlaylists"
-          :key="'bili-' + bpl.id"
+          v-for="bpl in biliCategoryPlaylists"
+          :key="'bili-' + biliPlaylistKindOf(bpl) + '-' + bpl.id"
           class="playlist-item"
-          @click="router.push({ name: 'bili-playlist', params: { mediaId: bpl.id } })"
-          @contextmenu="collectionMenuRef?.open($event, { route: { name: 'bili-playlist', params: { mediaId: bpl.id } }, webUrl: collectionWebUrl('bilibili', 'playlist', bpl.id) })"
+          role="button"
+          tabindex="0"
+          @click="openBiliPlaylist(bpl)"
+          @keydown.enter="openBiliPlaylist(bpl)"
+          @keydown.space.prevent="openBiliPlaylist(bpl)"
+          @contextmenu="openBiliPlaylistMenu($event, bpl)"
         >
           <div class="pl-icon bilibili" :class="{ 'has-cover': bpl.coverUrl }">
             <BilibiliCoverImage v-if="bpl.coverUrl" :src="bpl.coverUrl" class="pl-cover-img">
               <span class="material-symbols-rounded filled" style="font-size: 22px">video_library</span>
             </BilibiliCoverImage>
-            <span v-else class="material-symbols-rounded filled" style="font-size: 22px">video_library</span>
+            <span v-else class="material-symbols-rounded filled" style="font-size: 22px">
+              {{ biliLibraryCategoryOf(bpl) === 'collections' ? 'stacks' : 'video_library' }}
+            </span>
           </div>
           <div class="pl-info">
             <div class="pl-name">{{ bpl.name }}</div>
-            <div class="pl-count">{{ t('player.video_count', { count: bpl.trackCount || 0 }) }}</div>
+            <div class="pl-count">{{ biliPlaylistSubtitle(bpl) }}</div>
           </div>
           <span class="material-symbols-rounded" style="font-size: 18px; opacity: 0.3">chevron_right</span>
         </div>
-        </TransitionGroup>
-        <div v-if="filteredBiliPlaylists.length === 0" class="empty-tab">
-          <div class="empty-circle"><span class="material-symbols-rounded" style="font-size: 40px">search_off</span></div>
-          <p class="empty-title">{{ t('player.no_results') }}</p>
-        </div>
-      </template>
+      </TransitionGroup>
+      <div v-else-if="biliPlaylists.length > 0 && cloudSignedIn('bilibili') && tabQuery.trim()" class="empty-tab">
+        <div class="empty-circle"><span class="material-symbols-rounded" style="font-size: 40px">search_off</span></div>
+        <p class="empty-title">{{ t('player.no_results') }}</p>
+      </div>
+      <div v-else-if="biliPlaylists.length > 0 && cloudSignedIn('bilibili')" class="empty-tab">
+        <div class="empty-circle"><span class="material-symbols-rounded" style="font-size: 40px">{{ biliCategory === 'collections' ? 'stacks' : 'video_library' }}</span></div>
+        <p class="empty-title">{{ t(biliCategory === 'collections' ? 'library.bili_collections_empty' : 'explore.no_playlists') }}</p>
+        <p v-if="biliCategory === 'collections'" class="empty-desc">{{ t('library.bili_collections_hint') }}</p>
+      </div>
       <CloudListState
         v-else-if="cloudSignedIn('bilibili')"
         variant="placeholder"
@@ -796,31 +1002,26 @@ onUnmounted(() => {
         <p class="empty-title">{{ t('library.bilibili_favorites') }}</p>
         <p class="empty-desc">{{ t('explore.login_for_playlists') }}</p>
       </div>
+      </div>
+      </Transition>
     </div>
 
     <!-- Tab: YouTube Music 歌单 -->
-    <div v-else-if="activeTab === 5" key="tab-youtube" class="playlist-list">
+    <div v-else-if="activeTab === 'youtube_music'" key="tab-youtube" class="playlist-list">
       <template v-if="youtubePlaylists.length > 0 && cloudSignedIn('youtube')">
-        <div class="platform-summary youtube">
-          <span class="platform-icon-mask" style="mask-image: url('/icons/ic_youtube.svg')"></span>
-          <div>
-            <div class="platform-title">YouTube Music</div>
-            <div class="platform-desc">{{ t('library.playlist_count', { count: youtubePlaylists.length }) }}</div>
-          </div>
-          <CloudListState
-            class="platform-sync"
-            variant="banner"
-            :status="recommend.userPlaylistsStatus.youtube"
-            @retry="recommend.fetchUserPlaylists('youtube')"
-          />
-        </div>
+        <CloudListState
+          class="platform-sync standalone"
+          variant="banner"
+          :status="recommend.userPlaylistsStatus.youtube"
+          @retry="recommend.fetchUserPlaylists('youtube')"
+        />
         <TransitionGroup tag="div" name="lib-list" class="lib-list">
         <div
           v-for="ypl in filteredYoutubePlaylists"
           :key="'yt-' + ypl.id"
           class="playlist-item"
           @click="router.push({ name: 'youtube-playlist', params: { browseId: ypl.id } })"
-          @contextmenu="collectionMenuRef?.open($event, { route: { name: 'youtube-playlist', params: { browseId: ypl.id } }, webUrl: collectionWebUrl('youtube', 'playlist', ypl.id) })"
+          @contextmenu="collectionMenuRef?.open($event, { route: { name: 'youtube-playlist', params: { browseId: ypl.id } }, webUrl: collectionWebUrl('youtube', 'playlist', ypl.id) }, platformPlaylistFavoriteTarget('youtube', ypl))"
         >
           <div class="pl-icon youtube" :class="{ 'has-cover': ypl.coverUrl && !isLibraryCoverFailed('youtube', ypl.id, ypl.coverUrl) }">
             <BilibiliCoverImage
@@ -871,7 +1072,7 @@ onUnmounted(() => {
     </div>
 
     <!-- Tab: QQ 音乐歌单 -->
-    <div v-else-if="activeTab === 6" key="tab-qq" class="playlist-list">
+    <div v-else-if="activeTab === 'qq_music'" key="tab-qq" class="playlist-list">
       <template v-if="qqPlaylists.length > 0 && cloudSignedIn('qq')">
         <div class="platform-summary qq">
           <span class="platform-icon-mask" style="mask-image: url('/icons/ic_qq_music.svg')"></span>

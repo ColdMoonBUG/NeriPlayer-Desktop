@@ -13,9 +13,16 @@
 //! (`<card name> <profile description>`, e.g. `Example USB Audio 模拟立体声`), so it is
 //! used as the display label as-is.
 
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 const PACTL: &str = "pactl";
+/// A healthy server answers within milliseconds. A stuck one never does, and `pactl`
+/// would wait with it, taking the device list and the unplug detection down as well.
+const PACTL_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub struct SystemSink {
     /// Sink name used by the sound server, e.g. `alsa_output.usb-...analog-stereo`
@@ -31,16 +38,41 @@ pub struct SystemSink {
 /// Returns `None` when the binary is missing, the server does not answer or the
 /// command fails, which callers treat as "no sound server, use ALSA".
 fn pactl(args: &[&str]) -> Option<String> {
-    let output = Command::new(PACTL)
-        .args(args)
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .output()
+    let mut command = Command::new(PACTL);
+    command.args(args).env("LC_ALL", "C").env("LANG", "C");
+    output_within(command, PACTL_TIMEOUT)
+}
+
+/// Standard output of a successful command, or `None` when it fails or is still
+/// running after `limit`, in which case it is killed.
+fn output_within(mut command: Command, limit: Duration) -> Option<String> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
-    if !output.status.success() {
-        return None;
+    let mut stdout = child.stdout.take()?;
+    // Read on another thread: a sink list larger than the pipe buffer blocks the
+    // child until somebody drains it, and a read cannot be given a deadline.
+    let (sender, receiver) = mpsc::channel();
+    let reader = thread::Builder::new()
+        .name("pactl-output".into())
+        .spawn(move || {
+            let mut text = String::new();
+            let read = stdout.read_to_string(&mut text);
+            let _ = sender.send(read.map(|_| text));
+        });
+    let output = match reader {
+        Ok(_) => receiver.recv_timeout(limit).ok(),
+        Err(_) => None,
+    };
+    if output.is_none() {
+        log::warn!(target: "system-sinks", "sound server did not answer within {limit:?}");
+        let _ = child.kill();
     }
-    String::from_utf8(output.stdout).ok()
+    let succeeded = child.wait().is_ok_and(|status| status.success());
+    output?.ok().filter(|_| succeeded)
 }
 
 /// Extracts `(name, description)` pairs from `pactl list sinks` output.
@@ -81,7 +113,7 @@ pub fn list() -> Option<Vec<SystemSink>> {
     if sinks.is_empty() {
         return None;
     }
-    let default = pactl(&["get-default-sink"]).map(|text| text.trim().to_string());
+    let default = default_sink();
     Some(
         sinks
             .into_iter()
@@ -92,6 +124,28 @@ pub fn list() -> Option<Vec<SystemSink>> {
             })
             .collect(),
     )
+}
+
+/// The sink the server currently routes new streams to, or `None` without a usable server.
+pub fn default_sink() -> Option<String> {
+    pactl(&["get-default-sink"])
+        .map(|text| text.trim().to_string())
+        .filter(|name| !name.is_empty())
+}
+
+/// Sink names only, from the much lighter `pactl list short sinks`.
+pub fn sink_names() -> Option<Vec<String>> {
+    Some(parse_short_sink_names(&pactl(&["list", "short", "sinks"])?))
+}
+
+/// `pactl list short sinks` prints one tab-separated row per sink: `<id>\t<name>\t<driver>\t...`
+fn parse_short_sink_names(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| line.split('\t').nth(1))
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// Routes new streams to `sink` by making it the server default.
@@ -111,7 +165,46 @@ pub fn set_default(sink: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_sinks;
+    use super::*;
+    use std::time::Instant;
+
+    fn shell(script: &str) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[test]
+    fn a_stuck_command_is_given_up() {
+        let started = Instant::now();
+        let output = output_within(shell("exec sleep 60"), Duration::from_millis(100));
+        assert_eq!(output, None);
+        assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    #[test]
+    fn output_larger_than_the_pipe_buffer_is_read_completely() {
+        let limit = Duration::from_secs(30);
+        let script = "i=0; while [ $i -lt 4000 ]; do echo 0123456789012345678901234567890123456789; i=$((i+1)); done";
+        assert_eq!(
+            output_within(shell(script), limit).map(|text| text.len()),
+            Some(4000 * 41),
+        );
+        assert_eq!(output_within(shell("echo partial; exit 1"), limit), None);
+    }
+
+    #[test]
+    fn parses_short_sink_rows() {
+        let text = "53\talsa_output.usb-Example.analog-stereo\tPipeWire\ts32le 2ch 48000Hz\tRUNNING\n\
+                    61\tbluez_output.00_11_22_33_44_55.1\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED\n\n";
+        assert_eq!(
+            parse_short_sink_names(text),
+            vec![
+                "alsa_output.usb-Example.analog-stereo".to_string(),
+                "bluez_output.00_11_22_33_44_55.1".to_string(),
+            ],
+        );
+    }
 
     #[test]
     fn parses_name_and_description_per_sink() {

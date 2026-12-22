@@ -3,7 +3,9 @@ import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import type { UnlistenFn } from '@tauri-apps/api/event'
+import { appIconUrl } from '@/modules/settings/appIcon'
 import { isMacPlatform } from '@/modules/shortcuts/platform'
+import { useSettingsStore } from '@/stores/settings'
 
 const props = withDefaults(defineProps<{
   forceLight?: boolean
@@ -22,6 +24,7 @@ const emit = defineEmits<{
 }>()
 
 const { t } = useI18n()
+const settings = useSettingsStore()
 const titleBarTrackText = computed(() => (
   props.hasPlaybackSession ? props.albumName || props.trackName || '' : ''
 ))
@@ -119,7 +122,7 @@ onUnmounted(() => {
       <div class="tb-left-stack" data-tauri-drag-region>
         <transition name="tb-brand-fade">
           <div v-if="!nowPlaying" key="brand" class="tb-brand" data-tauri-drag-region>
-            <img src="/app-icon.png" alt="logo" class="tb-icon" />
+            <img :src="appIconUrl(settings.appIcon)" alt="logo" class="tb-icon" />
             <span class="tb-title">NeriPlayer</span>
           </div>
         </transition>
@@ -531,6 +534,12 @@ onUnmounted(() => {
 
 .tb-mac.tb-np-mode .tb-traffic-safe-area {
   height: var(--titlebar-height, 36px);
+}
+
+/* mac 右侧没有窗口按钮把「更多」往里推：离右边和离上边一样远（68px 顶栏里 36px 的按钮上下各 16px），
+   和左上角的红绿灯对称 */
+.tb-mac .tb-right-slot {
+  margin-right: 16px;
 }
 
 /* mac：更高顶栏下放大播放信息两行字号，与红绿灯/菜单按钮同轴垂直居中 */

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useDialogFocus } from '@/composables/useDialogFocus'
 import { useEscapeClose } from '@/composables/useEscapeClose'
 
 const { t } = useI18n()
@@ -31,6 +32,7 @@ const emit = defineEmits<{
 }>()
 
 const overlayRef = ref<HTMLDivElement>()
+const panelRef = ref<HTMLDivElement>()
 
 function close() {
   emit('update:open', false)
@@ -46,22 +48,34 @@ function onOverlayClick(e: MouseEvent) {
   if (e.target === overlayRef.value) close()
 }
 
-// 桌面端习惯：回车确认；多行文本、按钮里的回车，以及输入框已自行处理（defaultPrevented）的回车留给控件本身
+// 桌面端习惯：回车确认；多行文本、按钮里的回车，以及输入框已自行处理（defaultPrevented）的回车留给控件本身。
+// 刚打开时焦点在窗口本身，这时的回车和按住不放的连发都不算确认：用回车打开窗口不能顺带把它确认掉
 function onEnter(e: KeyboardEvent) {
   const target = e.target as HTMLElement
-  if (e.defaultPrevented || e.isComposing || target.closest('textarea, button, [contenteditable="true"]')) return
+  if (e.defaultPrevented || e.isComposing || e.repeat || target === panelRef.value) return
+  if (target.closest('textarea, button, [contenteditable="true"]')) return
   e.preventDefault()
   confirm()
 }
 
 useEscapeClose(() => props.open, close)
+const { keepTabInside } = useDialogFocus(() => props.open, panelRef)
 </script>
 
 <template>
   <Teleport to="body">
     <Transition name="dialog">
       <div v-if="open" ref="overlayRef" class="m3-dialog-overlay" @click="onOverlayClick">
-        <div class="m3-dialog" role="dialog" aria-modal="true" :aria-label="title" @keydown.enter="onEnter">
+        <div
+          ref="panelRef"
+          class="m3-dialog"
+          role="dialog"
+          aria-modal="true"
+          :aria-label="title"
+          tabindex="-1"
+          @keydown.enter="onEnter"
+          @keydown.tab="keepTabInside"
+        >
           <div v-if="icon || title" class="dialog-header">
             <span v-if="icon" class="dialog-icon material-symbols-rounded" :class="{ danger: confirmDanger }">{{ icon }}</span>
             <div v-if="title" class="dialog-title">{{ title }}</div>
@@ -70,14 +84,17 @@ useEscapeClose(() => props.open, close)
             <slot />
           </div>
           <div class="dialog-actions">
-            <button type="button" class="m3-btn tonal" @click="close">{{ displayCancelText }}</button>
-            <button
-              type="button"
-              class="m3-btn filled"
-              :class="{ disabled: confirmDisabled, danger: confirmDanger }"
-              :aria-disabled="confirmDisabled || undefined"
-              @click="confirm"
-            >{{ displayConfirmText }}</button>
+            <!-- 多步骤流程（如应用更新）按状态换一组按钮；默认仍是取消 + 确认 -->
+            <slot name="actions" :close="close">
+              <button type="button" class="m3-btn tonal" @click="close">{{ displayCancelText }}</button>
+              <button
+                type="button"
+                class="m3-btn filled"
+                :class="{ disabled: confirmDisabled, danger: confirmDanger }"
+                :aria-disabled="confirmDisabled || undefined"
+                @click="confirm"
+              >{{ displayConfirmText }}</button>
+            </slot>
           </div>
         </div>
       </div>
@@ -110,6 +127,7 @@ useEscapeClose(() => props.open, close)
   border-radius: var(--radius-xl);
   padding: 22px 22px 18px;
   box-shadow: var(--shadow-3), 0 0 0 1px var(--hairline);
+  outline: none;
 }
 
 .dialog-header {
@@ -165,7 +183,8 @@ useEscapeClose(() => props.open, close)
   gap: 8px;
 }
 
-.m3-btn {
+// 默认按钮与 actions 插槽里的按钮共用一套样式；插槽内容不带本组件的 scoped 属性，要经 :slotted 匹配
+@mixin dialog-button {
   min-width: 84px;
   height: 36px;
   padding: 0 18px;
@@ -202,6 +221,9 @@ useEscapeClose(() => props.open, close)
     pointer-events: none;
   }
 }
+
+.m3-btn { @include dialog-button; }
+:slotted(.m3-btn) { @include dialog-button; }
 
 // 过渡动画
 .dialog-enter-active {

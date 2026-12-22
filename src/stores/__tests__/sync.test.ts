@@ -21,6 +21,7 @@ const mocks = vi.hoisted(() => ({
   locales: [] as string[],
   authChecks: [] as unknown[],
   authNotified: [] as string[],
+  accountChanged: [] as boolean[],
 }))
 
 vi.mock('@tauri-apps/api/core', () => ({
@@ -71,7 +72,10 @@ vi.mock('@/stores/settings', () => ({
 vi.mock('@/stores/auth', () => ({
   useAuthStore: () => ({
     checkStatus: async (options: unknown) => { mocks.authChecks.push(options) },
-    notifyAuthChanged: (platform: string) => { mocks.authNotified.push(platform) },
+    notifyAuthChanged: (platform: string, options?: { accountChanged?: boolean }) => {
+      mocks.authNotified.push(platform)
+      mocks.accountChanged.push(options?.accountChanged ?? true)
+    },
   }),
 }))
 
@@ -125,6 +129,7 @@ describe('sync store', () => {
     mocks.locales = []
     mocks.authChecks = []
     mocks.authNotified = []
+    mocks.accountChanged = []
     storage = new MemoryStorage()
     vi.stubGlobal('localStorage', storage)
     router.on('get_github_sync_config', () => githubConfig)
@@ -269,7 +274,7 @@ describe('sync store', () => {
     })
 
     it('holds a protocol upgrade for confirmation and skips silent syncs until approved', async () => {
-      const challenge = { backend: 'github', target: 'me/backup', fingerprint: 'a'.repeat(64), sourceProtocol: 3, targetProtocol: 4 }
+      const challenge = { backend: 'github', target: 'me/backup', fingerprint: 'a'.repeat(64), sourceProtocol: 4, targetProtocol: 5 }
       router.on('sync_github', () => { throw `SYNC_PROTOCOL_UPGRADE_REQUIRED:${JSON.stringify(challenge)}` })
       const sync = useSyncStore()
 
@@ -279,6 +284,22 @@ describe('sync store', () => {
 
       await sync.syncGitHub(true)
       expect(router.callsOf('sync_github')).toHaveLength(1)
+    })
+
+    it('asks again when an outdated device rewrites the remote after the confirmation', async () => {
+      const first = { backend: 'github', target: 'me/backup', fingerprint: 'a'.repeat(64), sourceProtocol: 4, targetProtocol: 5 }
+      const rewritten = { ...first, fingerprint: 'b'.repeat(64) }
+      let required = first
+      router.on('sync_github', () => { throw `SYNC_PROTOCOL_UPGRADE_REQUIRED:${JSON.stringify(required)}` })
+      router.on('approve_sync_protocol_upgrade', () => { required = rewritten })
+      const sync = useSyncStore()
+
+      await sync.syncGitHub(true)
+      await sync.approveProtocolUpgrade(true)
+
+      expect(router.callsOf('approve_sync_protocol_upgrade')).toHaveLength(1)
+      expect(sync.pendingProtocolUpgrade).toEqual(rewritten)
+      expect(sync.isSyncing).toBe(false)
     })
   })
 
@@ -345,6 +366,8 @@ describe('sync store', () => {
       expect(storage.getItem('neri:lt-uuid')).toBe('lt-1')
       expect(mocks.authChecks).toEqual([{ invalidatePending: ['netease'] }])
       expect(mocks.authNotified).toEqual(['netease', 'bilibili', 'youtube'])
+      // 只有导入时换掉了账号的平台才算换号
+      expect(mocks.accountChanged).toEqual([true, false, false])
       expect(mocks.toasts).toEqual(['success:settings.import_config_success'])
     })
 

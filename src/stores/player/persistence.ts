@@ -19,6 +19,7 @@ import {
 import { normalizeTrack } from '@/modules/playback/trackModel'
 import { createLogger } from '@/utils/logger'
 import type { RepeatMode, TrackInfo } from '@/types/track'
+import { lanTakeover } from './lanTakeover'
 import type { PlayerCoreState } from './types'
 
 const uiLog = createLogger('playback-ui')
@@ -26,8 +27,10 @@ const uiLog = createLogger('playback-ui')
 // 状态持久化：正常运行写用户数据库，浏览器开发模式退回 localStorage
 const PLAYER_STATE_KEY = LEGACY_PLAYER_STATE_KEY
 let _persistDebounceTimer: ReturnType<typeof setTimeout> | null = null
-// 上次成功落库的队列序列化结果；队列不变时只更新播放状态行
+// 数据库里确定存着的队列（序列化结果）；队列不变时只更新播放状态行。
+// 有队列正在写、或写失败时为 null：那时不知道库里会是哪一份，不能省略队列
 let _lastPersistedQueueJson: string | null = null
+let _queueWriteSequence = 0
 let _progressPersistTime = 0
 const PERSIST_DEBOUNCE_MS = 250
 const PROGRESS_PERSIST_INTERVAL_MS = 15000
@@ -57,10 +60,14 @@ export function createPlayerPersistence(ctx: PlayerPersistenceContext) {
   // 状态持久化函数
   function persistedPlayerState(compact = false): PersistedPlayerState {
     const settings = useSettingsStore()
+    const session = lanTakeover()?.persistedSession() ?? {
+      tracks: queue.value, index: queueIndex.value, current: currentTrack.value,
+      positionMs: currentRenderedPosition(), repeat: repeatMode.value, shuffle: shuffleEnabled.value,
+    }
     const persistedQueue = buildPersistedPlaybackQueue(
-      queue.value,
-      queueIndex.value,
-      currentTrack.value,
+      session.tracks,
+      session.index,
+      session.current,
       compact,
     )
     const state: PersistedPlayerState = {
@@ -68,24 +75,34 @@ export function createPlayerPersistence(ctx: PlayerPersistenceContext) {
       volume: volume.value,
     }
     if (settings.keepProgress) {
-      state.positionMs = currentRenderedPosition()
+      state.positionMs = session.positionMs
     }
     if (settings.keepPlaybackMode) {
-      state.repeatMode = repeatMode.value
-      state.shuffleEnabled = shuffleEnabled.value
+      state.repeatMode = session.repeat
+      state.shuffleEnabled = session.shuffle
     }
     return state
   }
 
-  async function persistPlayerStateToDatabase() {
+  /** 队列已确认入库时 state.queue 为 null，沿用数据库里的那份 */
+  function unsavedPlayerState() {
     const state = persistedPlayerState()
     const queueJson = JSON.stringify(state.queue)
     const queueUnchanged = queueJson === _lastPersistedQueueJson
+    return { state: queueUnchanged ? { ...state, queue: null } : state, queueJson, queueUnchanged }
+  }
+
+  async function persistPlayerStateToDatabase() {
+    const { state, queueJson, queueUnchanged } = unsavedPlayerState()
+    if (!queueUnchanged) {
+      _queueWriteSequence++
+      _lastPersistedQueueJson = null
+    }
+    const queueWrite = _queueWriteSequence
     try {
-      await persistUserData('save_playback_state', {
-        state: queueUnchanged ? { ...state, queue: null } : state,
-      })
-      _lastPersistedQueueJson = queueJson
+      await persistUserData('save_playback_state', { state })
+      // 写入按顺序落库，之后又写了别的队列时以最后那次为准
+      if (queueWrite === _queueWriteSequence) _lastPersistedQueueJson = queueJson
       finishLegacyPlayerStateCleanup()
       uiLog.info('state persisted', {
         queueSize: queue.value.length,
@@ -93,9 +110,27 @@ export function createPlayerPersistence(ctx: PlayerPersistenceContext) {
         trackId: currentTrack.value?.id,
         queueWritten: !queueUnchanged,
       })
+      return { ...state, queue: null }
     } catch (error) {
       uiLog.error('state persistence failed:', error)
+      return null
     }
+  }
+
+  /**
+   * 队列已入库，托盘直接退出时只需更新同一行的进度。
+   * 页面释放后不再定期写长音频的续播位置，释放前先写一次。
+   */
+  async function flushForTray() {
+    if (!preloadedUserData()) return null
+    cancelScheduledPersist()
+    persistCurrentLongFormProgress()
+    return persistPlayerStateToDatabase()
+  }
+
+  function cancelScheduledPersist() {
+    if (_persistDebounceTimer) clearTimeout(_persistDebounceTimer)
+    _persistDebounceTimer = null
   }
 
   /** 退出前立即落盘，避免防抖定时器尚未执行 */
@@ -132,6 +167,11 @@ export function createPlayerPersistence(ctx: PlayerPersistenceContext) {
         })
       }
     }
+  }
+
+  /** 页面重新加载前的播放状态：离开时的写入可能还排在队里没发出，由新页面直接接手 */
+  function stateForReload(): Record<string, unknown> {
+    return { ...unsavedPlayerState().state }
   }
 
   /** 保存播放器状态（250ms debounce） */
@@ -236,7 +276,7 @@ export function createPlayerPersistence(ctx: PlayerPersistenceContext) {
   }
 
   return {
-    flushPlayerState, savePlayerState, loadPlayerState, maybePersistProgress,
+    flushPlayerState, flushForTray, stateForReload, savePlayerState, loadPlayerState, maybePersistProgress,
     persistLongFormProgress, persistCurrentLongFormProgress, rememberedLongFormStart,
   }
 }

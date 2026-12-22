@@ -32,6 +32,7 @@ graph TD
     app --> playback[neri-playback]
     app --> platform[neri-platform]
     app --> lt[neri-listentogether]
+    app --> lan[neri-lanltw]
     app --> model[neri-model]
     app --> common[neri-common]
     library --> playback
@@ -43,6 +44,7 @@ graph TD
     playback --> common
     platform --> common
     lt --> common
+    lan --> dnssd[neri-dnssd]
 ```
 
 | Crate | Responsibility | May depend on |
@@ -53,6 +55,8 @@ graph TD
 | [`neri-playback`](../src-tauri/crates/neri-playback/README.md) | Playback engine, decoding, remote stream cache, HLS, native DSP, queue, media session | common, model, platform |
 | [`neri-library`](../src-tauri/crates/neri-library/README.md) | SQLite user database, local library, lyrics, statistics, download metadata, cloud sync | common, model, platform, playback |
 | [`neri-listentogether`](../src-tauri/crates/neri-listentogether/README.md) | Listen Together protocol, session, and WebSocket client | common |
+| [`neri-lanltw`](../src-tauri/crates/neri-lanltw/README.md) | LAN Listen Together protocol, room state machine, transport, and room discovery | dnssd |
+| [`neri-dnssd`](../src-tauri/crates/neri-dnssd/README.md) | macOS system DNS-SD (mDNSResponder) registration and browsing | — |
 
 ### Dependency rules
 
@@ -81,7 +85,14 @@ The NetEase comment token also needs a WebView; only the command layer uses it, 
 
 | Path | Responsibility |
 | --- | --- |
-| `main.rs` | Tauri builder, plugins, window events, tray, background event pushes; the single `generate_handler![...]` list |
+| `main.rs` | Composition root: the order of the Tauri builder, plugins, managed state, and startup steps |
+| `ipc_registry.rs` | The single `generate_handler![...]` list and the IPC guard that only admits the main window (desktop lyrics and the tray popup get a few read-only commands) |
+| `playback_ticker.rs`, `playback_ticker/media.rs` | The 200 ms playback heartbeat: position and level events, track-end and stall detection; two-way track, progress, and volume sync with SMTC / MPRIS |
+| `startup/` | Startup guard (switches to compatibility rendering after repeated failed starts), reload and recovery when a WebView process fails, startup failure message, autostart, system summary |
+| `linux_graphics.rs`, `linux_webkit_compositor.rs`, `linux_high_refresh.rs` | Linux: NVIDIA and WebKitGTK compositor workarounds, high refresh rate; environment variables must be set before GTK initializes |
+| `app_lifecycle.rs` | Run events: close to tray, flush cookies before exit, traffic-light reset |
+| `commands/tray_cmd/host.rs` | Whether the Linux desktop currently has a tray; without one, closing the window quits instead of hiding where it cannot be brought back |
+| `commands/tray_cmd/page_visibility.rs` | WebView2 visibility of the main page: pause rendering in the tray or while minimized, resume when the window is shown |
 | `commands/` | `#[tauri::command]` entry points by domain. They convert arguments, fetch state, and map errors; business logic stays in crates |
 | `state.rs` | The single `.manage()`d `AppState`: playback engine, queue, rebuildable HTTP client, cookie jar, login state, Listen Together session, download registry |
 | `auth/cookies.rs` | Credential persistence and migration from the legacy plaintext store |
@@ -97,7 +108,8 @@ the `build.rs` of `neri-playback`.
 
 - **Platform signing and encryption** (`neri-platform`) must match the platforms byte for byte; compare with
   the Android client before changing them.
-- **ProtoBuf tags** (`neri-model`) are hand-aligned with `@ProtoNumber` in Android `SyncDataModels.kt`.
+- **ProtoBuf tags** (`neri-model` and the field tables in `neri-library::sync::archive::wire`) are hand-aligned with `@ProtoNumber` in Android `SyncDataModels.kt`.
+  Archive decoding rejects fields missing from the tables so a rewrite never drops data; extend the tables whenever Android adds a field.
 - **Sync merging** (`neri-library::sync`) is three-way (local, remote, last synced base); never replace it
   with last-write-wins.
 - **Playback engine lock**: commands that touch the `PlayerEngine` lock go through `run_player_blocking`;
@@ -157,7 +169,7 @@ None of these checks replace verifying real playback, login, windows, and instal
 ## Common changes
 
 - **New IPC command**: implement it in `src-tauri/src/commands/` with the business logic in the matching crate;
-  register it in `generate_handler!` in `main.rs`; call it from a store or module on the frontend with a
+  register it in `generate_handler!` in `ipc_registry.rs`; call it from a store or module on the frontend with a
   declared return type; run the IPC contract gate.
 - **New domain crate**: create `src-tauri/crates/<name>/` with workspace inheritance in `Cargo.toml`; write a
   README; register its allowed dependencies in `module-boundaries.json`; update the graph in this document.

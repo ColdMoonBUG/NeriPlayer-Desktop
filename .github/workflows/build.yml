@@ -149,14 +149,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Linux dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libappindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            libasound2-dev
+        run: bash scripts/linux/install-build-deps.sh
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@eac0f66a48bc4b70a10b9acd4c4e930f835d95ff # 1.95.0
@@ -194,14 +187,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Linux dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libappindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            libasound2-dev
+        run: bash scripts/linux/install-build-deps.sh
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@eac0f66a48bc4b70a10b9acd4c4e930f835d95ff # 1.95.0
@@ -273,19 +259,13 @@ jobs:
 
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libappindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            libasound2-dev
+        run: bash scripts/linux/install-build-deps.sh
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@eac0f66a48bc4b70a10b9acd4c4e930f835d95ff # 1.95.0
         with:
           targets: ${{ matrix.target }}
+          components: clippy
 
       - name: Rust cache
         uses: swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
@@ -293,15 +273,24 @@ jobs:
           workspaces: src-tauri -> target
           shared-key: ${{ matrix.target }}
 
-      - name: Check Rust backend
+      # Rust lint 只在 Linux 上跑，Windows / macOS 专属代码（WebView2、WASAPI、AppKit）靠这里检查：
+      # clippy 包含 cargo check 的全部检查，多出的只是 lint
+      - name: Lint Rust backend
         working-directory: src-tauri
-        run: cargo check --locked --workspace --all-targets --target ${{ matrix.target }}
+        run: cargo clippy --locked --workspace --all-targets --target ${{ matrix.target }} -- -D warnings
 
       - name: Test native configuration backups and authentication
         if: ${{ (runner.arch == 'X64' && startsWith(matrix.target, 'x86_64-')) || (runner.arch == 'ARM64' && startsWith(matrix.target, 'aarch64-')) }}
         working-directory: src-tauri
         run: |
           cargo test --locked --workspace --target ${{ matrix.target }} --lib -- config_backup::tests auth:: commands::auth_cmd::tests commands::sync_cmd::tests api::youtube::account::tests api::youtube::client::tests api::youtube::session::tests api::bilibili:: settings::store:: --test-threads=1
+
+      # 测试程序与发布的 exe 用同一套 C 运行库链接方式：这里依赖了 VC++ 运行库，
+      # 发布包在没装运行库的电脑上就会报缺 MSVCP140.dll、打不开
+      - name: Check Windows runtime dependencies
+        if: ${{ runner.os == 'Windows' && runner.arch == 'X64' && startsWith(matrix.target, 'x86_64-') }}
+        shell: bash
+        run: node scripts/windows/check-runtime-deps.mjs src-tauri/target/${{ matrix.target }}/debug/deps
 
   ffmpeg:
     name: FFmpeg
@@ -333,14 +322,7 @@ jobs:
 
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libappindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            libasound2-dev
+        run: bash scripts/linux/install-build-deps.sh
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@eac0f66a48bc4b70a10b9acd4c4e930f835d95ff # 1.95.0

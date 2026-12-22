@@ -45,6 +45,8 @@ const dialog = await loadComponent(new URL('../src/components/ui/M3Dialog.vue', 
   vue: runtime,
   'vue-i18n': { useI18n: () => ({ t: translate }) },
   '@/composables/useEscapeClose': escapeExports,
+  // 这里的节点没有焦点，焦点行为由 useDialogFocus.test.ts 覆盖
+  '@/composables/useDialogFocus': { useDialogFocus: () => ({ keepTabInside() {} }) },
 })
 
 function node(type, text = '') {
@@ -148,6 +150,17 @@ await test('platform dialogs use a short title, platform identity and compact co
       assert.deepEqual(allNodes(format).filter(target => target.type === 'code').map(target => target.text), keys)
       assert.ok(nodes.some(target => target.text === 'settings.cookie_login_private'))
       assert.equal(r.textarea().props['aria-label'], 'settings.cookie_login_content')
+    } finally { r.stop() }
+  }
+})
+
+await test('only the YouTube dialog warns that an imported cookie shares the browser session', async () => {
+  for (const platform of ['netease', 'bilibili', 'youtube']) {
+    const r = await mount({ platform })
+    try {
+      const format = allNodes(r.root).find(target => target.props.class === 'cookie-format-card')
+      const hints = allNodes(format).filter(target => target.text === 'settings.cookie_login_youtube_session_hint')
+      assert.equal(hints.length, platform === 'youtube' ? 1 : 0, platform)
     } finally { r.stop() }
   }
 })

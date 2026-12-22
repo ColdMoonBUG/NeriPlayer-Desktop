@@ -297,6 +297,7 @@
 }
 
 .np-right {
+  position: relative;
   flex: 1;
   min-width: 0;
   background: transparent;
@@ -494,6 +495,28 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   letter-spacing: -0.3px;
+}
+
+/* 有专辑可打开时歌名是按钮，外观与标题一致，悬停加下划线（与歌手名同一套交互） */
+.np-title-link {
+  display: block;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  line-height: inherit;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  &:hover { text-decoration: underline; }
+  // .np-title 裁掉溢出：焦点框画在按钮内侧，否则键盘焦点看不见
+  border-radius: 4px;
+  &:focus-visible { outline: 2px solid var(--md-primary); outline-offset: -2px; }
 }
 
 .np-artist {
@@ -1231,7 +1254,10 @@
   background: rgba(0, 0, 0, 0.55);
   backdrop-filter: blur(12px);
   border: 1px solid rgba(255, 255, 255, 0.1);
+  transition: opacity 240ms ease-out;
 }
+/* 封面从播放条飞上来的途中角标还没有东西可贴，等封面落稳再淡入 */
+.cover-wrap:has([data-cover-landing='']) .source-badge { opacity: 0; transition: none; }
 
 /* 黑胶是圆形，右下角落在唱片外：改为居中压在封面下方的盘面上（不用 transform，避免与切换动画冲突） */
 .source-badge--disc {
@@ -1299,9 +1325,7 @@
   overflow: hidden;
   isolation: isolate;
   border-radius: 18px;
-  background: rgba(28, 28, 32, 0.78);
-  backdrop-filter: blur(28px) saturate(1.15);
-  -webkit-backdrop-filter: blur(28px) saturate(1.15);
+  background: var(--np-panel);
   box-shadow:
     0 0 0 1px rgba(255, 255, 255, 0.08),
     0 18px 48px rgba(0, 0, 0, 0.45),

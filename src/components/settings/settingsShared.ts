@@ -1,5 +1,7 @@
 import { createLogger } from '@/utils/logger'
+import type { AudioOutputFormat } from '@/modules/playback/playbackAudioInfo'
 import type { StorageCacheClearOptions, StorageUsageSummary } from '@/utils/storage'
+import type { NetworkEndpoints } from '@/modules/settings/networkRoute'
 
 // 设置页拆出的各 composable 沿用页面原有日志作用域，日志过滤方式保持不变
 export const settingsLog = createLogger('settings-view')
@@ -44,9 +46,13 @@ export interface SettingsIpc {
   listAudioOutputDevices(): Promise<AudioOutputDeviceOption[]>
   setAudioOutputDevice(name: string | null): Promise<unknown>
   setAudioExclusiveMode(enabled: boolean, name: string | null): Promise<unknown>
+  getAudioOutputFormat(): Promise<AudioOutputFormat | null>
+  /** 订阅输出格式变化，返回取消订阅 */
+  onAudioOutputFormatChanged(handler: (format: AudioOutputFormat | null) => void): Promise<() => void>
   getLogDir(): Promise<string>
   revealInFileManager(path: string): Promise<unknown>
   setBypassProxy(bypass: boolean): Promise<unknown>
+  setNetworkEndpoints(proxyEndpoint: string, dohEndpoint: string): Promise<NetworkEndpoints>
   getDefaultDownloadDir(): Promise<string>
   setDownloadDir(path: string): Promise<string>
   getStorageUsage(downloadDir: string | null): Promise<StorageUsageSummary>

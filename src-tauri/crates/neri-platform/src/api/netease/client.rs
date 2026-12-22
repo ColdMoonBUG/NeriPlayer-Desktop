@@ -5,26 +5,32 @@ use reqwest::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 
 use super::crypto;
+use super::errors::{decode_abroad_search_body, netease_api_failure, NeteaseApiFailure};
+use super::scrobble::{self, NeteaseScrobble, NeteaseScrobbleIdentity, NeteaseScrobbleUploader};
 use crate::api::transport::{parse_json_response, FallbackHttp};
 use neri_common::error::{AppError, AppResult};
 
-const BASE_URL: &str = "https://music.163.com";
+pub(super) const BASE_URL: &str = "https://music.163.com";
 const SONG_URL_PATH: &str = "/eapi/song/enhance/player/url/v1";
+const SONG_LIKE_PATH: &str = "/weapi/radio/like";
+const PLAYLIST_TRACKS_PATH: &str = "/weapi/playlist/manipulate/tracks";
 const EAPI_BASE_URL: &str = "https://interface.music.163.com";
 const CLOUDSEARCH_WEAPI_PATH: &str = "/weapi/cloudsearch/get/web";
 const CLOUDSEARCH_EAPI_PATH: &str = "/eapi/cloudsearch/pc";
 const LEGACY_SEARCH_WEAPI_PATH: &str = "/weapi/search/get";
+const PLAYMODE_EAPI_PATH: &str = "/eapi/playmode/intelligence/list";
 
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 const EAPI_USER_AGENT: &str = "Mozilla/5.0 (Linux; Android 10; NeriPlayer) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36";
 
-const HOME_SECTION_LIMIT: usize = 30;
-const PRIVATE_FM_MAX_BATCHES: usize = 10;
+/// 首页每个分区请求的条目数；二级页要更多，按上限截断
+const HOME_SECTION_LIMIT: u32 = 30;
+const HOME_SECTION_LIMIT_MAX: u32 = 100;
 const RADAR_PLAYLISTS: [(i64, &str); 5] = [
     (5320167908, "时光雷达"),
     (5362359247, "宝藏雷达"),
@@ -36,7 +42,6 @@ const RADAR_PLAYLISTS: [(i64, &str); 5] = [
 #[derive(Clone, Copy)]
 enum HomeSectionKind {
     Raw,
-    PrivateFm,
     RadarPlaylists,
 }
 
@@ -48,10 +53,11 @@ struct HomeSectionRequest {
     kind: HomeSectionKind,
 }
 
-fn home_section_request(source: &str) -> AppResult<HomeSectionRequest> {
+fn home_section_request(source: &str, limit: u32) -> AppResult<HomeSectionRequest> {
+    let limit = limit.clamp(1, HOME_SECTION_LIMIT_MAX);
     let chart = |id: &str| HomeSectionRequest {
         path: "/api/v6/playlist/detail",
-        params: json!({"id":id,"n":"30","s":"0"}),
+        params: json!({"id":id,"n":limit.to_string(),"s":"0"}),
         encrypted: false,
         requires_login: false,
         kind: HomeSectionKind::Raw,
@@ -73,27 +79,27 @@ fn home_section_request(source: &str) -> AppResult<HomeSectionRequest> {
             json!({"afresh":"true"}),
             true,
         ),
-        "private_fm" => HomeSectionRequest {
-            kind: HomeSectionKind::PrivateFm,
-            ..weapi("/weapi/v1/radio/get", json!({}), true)
-        },
         "personalized_new_songs" => weapi(
             "/weapi/personalized/newsong",
-            json!({"type":"recommend","limit":"30","areaId":"0"}),
+            json!({"type":"recommend","limit":limit.to_string(),"areaId":"0"}),
             false,
         ),
-        "personalized" => weapi("/weapi/personalized/playlist", json!({"limit":"30"}), false),
+        "personalized" => weapi(
+            "/weapi/personalized/playlist",
+            json!({"limit":limit.to_string()}),
+            false,
+        ),
         "daily_resource" => weapi("/weapi/v1/discovery/recommend/resource", json!({}), true),
         "high_quality" => weapi(
             "/weapi/playlist/highquality/list",
-            json!({"cat":"全部","limit":30,"lasttime":0,"total":true}),
+            json!({"cat":"全部","limit":limit,"lasttime":0,"total":true}),
             false,
         ),
         "hot_playlists" | "acg_playlists" => weapi(
             "/weapi/playlist/list",
             json!({
                 "cat":if source == "acg_playlists" { "ACG" } else { "全部" },
-                "order":"hot","limit":"30","offset":"0","total":"true",
+                "order":"hot","limit":limit.to_string(),"offset":"0","total":"true",
             }),
             false,
         ),
@@ -113,73 +119,20 @@ fn home_section_request(source: &str) -> AppResult<HomeSectionRequest> {
 }
 
 fn validate_home_response(body: Value) -> AppResult<Value> {
-    match json_i64(&body["code"]) {
-        Some(200) => Ok(body),
-        Some(code) => Err(AppError::Api(format!("NetEase home API code {code}"))),
-        None => Err(AppError::Api(
+    if json_i64(&body["code"]).is_none() {
+        return Err(AppError::Api(
             "NetEase home response is missing a valid code".into(),
-        )),
+        ));
+    }
+    // 前端按业务码分类决定是否重试、未登录被风控时是否隐藏分区
+    match netease_api_failure(&body) {
+        Some(failure) => Err(failure.into()),
+        None => Ok(body),
     }
 }
 
 fn should_retry_home_anonymously(source: &str, logged_in: bool, body: &Value) -> bool {
     source == "personalized" && logged_in && matches!(json_i64(&body["code"]), Some(301 | 50000005))
-}
-
-fn home_song_batch(body: &Value) -> Vec<&Value> {
-    let songs = [
-        "/data/dailySongs",
-        "/data/songs",
-        "/data",
-        "/result",
-        "/songs",
-        "/playlist/tracks",
-    ]
-    .into_iter()
-    .find_map(|pointer| body.pointer(pointer).and_then(Value::as_array));
-    songs
-        .into_iter()
-        .flatten()
-        .filter_map(|container| {
-            let song = container
-                .get("song")
-                .filter(|value| value.is_object())
-                .unwrap_or(container);
-            let id = json_i64(&song["id"])?;
-            let name = song["name"].as_str()?;
-            (id > 0 && !name.trim().is_empty()).then_some(song)
-        })
-        .take(HOME_SECTION_LIMIT)
-        .collect()
-}
-
-async fn collect_private_fm<F, Fut>(mut fetch: F) -> AppResult<Value>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = AppResult<Value>>,
-{
-    let mut songs = Vec::new();
-    let mut seen = HashSet::new();
-    for _ in 0..PRIVATE_FM_MAX_BATCHES {
-        let body = match fetch().await.and_then(validate_home_response) {
-            Ok(body) => body,
-            Err(error) if songs.is_empty() => return Err(error),
-            Err(_) => break,
-        };
-        let previous_count = songs.len();
-        for song in home_song_batch(&body) {
-            if seen.insert(json_i64(&song["id"]).expect("validated song id")) {
-                songs.push(song.clone());
-                if songs.len() == HOME_SECTION_LIMIT {
-                    break;
-                }
-            }
-        }
-        if songs.len() == previous_count || songs.len() == HOME_SECTION_LIMIT {
-            break;
-        }
-    }
-    Ok(json!({"code":200,"data":songs}))
 }
 
 fn radar_metadata_params(id: i64) -> Value {
@@ -292,17 +245,14 @@ impl NeteaseClient {
         Self::with_transport(FallbackHttp::with_fallback(http, fallback, "netease"))
     }
 
-    fn anonymous_home_client(bypass_proxy: bool) -> AppResult<Self> {
-        // 克隆已有 Client 会共享 CookieProvider，因此匿名重试必须新建无 Jar 的传输通道
+    fn cookieless_client(bypass_proxy: bool) -> AppResult<Self> {
+        // 克隆已有 Client 会共享 CookieProvider，因此匿名重试和听歌打卡都必须新建无 Jar 的传输通道
         let build = |no_proxy| {
-            let mut builder = Client::builder()
+            let builder = Client::builder()
                 .user_agent(USER_AGENT)
                 .connect_timeout(std::time::Duration::from_secs(10))
                 .read_timeout(std::time::Duration::from_secs(30));
-            if no_proxy {
-                builder = builder.no_proxy();
-            }
-            builder.build()
+            crate::api::network::configure(builder, no_proxy).build()
         };
         Ok(Self::with_fallback(
             &build(bypass_proxy)?,
@@ -342,16 +292,19 @@ impl NeteaseClient {
         parse_json_response(response, "netease home api").await
     }
 
-    pub async fn get_home_section(&self, source: &str, bypass_proxy: bool) -> AppResult<Value> {
-        let request = home_section_request(source)?;
+    pub async fn get_home_section(
+        &self,
+        source: &str,
+        limit: Option<u32>,
+        bypass_proxy: bool,
+    ) -> AppResult<Value> {
+        let limit = limit.unwrap_or(HOME_SECTION_LIMIT);
+        let request = home_section_request(source, limit)?;
         let logged_in = self.has_login();
         if request.requires_login && !logged_in {
             return Err(AppError::Api("NetEase home source requires login".into()));
         }
         match request.kind {
-            HomeSectionKind::PrivateFm => {
-                collect_private_fm(|| self.fetch_home_request(&request)).await
-            }
             HomeSectionKind::RadarPlaylists => {
                 if logged_in {
                     self.ensure_weapi_session().await;
@@ -360,7 +313,7 @@ impl NeteaseClient {
                 for definition in RADAR_PLAYLISTS {
                     let metadata_request = HomeSectionRequest {
                         params: radar_metadata_params(definition.0),
-                        ..home_section_request(source)?
+                        ..home_section_request(source, limit)?
                     };
                     let body = self.fetch_home_request(&metadata_request).await.ok();
                     playlists.push(radar_playlist_summary(definition, body.as_ref()));
@@ -370,11 +323,11 @@ impl NeteaseClient {
             HomeSectionKind::Raw => {
                 let mut body = self.fetch_home_request(&request).await?;
                 if should_retry_home_anonymously(source, logged_in, &body) {
-                    body = Self::anonymous_home_client(bypass_proxy)?
+                    body = Self::cookieless_client(bypass_proxy)?
                         .fetch_home_request(&request)
                         .await?;
                 }
-                // 前端按 Android 规则过滤有效条目后再取 30，保留原始数组避免提前截掉有效项
+                // 前端按 Android 规则过滤有效条目后再截断，保留原始数组避免提前截掉有效项
                 validate_home_response(body)
             }
         }
@@ -412,7 +365,7 @@ impl NeteaseClient {
         self
     }
 
-    fn has_login(&self) -> bool {
+    pub(super) fn has_login(&self) -> bool {
         let Some(jar) = self.cookie_jar.as_ref() else {
             return false;
         };
@@ -451,7 +404,7 @@ impl NeteaseClient {
 
     /// 访问一次站点首页，通常会下发 __csrf 等 Cookie，用于取流 code==301 后预热重试
     /// 对齐 Android NeteaseClient.ensureWeapiSession
-    async fn ensure_weapi_session(&self) {
+    pub(super) async fn ensure_weapi_session(&self) {
         let _ = self
             .send_with_fallback(|client| {
                 client
@@ -463,7 +416,7 @@ impl NeteaseClient {
     }
 
     /// WEAPI POST 请求（幂等读接口）
-    async fn weapi_post(&self, url: &str, params: &Value) -> AppResult<Value> {
+    pub(super) async fn weapi_post(&self, url: &str, params: &Value) -> AppResult<Value> {
         self.weapi_request(url, params, true).await
     }
 
@@ -518,42 +471,22 @@ impl NeteaseClient {
         parse_json_response(resp, "netease api").await
     }
 
-    /// 登录态下 weapi cloudsearch 的 result 会变成十六进制密文（#61），未登录可能直接返回
-    /// 50000005；依次回退到 eapi cloudsearch 与旧版 search/get，取第一个明文可读的响应
     async fn search_with_fallback(&self, params: &Value) -> AppResult<Value> {
-        let primary = self
-            .weapi_post(&format!("{BASE_URL}{CLOUDSEARCH_WEAPI_PATH}"), params)
-            .await;
-        if let Ok(body) = &primary {
-            if search_body_state(body) == SearchBodyState::Readable {
-                return primary;
+        search_with_fallbacks(|endpoint| self.search_endpoint(endpoint, params)).await
+    }
+
+    async fn search_endpoint(&self, endpoint: SearchEndpoint, params: &Value) -> AppResult<Value> {
+        match endpoint {
+            SearchEndpoint::WebCloudsearch => {
+                self.weapi_post(&format!("{BASE_URL}{CLOUDSEARCH_WEAPI_PATH}"), params)
+                    .await
             }
-        }
-        for fallback in ["eapi cloudsearch", "weapi search/get"] {
-            let result = if fallback == "eapi cloudsearch" {
-                self.search_eapi_post(params).await
-            } else {
+            SearchEndpoint::PcCloudsearch => self.search_eapi_post(params).await,
+            SearchEndpoint::LegacyWeb => {
                 self.weapi_post(&format!("{BASE_URL}{LEGACY_SEARCH_WEAPI_PATH}"), params)
                     .await
-            };
-            match result.as_ref().map(search_body_state) {
-                Ok(SearchBodyState::Readable) => {
-                    log::debug!(target: "netease", "search served by {fallback} fallback");
-                    return result;
-                }
-                Ok(state) => {
-                    log::debug!(target: "netease", "search {fallback} fallback unusable: {state:?}")
-                }
-                Err(error) => {
-                    log::debug!(target: "netease", "search {fallback} fallback failed: {error}")
-                }
             }
         }
-        let body = primary?;
-        Err(match search_body_state(&body) {
-            SearchBodyState::Rejected(code) => AppError::Api(format!("netease search code {code}")),
-            _ => AppError::Api("netease search returned an unreadable result".into()),
-        })
     }
 
     fn build_search_eapi_request(client: &Client, encrypted: &str) -> reqwest::RequestBuilder {
@@ -653,54 +586,184 @@ impl NeteaseClient {
         .await
     }
 
-    /// 评论写操作要求网页登录态（MUSIC_U）
-    pub fn has_comment_login(&self) -> bool {
-        self.has_login()
+    /// music.163.com 请求实际会带的全部 Cookie
+    fn session_cookies(&self) -> HashMap<String, String> {
+        let Some(jar) = self.cookie_jar.as_ref() else {
+            return HashMap::new();
+        };
+        jar.cookies(&BASE_URL.parse().expect("valid netease URL"))
+            .and_then(|header| header.to_str().ok().map(cookie_header_map))
+            .unwrap_or_default()
     }
 
-    /// 发表评论 / 回复（对齐 Android sendSongComment）：没有幂等键，只发一次，结果不确定时交给用户核对
+    /// 听歌打卡，计入网易云的最近播放与听歌排行（对齐 Android scrobbleSongCancellable）。
+    /// 未登录或已不是 `account` 这个账号时直接跳过并返回 false；未被接收时返回错误交给调用方记录，
+    /// 不能当作登录失效处理。
+    /// 上传走新建的无 Jar 通道：Cookie 头必须与加密元数据里的设备配置一致，不能混进网页端的 os / appver
+    pub async fn scrobble(
+        &self,
+        listen: &NeteaseScrobble,
+        account: &str,
+        device_name: &str,
+        bypass_proxy: bool,
+    ) -> AppResult<bool> {
+        // 已换号的旧收听直接跳过，不能因为新账号预热失败而记成上报失败
+        if self.scrobble_credentials(account).is_none() {
+            return Ok(false);
+        }
+        if self.csrf_token().is_empty() {
+            self.ensure_weapi_session().await;
+            if self.csrf_token().is_empty() {
+                return Err(AppError::Api(
+                    "NetEase session preheat did not provide __csrf".into(),
+                ));
+            }
+        }
+        // 预热期间也可能换号，上传用的凭据要重新读取并核对
+        let Some((music_u, cookies)) = self.scrobble_credentials(account) else {
+            return Ok(false);
+        };
+        let identity = NeteaseScrobbleIdentity::new(music_u, cookies, device_name);
+        let http = Self::cookieless_client(bypass_proxy)?.http;
+        NeteaseScrobbleUploader::shared()
+            .upload(&identity, listen, |request| scrobble::send(&http, request))
+            .await?;
+        Ok(true)
+    }
+
+    /// 收听是在 account 登录期间计的时；当前凭据仍属于它才返回 MUSIC_U 与整份 Cookie
+    fn scrobble_credentials(&self, account: &str) -> Option<(String, HashMap<String, String>)> {
+        let cookies = self.session_cookies();
+        let music_u = cookies
+            .get("MUSIC_U")
+            .filter(|value| !value.trim().is_empty() && login_digest(value) == account)?
+            .clone();
+        Some((music_u, cookies))
+    }
+
+    /// 网页登录态（MUSIC_U）的摘要，写操作据此核对仍是同一账号；凭据本身不离开 Cookie Jar
+    pub fn comment_account(&self) -> Option<String> {
+        self.write_credentials()
+            .map(|credentials| credentials.account)
+    }
+
+    /// 一次性取下 music.163.com 的全部 Cookie，账号摘要、Cookie 头和 csrf 出自同一份快照
+    fn write_credentials(&self) -> Option<WriteCredentials> {
+        let jar = self.cookie_jar.as_ref()?;
+        let header = jar.cookies(&BASE_URL.parse().expect("valid netease URL"))?;
+        let header = header.to_str().ok()?;
+        let account = login_digest(cookie_header_value(header, "MUSIC_U")?);
+        Some(WriteCredentials {
+            account,
+            csrf: cookie_header_value(header, "__csrf")
+                .unwrap_or_default()
+                .to_owned(),
+            cookie_header: header.to_owned(),
+        })
+    }
+
+    /// 以 `account` 的身份发 WEAPI 写请求：主通道和兜底通道都只带同一份凭据快照，不读共享 Jar；
+    /// 发出前或换通道前发现已经换号、退出，就不再发送，按登录失效（301）返回给调用方
+    async fn weapi_write_as(
+        &self,
+        account: &str,
+        url: &str,
+        params: impl FnOnce(&str) -> Value,
+    ) -> AppResult<Value> {
+        let current = || {
+            self.write_credentials()
+                .filter(|found| found.account == account)
+        };
+        let mut credentials = current();
+        if credentials
+            .as_ref()
+            .is_some_and(|found| found.csrf.is_empty())
+        {
+            self.ensure_weapi_session().await;
+            credentials = current();
+        }
+        let Some(credentials) = credentials else {
+            return Ok(account_switched_response());
+        };
+        if credentials.csrf.is_empty() {
+            return Err(AppError::Api(
+                "NetEase session preheat did not provide __csrf".into(),
+            ));
+        }
+        let json_str = serde_json::to_string(&params(&credentials.csrf))?;
+        let (encrypted_params, enc_sec_key) = crypto::weapi_encrypt(&json_str);
+        let build = |client: &Client| {
+            client
+                .post(url)
+                .query(&[("csrf_token", credentials.csrf.as_str())])
+                .header(reqwest::header::COOKIE, credentials.cookie_header.as_str())
+                .header("User-Agent", USER_AGENT)
+                .header("Referer", "https://music.163.com")
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .form(&[("params", &encrypted_params), ("encSecKey", &enc_sec_key)])
+        };
+        let same_account = || self.comment_account().as_deref() == Some(account);
+        match self.http.send_once_if(build, same_account).await {
+            Ok(response) => parse_json_response(response, "netease weapi").await,
+            // 只有连接都没建立（确认没发出去）才按换号处理；已发出却等不到响应时结果未知，原样报错让用户核对
+            Err(error) if error.is_connect() && !same_account() => Ok(account_switched_response()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// 发表评论 / 回复（对齐 Android sendSongComment）：没有幂等键，只发一次，结果不确定时交给用户核对；
+    /// 只以取令牌前核对过的 `account` 身份发出
     pub async fn send_song_comment(
         &self,
+        account: &str,
         song_id: u64,
         content: &str,
         reply_to: Option<u64>,
         check_token: &str,
     ) -> AppResult<Value> {
-        let mut params = json!({
-            "threadId": format!("R_SO_4_{song_id}"),
-            "content": content,
-            "checkToken": check_token,
-            "csrf_token": self.csrf_token(),
-        });
         let path = match reply_to {
-            Some(comment_id) => {
-                params["commentId"] = json!(comment_id.to_string());
-                "weapi/v1/resource/comments/reply"
-            }
+            Some(_) => "weapi/v1/resource/comments/reply",
             None => "weapi/resource/comments/add",
         };
-        self.weapi_post_write(&format!("{BASE_URL}/{path}"), &params)
-            .await
+        self.weapi_write_as(account, &format!("{BASE_URL}/{path}"), |csrf| {
+            let mut params = json!({
+                "threadId": format!("R_SO_4_{song_id}"),
+                "content": content,
+                "checkToken": check_token,
+                "csrf_token": csrf,
+            });
+            if let Some(comment_id) = reply_to {
+                params["commentId"] = json!(comment_id.to_string());
+            }
+            params
+        })
+        .await
     }
 
     /// 评论点赞 / 取消点赞（对齐 Android setSongCommentLiked）
     pub async fn set_song_comment_liked(
         &self,
+        account: &str,
         song_id: u64,
         comment_id: u64,
         liked: bool,
         check_token: &str,
     ) -> AppResult<Value> {
-        let params = json!({
-            "threadId": format!("R_SO_4_{song_id}"),
-            "commentId": comment_id.to_string(),
-            "like": liked,
-            "checkToken": check_token,
-            "csrf_token": self.csrf_token(),
-        });
         let action = if liked { "like" } else { "unlike" };
-        self.weapi_post_write(&format!("{BASE_URL}/weapi/v1/comment/{action}"), &params)
-            .await
+        self.weapi_write_as(
+            account,
+            &format!("{BASE_URL}/weapi/v1/comment/{action}"),
+            |csrf| {
+                json!({
+                    "threadId": format!("R_SO_4_{song_id}"),
+                    "commentId": comment_id.to_string(),
+                    "like": liked,
+                    "checkToken": check_token,
+                    "csrf_token": csrf,
+                })
+            },
+        )
+        .await
     }
 
     /// 搜索歌曲
@@ -760,7 +823,21 @@ impl NeteaseClient {
         }
 
         let result = parse_song_url_response(&body);
-        log::debug!(target: "netease", "song url result: has_url={}, br={}", result.url.is_some(), result.br);
+        // 问题报告只收 INFO 以上：只播 30 秒时要能区分是接口给了试听片段（登录失效 / 无会员）还是播放端提前结束
+        if result.is_preview || result.url.is_none() {
+            log::info!(
+                target: "netease",
+                "song url degraded: id={song_id}, requested={level}, returned={:?}, preview={}, has_url={}, reason={:?}, logged_in={}, code={:?}",
+                result.level,
+                result.is_preview,
+                result.url.is_some(),
+                result.unavailable_reason,
+                self.has_login(),
+                body["code"],
+            );
+        } else {
+            log::debug!(target: "netease", "song url result: has_url=true, br={}", result.br);
+        }
         Ok(result)
     }
 
@@ -775,10 +852,14 @@ impl NeteaseClient {
     async fn song_url_eapi_post(&self, params: &Value) -> AppResult<Value> {
         let body = serde_json::to_string(params)?;
         let encrypted = crypto::eapi_encrypt(SONG_URL_PATH, &body);
-        let response = self
-            .send_with_fallback(|client| Self::build_song_url_eapi_request(client, &encrypted))
-            .await?;
-        parse_json_response(response, "netease eapi playback").await
+        // 取流、歌词、专辑详情、心动模式走 fetch_json：HTTP/2 流被重置时改用 HTTP/1.1 重发，
+        // 与 Android 开启 retryHttp1OnStreamReset 的接口一致
+        self.http
+            .fetch_json(
+                |client| Self::build_song_url_eapi_request(client, &encrypted),
+                "netease eapi playback",
+            )
+            .await
     }
 
     /// 获取歌词（plain API，无需加密，最可靠）
@@ -793,16 +874,16 @@ impl NeteaseClient {
 
         log::debug!(target: "netease", "get_lyrics: id={}", song_id);
 
-        let resp = self
-            .send_with_fallback(|client| {
-                client
-                    .get(&url)
-                    .header("User-Agent", USER_AGENT)
-                    .header("Referer", "https://music.163.com")
-            })
-            .await?;
+        let build = |client: &Client| {
+            client
+                .get(&url)
+                .header("User-Agent", USER_AGENT)
+                .header("Referer", "https://music.163.com")
+        };
 
-        let mut body: Value = parse_json_response(resp, "netease lyrics")
+        let mut body: Value = self
+            .http
+            .fetch_json(build, "netease lyrics")
             .await
             .inspect_err(|error| {
                 log::error!(target: "netease", "lyrics response invalid: {}", error);
@@ -812,15 +893,7 @@ impl NeteaseClient {
         // 避免把临时鉴权过期误报成无歌词
         if body["code"].as_i64() == Some(301) {
             self.ensure_weapi_session().await;
-            let retry_resp = self
-                .send_with_fallback(|client| {
-                    client
-                        .get(&url)
-                        .header("User-Agent", USER_AGENT)
-                        .header("Referer", "https://music.163.com")
-                })
-                .await?;
-            body = parse_json_response(retry_resp, "netease lyrics retry").await?;
+            body = self.http.fetch_json(build, "netease lyrics retry").await?;
         }
 
         let code = body["code"].as_i64().unwrap_or(-1);
@@ -879,16 +952,11 @@ impl NeteaseClient {
         .await
     }
 
-    /// 获取用户歌单列表
-    pub async fn get_user_playlists(&self, uid: u64, limit: u32, offset: u32) -> AppResult<Value> {
+    /// 获取用户自建和收藏的全部歌单
+    pub async fn get_user_playlists(&self, uid: u64) -> AppResult<Value> {
         self.weapi_post(
             &format!("{}/weapi/user/playlist", BASE_URL),
-            &json!({
-                "uid": uid.to_string(),
-                "offset": offset.to_string(),
-                "limit": limit.to_string(),
-                "includeVideo": "true"
-            }),
+            &user_playlist_params(uid),
         )
         .await
     }
@@ -937,13 +1005,34 @@ impl NeteaseClient {
     /// 喜欢/取消喜欢歌曲
     pub async fn like_song(&self, song_id: u64, like: bool) -> AppResult<Value> {
         self.weapi_post_write(
-            &format!("{}/weapi/song/like", BASE_URL),
-            &json!({
-                "trackId": song_id.to_string(),
-                "like": like.to_string(),
-                "alg": "itembased",
-                "time": "3"
-            }),
+            &format!("{BASE_URL}{SONG_LIKE_PATH}"),
+            &song_like_params(song_id, like),
+        )
+        .await
+    }
+
+    /// 同步歌单时的红心回退：只以同步开始时核对过的 `account` 身份发出
+    pub async fn like_song_as(&self, account: &str, song_id: u64) -> AppResult<Value> {
+        let params = song_like_params(song_id, true);
+        self.weapi_write_as(account, &format!("{BASE_URL}{SONG_LIKE_PATH}"), |_| params)
+            .await
+    }
+
+    /// 往自己的歌单添加歌曲（对齐 Android addSongsToPlaylist）。没有幂等键，只在连接失败时换通道；
+    /// `check_token` 是遇到 524 后取的易盾令牌；只以同步开始时核对过的 `account` 身份发出
+    pub async fn add_playlist_tracks(
+        &self,
+        account: &str,
+        playlist_id: u64,
+        song_ids: &[u64],
+        check_token: Option<&str>,
+    ) -> AppResult<Value> {
+        let params =
+            super::playlist_sync::playlist_add_tracks_params(playlist_id, song_ids, check_token)?;
+        self.weapi_write_as(
+            account,
+            &format!("{BASE_URL}{PLAYLIST_TRACKS_PATH}"),
+            |_| params,
         )
         .await
     }
@@ -1032,15 +1121,17 @@ impl NeteaseClient {
 
     /// 获取专辑详情
     pub async fn get_album_detail(&self, album_id: u64) -> AppResult<Value> {
-        let resp = self
-            .send_with_fallback(|client| {
-                client
-                    .get(format!("{}/api/v1/album/{}", BASE_URL, album_id))
-                    .header("User-Agent", USER_AGENT)
-                    .header("Referer", "https://music.163.com")
-            })
-            .await?;
-        parse_json_response(resp, "netease album detail").await
+        self.http
+            .fetch_json(
+                |client| {
+                    client
+                        .get(format!("{}/api/v1/album/{}", BASE_URL, album_id))
+                        .header("User-Agent", USER_AGENT)
+                        .header("Referer", "https://music.163.com")
+                },
+                "netease album detail",
+            )
+            .await
     }
 
     /// 获取精品歌单分类标签
@@ -1063,6 +1154,149 @@ impl NeteaseClient {
         self.weapi_post(&format!("{}/weapi/album/sublist", BASE_URL), &params)
             .await
     }
+
+    /// 云盘单页（对齐 Android getCloudSongsCancellable）；没登录直接报需要登录，不发请求
+    pub async fn get_cloud_page(&self, offset: u32) -> AppResult<super::cloud::NeteaseCloudPage> {
+        use super::cloud;
+        if !self.has_login() {
+            return Err(cloud::cloud_login_required());
+        }
+        let params = cloud::cloud_page_params(offset, cloud::CLOUD_PAGE_SIZE)?;
+        let body = self
+            .weapi_post(&format!("{BASE_URL}{}", cloud::CLOUD_PAGE_PATH), &params)
+            .await?;
+        cloud::parse_cloud_page(&body, offset)
+    }
+
+    /// 歌曲百科；`None` 表示接口可达但这首歌没有百科资料
+    pub async fn get_song_encyclopedia(
+        &self,
+        song_id: u64,
+    ) -> AppResult<Option<super::encyclopedia::SongEncyclopedia>> {
+        if song_id == 0 {
+            return Err(AppError::Api("NetEase song id must be positive".into()));
+        }
+        super::encyclopedia::load_song_encyclopedia(song_id, |request| {
+            self.encyclopedia_get(request)
+        })
+        .await
+    }
+
+    /// 只问曲风、情绪标签与速度，一次请求；百科页用 [`Self::get_song_encyclopedia`]
+    pub async fn get_song_music_info(
+        &self,
+        song_id: u64,
+    ) -> AppResult<Option<super::encyclopedia::EncyclopediaMusicInfo>> {
+        super::encyclopedia::load_music_info(song_id, |request| self.encyclopedia_get(request))
+            .await
+    }
+
+    pub async fn get_song_duration_ms(
+        &self,
+        song_id: u64,
+    ) -> AppResult<super::encyclopedia::SongDuration> {
+        super::encyclopedia::load_song_duration_ms(song_id, |request| {
+            self.encyclopedia_get(request)
+        })
+        .await
+    }
+
+    async fn encyclopedia_get(
+        &self,
+        request: super::encyclopedia::EncyclopediaRequest,
+    ) -> AppResult<Value> {
+        let (path, query) = request.path_and_query();
+        let url = format!("{BASE_URL}{path}");
+        let response = self
+            .send_with_fallback(|client| {
+                client
+                    .get(&url)
+                    .query(&query)
+                    .header("User-Agent", USER_AGENT)
+                    .header("Referer", BASE_URL)
+            })
+            .await?;
+        parse_json_response(response, "netease encyclopedia").await
+    }
+
+    /// 「我喜欢的音乐」歌单 id，心动模式请求必须带真实 id，不能用 0 占位
+    pub async fn get_liked_playlist(&self, uid: u64) -> AppResult<super::playmode::LikedPlaylist> {
+        let body = self.get_user_playlists(uid).await?;
+        Ok(super::playmode::parse_liked_playlist(&body, uid))
+    }
+
+    /// 心动模式单页推荐（对齐 Android getPlaymodeIntelligenceListCancellable）。
+    /// 只能走 eapi：明文 POST 只回空 body，api 模式有额外校验
+    pub async fn get_playmode_intelligence(
+        &self,
+        song_id: u64,
+        playlist_id: u64,
+        start_music_id: u64,
+        count: u32,
+    ) -> AppResult<Value> {
+        let params = json!({
+            "songId": song_id.to_string(),
+            "type": "fromPlayOne",
+            "playlistId": playlist_id.to_string(),
+            "startMusicId": start_music_id.to_string(),
+            "count": count.clamp(1, super::playmode::PLAYMODE_PAGE_SIZE).to_string(),
+        });
+        self.eapi_read(PLAYMODE_EAPI_PATH, &params, "netease eapi playmode")
+            .await
+    }
+
+    /// eapi 读接口：已登录却回 301 时预热会话重试一次，其余业务码交给调用方判断
+    pub(super) async fn eapi_read(
+        &self,
+        path: &str,
+        params: &Value,
+        context: &str,
+    ) -> AppResult<Value> {
+        let body = self.eapi_read_once(path, params, context).await?;
+        if json_i64(&body["code"]) != Some(301) || !self.has_login() {
+            return Ok(body);
+        }
+        self.ensure_weapi_session().await;
+        self.eapi_read_once(path, params, context).await
+    }
+
+    async fn eapi_read_once(&self, path: &str, params: &Value, context: &str) -> AppResult<Value> {
+        let encrypted = crypto::eapi_encrypt(path, &serde_json::to_string(params)?);
+        self.http
+            .fetch_json(
+                |client| {
+                    client
+                        .post(format!("{EAPI_BASE_URL}{path}"))
+                        .header("User-Agent", EAPI_USER_AGENT)
+                        .header("Referer", BASE_URL)
+                        .form(&[("params", encrypted.as_str())])
+                },
+                context,
+            )
+            .await
+    }
+}
+
+/// 一次取完，不翻页：歌单多的用户，后面收藏的歌单不能被截掉
+const USER_PLAYLIST_LIMIT: u32 = 1000;
+
+fn user_playlist_params(uid: u64) -> Value {
+    json!({
+        "uid": uid.to_string(),
+        "offset": "0",
+        "limit": USER_PLAYLIST_LIMIT.to_string(),
+        "includeVideo": "true"
+    })
+}
+
+/// 与 api-enhanced 的 like 模块和 Android buildSongLikeParams 一致：like 是 JSON 布尔值
+fn song_like_params(song_id: u64, like: bool) -> Value {
+    json!({
+        "alg": "itembased",
+        "trackId": song_id.to_string(),
+        "like": like,
+        "time": "3"
+    })
 }
 
 fn parse_song_url_response(body: &Value) -> NeteaseSongUrl {
@@ -1148,24 +1382,69 @@ fn unavailable_song_url(reason: NeteasePlaybackUnavailableReason) -> NeteaseSong
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SearchBodyState {
-    Readable,
-    /// 业务码非 200，例如未登录时的 50000005
-    Rejected(i64),
-    /// result 不是对象，典型是登录态返回的十六进制密文字符串
-    Unreadable,
+enum SearchEndpoint {
+    WebCloudsearch,
+    /// PC 端 eapi cloudsearch 未登录也可用，结果结构相同
+    PcCloudsearch,
+    LegacyWeb,
 }
 
-fn search_body_state(body: &Value) -> SearchBodyState {
-    match json_i64(&body["code"]) {
-        Some(200) | None => {}
-        Some(code) => return SearchBodyState::Rejected(code),
+#[derive(Debug)]
+enum SearchAttempt {
+    Ready(Value),
+    /// 风控或限流：换接口也会被拦，再发请求只会延长限制
+    Blocked(NeteaseApiFailure),
+    /// 请求失败、业务码被拒（典型是未登录的 50000005）或密文解不开，可以换下一个接口
+    Unusable(AppError),
+}
+
+fn classify_search_response(response: AppResult<Value>) -> SearchAttempt {
+    let body = match response.and_then(decode_abroad_search_body) {
+        Ok(body) => body,
+        Err(error) => return SearchAttempt::Unusable(error),
+    };
+    if let Some(failure) = netease_api_failure(&body) {
+        return if failure.kind.blocks_retry() {
+            SearchAttempt::Blocked(failure)
+        } else {
+            SearchAttempt::Unusable(failure.into())
+        };
     }
     // 无匹配时 result 可能整体缺失，按空结果处理而不是当作失败
     match &body["result"] {
-        Value::Object(_) | Value::Null => SearchBodyState::Readable,
-        _ => SearchBodyState::Unreadable,
+        Value::Object(_) | Value::Null => SearchAttempt::Ready(body),
+        _ => SearchAttempt::Unusable(AppError::Api(
+            "netease search returned an unreadable result".into(),
+        )),
     }
+}
+
+/// 每个响应先解开海外出口的密文（#796）；网页搜索不可用时依次回退 PC eapi 与旧版 search/get，
+/// 风控、限流直接报错不再回退（对齐 Android searchSongsCancellable）。全部失败时报主请求的原因
+async fn search_with_fallbacks<F, Fut>(mut fetch: F) -> AppResult<Value>
+where
+    F: FnMut(SearchEndpoint) -> Fut,
+    Fut: Future<Output = AppResult<Value>>,
+{
+    let primary_error = match classify_search_response(fetch(SearchEndpoint::WebCloudsearch).await)
+    {
+        SearchAttempt::Ready(body) => return Ok(body),
+        SearchAttempt::Blocked(failure) => return Err(failure.into()),
+        SearchAttempt::Unusable(error) => error,
+    };
+    for endpoint in [SearchEndpoint::PcCloudsearch, SearchEndpoint::LegacyWeb] {
+        match classify_search_response(fetch(endpoint).await) {
+            SearchAttempt::Ready(body) => {
+                log::debug!(target: "netease", "search served by {endpoint:?} fallback");
+                return Ok(body);
+            }
+            SearchAttempt::Blocked(failure) => return Err(failure.into()),
+            SearchAttempt::Unusable(error) => {
+                log::debug!(target: "netease", "search {endpoint:?} fallback unusable: {error}")
+            }
+        }
+    }
+    Err(primary_error)
 }
 
 /// 同时兼容 cloudsearch（ar/al/dt）与旧版 search/get（artists/album/duration）的歌曲结构
@@ -1217,7 +1496,7 @@ fn json_u64(value: &Value) -> u64 {
         .unwrap_or(0)
 }
 
-fn json_i64(value: &Value) -> Option<i64> {
+pub(super) fn json_i64(value: &Value) -> Option<i64> {
     value
         .as_i64()
         .or_else(|| value.as_str().and_then(|value| value.trim().parse().ok()))
@@ -1235,20 +1514,62 @@ fn random_session_cookie() -> String {
     hex::encode(bytes)
 }
 
-fn cookie_header_has_value(header: &str, name: &str) -> bool {
+/// 写请求用的一份网页凭据快照
+struct WriteCredentials {
+    account: String,
+    csrf: String,
+    cookie_header: String,
+}
+
+/// 登录 Cookie 的摘要，用来核对是不是同一个账号，又不必把凭据本身传出去
+fn login_digest(music_u: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(music_u.as_bytes()))
+}
+
+/// 写请求发出前已经换号或退出：与网易云的登录失效同样处理
+fn account_switched_response() -> Value {
+    json!({"code": 301, "message": "NetEase account changed before the write was sent"})
+}
+
+fn cookie_header_map(header: &str) -> HashMap<String, String> {
     header
         .split(';')
         .filter_map(|item| item.trim().split_once('='))
-        .any(|(key, value)| key == name && !value.trim().is_empty())
+        .map(|(key, value)| (key.trim().to_string(), value.trim().to_string()))
+        .collect()
+}
+
+fn cookie_header_has_value(header: &str, name: &str) -> bool {
+    cookie_header_value(header, name).is_some()
+}
+
+fn cookie_header_value<'a>(header: &'a str, name: &str) -> Option<&'a str> {
+    header
+        .split(';')
+        .filter_map(|item| item.trim().split_once('='))
+        .find(|(key, value)| *key == name && !value.trim().is_empty())
+        .map(|(_, value)| value.trim())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_song_url_response, NeteaseClient, NeteasePlaybackUnavailableReason};
+    use super::{
+        parse_song_url_response, song_like_params, user_playlist_params, NeteaseClient,
+        NeteasePlaybackUnavailableReason, SONG_LIKE_PATH,
+    };
     use crate::api::transport::FallbackHttp;
     use reqwest::cookie::Jar;
     use serde_json::json;
     use std::sync::Arc;
+
+    #[test]
+    fn user_playlists_are_requested_in_one_large_page() {
+        assert_eq!(
+            user_playlist_params(42),
+            json!({ "uid": "42", "offset": "0", "limit": "1000", "includeVideo": "true" })
+        );
+    }
 
     #[test]
     fn weapi_csrf_uses_latest_value_from_shared_cookie_jar() {
@@ -1266,6 +1587,178 @@ mod tests {
         assert_eq!(client.csrf_token(), "before");
         jar.add_cookie_str("__csrf=after; Domain=music.163.com; Path=/", &url);
         assert_eq!(client.csrf_token(), "after");
+    }
+
+    #[test]
+    fn song_like_uses_the_radio_like_endpoint_with_a_boolean_flag() {
+        assert_eq!(SONG_LIKE_PATH, "/weapi/radio/like");
+        assert_eq!(
+            song_like_params(42, true),
+            json!({"alg":"itembased","trackId":"42","like":true,"time":"3"})
+        );
+        assert_eq!(song_like_params(42, false)["like"], json!(false));
+    }
+
+    #[test]
+    fn comment_account_follows_the_login_cookie_without_exposing_it() {
+        let jar = Arc::new(Jar::default());
+        let http = reqwest::Client::builder()
+            .cookie_provider(jar.clone())
+            .build()
+            .unwrap();
+        let url = "https://music.163.com/".parse().unwrap();
+        let account = || {
+            NeteaseClient::with_transport(FallbackHttp::new(&http, "test"))
+                .with_cookie_jar(jar.clone())
+                .comment_account()
+        };
+        assert_eq!(account(), None);
+        jar.add_cookie_str("MUSIC_U=fixture-a; Domain=music.163.com; Path=/", &url);
+        let first = account().unwrap();
+        assert!(!first.contains("fixture-a"));
+        assert_eq!(account().as_deref(), Some(first.as_str()));
+        jar.add_cookie_str("MUSIC_U=fixture-b; Domain=music.163.com; Path=/", &url);
+        assert_ne!(account().unwrap(), first);
+        assert_eq!(
+            NeteaseClient::with_transport(FallbackHttp::new(&http, "test")).comment_account(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn signed_out_scrobble_is_skipped_before_any_request() {
+        // 指向不可路由的代理：只要发出任何请求就会报错，而不是返回 Ok(false)
+        let http = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all("http://127.0.0.1:9").unwrap())
+            .build()
+            .unwrap();
+        let listen = super::NeteaseScrobble::new(186016, 60, 240, true).unwrap();
+        let jar = Arc::new(Jar::default());
+        let client = NeteaseClient::with_transport(FallbackHttp::new(&http, "test"))
+            .with_cookie_jar(jar.clone());
+
+        assert!(!client
+            .scrobble(&listen, "account", "Mac mini", true)
+            .await
+            .unwrap());
+        let without_jar = NeteaseClient::with_transport(FallbackHttp::new(&http, "test"));
+        assert!(!without_jar
+            .scrobble(&listen, "account", "Mac mini", true)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_scrobble_timed_under_another_account_is_skipped_before_any_upload() {
+        // 指向不可路由的代理：只要发出任何请求就会报错，而不是返回 Ok(false)
+        let http = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all("http://127.0.0.1:9").unwrap())
+            .build()
+            .unwrap();
+        let listen = super::NeteaseScrobble::new(186016, 60, 240, true).unwrap();
+        let jar = Arc::new(Jar::default());
+        let url = "https://music.163.com/".parse().unwrap();
+        jar.add_cookie_str("MUSIC_U=fixture-a; Domain=music.163.com; Path=/", &url);
+        jar.add_cookie_str("__csrf=csrf; Domain=music.163.com; Path=/", &url);
+        let client = NeteaseClient::with_transport(FallbackHttp::new(&http, "test"))
+            .with_cookie_jar(jar.clone());
+        let account_a = client.comment_account().unwrap();
+        jar.add_cookie_str("MUSIC_U=fixture-b; Domain=music.163.com; Path=/", &url);
+
+        assert!(!client
+            .scrobble(&listen, &account_a, "Mac mini", true)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn signed_out_cloud_page_reports_login_required_before_any_request() {
+        let http = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all("http://127.0.0.1:9").unwrap())
+            .build()
+            .unwrap();
+        let client = NeteaseClient::with_transport(FallbackHttp::new(&http, "test"))
+            .with_cookie_jar(Arc::new(Jar::default()));
+
+        let error = client.get_cloud_page(0).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("API error: {}", super::super::cloud::CLOUD_LOGIN_REQUIRED)
+        );
+    }
+
+    #[tokio::test]
+    async fn encyclopedia_rejects_an_empty_song_id_before_any_request() {
+        let http = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all("http://127.0.0.1:9").unwrap())
+            .build()
+            .unwrap();
+        let client = NeteaseClient::with_transport(FallbackHttp::new(&http, "test"));
+
+        assert!(client
+            .get_song_encyclopedia(0)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("song id"));
+    }
+
+    #[tokio::test]
+    async fn scrobble_stops_when_the_session_preheat_cannot_provide_csrf() {
+        // 预热请求只会打到本机拒绝连接的代理上，拿不到 __csrf 就不再上传日志
+        let http = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all("http://127.0.0.1:9").unwrap())
+            .build()
+            .unwrap();
+        let listen = super::NeteaseScrobble::new(186016, 60, 240, true).unwrap();
+        let jar = Arc::new(Jar::default());
+        let url = "https://music.163.com/".parse().unwrap();
+        jar.add_cookie_str("MUSIC_U=fixture; Domain=music.163.com; Path=/", &url);
+        let client =
+            NeteaseClient::with_transport(FallbackHttp::new(&http, "test")).with_cookie_jar(jar);
+
+        let error = client
+            .scrobble(&listen, &super::login_digest("fixture"), "Mac mini", true)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("__csrf"));
+    }
+
+    #[tokio::test]
+    async fn a_scrobble_from_another_account_is_skipped_before_preheating_the_new_session() {
+        // 当前账号缺 __csrf 且预热必然失败；旧账号的收听应直接跳过，而不是报预热失败
+        let http = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all("http://127.0.0.1:9").unwrap())
+            .build()
+            .unwrap();
+        let listen = super::NeteaseScrobble::new(186016, 60, 240, true).unwrap();
+        let jar = Arc::new(Jar::default());
+        let url = "https://music.163.com/".parse().unwrap();
+        jar.add_cookie_str("MUSIC_U=fixture-b; Domain=music.163.com; Path=/", &url);
+        let client =
+            NeteaseClient::with_transport(FallbackHttp::new(&http, "test")).with_cookie_jar(jar);
+
+        assert!(!client
+            .scrobble(&listen, &super::login_digest("fixture-a"), "Mac mini", true)
+            .await
+            .unwrap());
+    }
+
+    #[test]
+    fn scrobble_session_cookies_come_from_the_shared_jar() {
+        let jar = Arc::new(Jar::default());
+        let http = reqwest::Client::new();
+        let url = "https://music.163.com/".parse().unwrap();
+        jar.add_cookie_str("MUSIC_U=fixture; Domain=music.163.com; Path=/", &url);
+        jar.add_cookie_str("__csrf=csrf; Domain=music.163.com; Path=/", &url);
+        let client =
+            NeteaseClient::with_transport(FallbackHttp::new(&http, "test")).with_cookie_jar(jar);
+
+        let cookies = client.session_cookies();
+        assert_eq!(cookies.get("MUSIC_U").map(String::as_str), Some("fixture"));
+        assert_eq!(cookies.get("__csrf").map(String::as_str), Some("csrf"));
+        // 网页端上下文 Cookie 也在里面，由打卡配置自行挑选需要的字段
+        assert_eq!(cookies.get("os").map(String::as_str), Some("pc"));
     }
 
     #[test]
@@ -1460,7 +1953,6 @@ mod tests {
 #[cfg(test)]
 mod home_section_tests {
     use super::*;
-    use std::collections::VecDeque;
 
     #[test]
     fn home_requests_match_android_endpoints_parameters_and_login_rules() {
@@ -1479,7 +1971,6 @@ mod home_section_tests {
                 true,
                 true,
             ),
-            ("private_fm", "/weapi/v1/radio/get", json!({}), true, true),
             (
                 "top_soaring",
                 "/api/v6/playlist/detail",
@@ -1551,14 +2042,29 @@ mod home_section_tests {
                 false,
             ),
         ] {
-            let request = home_section_request(source).unwrap();
+            let request = home_section_request(source, HOME_SECTION_LIMIT).unwrap();
             assert_eq!(request.path, path, "{source}");
             assert_eq!(request.params, params, "{source}");
             assert_eq!(request.encrypted, encrypted, "{source}");
             assert_eq!(request.requires_login, login, "{source}");
         }
-        assert!(home_section_request("unknown").is_err());
-        assert!(home_section_request("/weapi/song/like").is_err());
+        for source in ["unknown", "private_fm", "/weapi/song/like"] {
+            assert!(home_section_request(source, HOME_SECTION_LIMIT).is_err());
+        }
+    }
+
+    #[test]
+    fn full_list_requests_ask_for_more_items_within_the_limit() {
+        let limit_of = |source, limit, key: &str| {
+            home_section_request(source, limit).unwrap().params[key].clone()
+        };
+        assert_eq!(limit_of("top_hot", 100, "n"), "100");
+        assert_eq!(limit_of("personalized_new_songs", 100, "limit"), "100");
+        assert_eq!(limit_of("personalized", 100, "limit"), "100");
+        assert_eq!(limit_of("high_quality", 100, "limit"), 100);
+        assert_eq!(limit_of("hot_playlists", 100, "limit"), "100");
+        assert_eq!(limit_of("personalized", 100_000, "limit"), "100");
+        assert_eq!(limit_of("personalized", 0, "limit"), "1");
     }
 
     #[test]
@@ -1594,115 +2100,19 @@ mod home_section_tests {
         assert!(validate_home_response(json!({"data":[]})).is_err());
     }
 
-    fn fm_batch(ids: &[i64]) -> Value {
-        json!({"code":200,"data":ids.iter().map(|id| json!({"id":id,"name":format!("Song {id}")})).collect::<Vec<_>>()})
-    }
-
     #[test]
-    fn fm_parser_filters_invalid_songs_before_limiting_and_unwraps_android_arrays() {
-        let mut items = vec![json!({"id":0,"name":"Invalid"}); 35];
-        items.extend([
-            json!(null),
-            json!({"id":-1,"name":"Invalid"}),
-            json!({"id":1,"name":" "}),
-        ]);
-        items.extend((1..=35).map(|id| json!({"song":{"id":id.to_string(),"name":"Valid"}})));
-        for pointer in [
-            "/data/dailySongs",
-            "/data/songs",
-            "/data",
-            "/result",
-            "/songs",
-            "/playlist/tracks",
+    fn home_errors_carry_the_business_code_classification() {
+        for (body, expected) in [
+            (
+                json!({"code":-462,"data":{"blockText":"blocked"}}),
+                "NETEASE_RISK_CONTROL code=-462: blocked",
+            ),
+            (json!({"code":"406"}), "NETEASE_THROTTLED code=406"),
+            (json!({"code":301}), "NETEASE_API code=301"),
         ] {
-            let mut body = json!({"code":200});
-            let parts: Vec<_> = pointer.trim_start_matches('/').split('/').collect();
-            let mut parent = &mut body;
-            for key in &parts[..parts.len() - 1] {
-                parent[*key] = json!({});
-                parent = &mut parent[*key];
-            }
-            parent[parts[parts.len() - 1]] = json!(items);
-            let songs = home_song_batch(&body);
-            assert_eq!(songs.len(), 30, "{pointer}");
-            assert_eq!(songs[0]["id"], "1");
-            assert_eq!(songs[29]["id"], "30");
+            let error = validate_home_response(body).unwrap_err().to_string();
+            assert!(error.ends_with(expected), "{error}");
         }
-    }
-
-    #[tokio::test]
-    async fn private_fm_preserves_first_seen_order_and_stops_on_duplicate_or_empty_batches() {
-        let mut calls = 0;
-        let mut batches =
-            VecDeque::from([fm_batch(&[1, 2, 1]), fm_batch(&[2, 3]), fm_batch(&[3, 1])]);
-        let response = collect_private_fm(|| {
-            calls += 1;
-            std::future::ready(Ok(batches.pop_front().unwrap()))
-        })
-        .await
-        .unwrap();
-        assert_eq!(calls, 3);
-        assert_eq!(
-            response["data"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|song| song["id"].as_i64().unwrap())
-                .collect::<Vec<_>>(),
-            vec![1, 2, 3]
-        );
-
-        let mut calls = 0;
-        let response = collect_private_fm(|| {
-            calls += 1;
-            std::future::ready(Ok(fm_batch(&[])))
-        })
-        .await
-        .unwrap();
-        assert_eq!(calls, 1);
-        assert_eq!(response, json!({"code":200,"data":[]}));
-    }
-
-    #[tokio::test]
-    async fn private_fm_limits_both_requests_and_returned_songs() {
-        let mut calls = 0;
-        let response = collect_private_fm(|| {
-            calls += 1;
-            std::future::ready(Ok(fm_batch(&[calls])))
-        })
-        .await
-        .unwrap();
-        assert_eq!(calls, 10);
-        assert_eq!(response["data"].as_array().unwrap().len(), 10);
-
-        let mut calls = 0;
-        let response = collect_private_fm(|| {
-            calls += 1;
-            std::future::ready(Ok(fm_batch(&(1..=50).collect::<Vec<_>>())))
-        })
-        .await
-        .unwrap();
-        assert_eq!(calls, 1);
-        assert_eq!(response["data"].as_array().unwrap().len(), 30);
-    }
-
-    #[tokio::test]
-    async fn private_fm_keeps_fetched_songs_after_an_error_but_rejects_initial_errors() {
-        let mut batches = VecDeque::from([fm_batch(&[1]), json!({"code":301})]);
-        let response = collect_private_fm(|| std::future::ready(Ok(batches.pop_front().unwrap())))
-            .await
-            .unwrap();
-        assert_eq!(response, fm_batch(&[1]));
-        assert!(collect_private_fm(|| std::future::ready(Err(AppError::Api(
-            "fixture failure".into()
-        ))))
-        .await
-        .is_err());
-        assert!(
-            collect_private_fm(|| std::future::ready(Ok(json!({"code":301}))))
-                .await
-                .is_err()
-        );
     }
 
     #[test]
@@ -1770,7 +2180,7 @@ mod home_section_tests {
         for body in [json!({"code":200}), json!({"code":500}), json!({})] {
             assert!(!should_retry_home_anonymously("personalized", true, &body));
         }
-        let anonymous = NeteaseClient::anonymous_home_client(true).unwrap();
+        let anonymous = NeteaseClient::cookieless_client(true).unwrap();
         assert!(!anonymous.has_login());
         assert!(anonymous.csrf_token().is_empty());
         assert!(anonymous.cookie_jar.is_none());
@@ -1778,9 +2188,9 @@ mod home_section_tests {
 
     #[tokio::test]
     async fn login_required_sources_and_unknown_sources_fail_before_network() {
-        let client = NeteaseClient::anonymous_home_client(true).unwrap();
-        for source in ["daily_recommend", "private_fm", "daily_resource", "unknown"] {
-            assert!(client.get_home_section(source, true).await.is_err());
+        let client = NeteaseClient::cookieless_client(true).unwrap();
+        for source in ["daily_recommend", "daily_resource", "unknown"] {
+            assert!(client.get_home_section(source, None, true).await.is_err());
         }
     }
 
@@ -1823,7 +2233,7 @@ mod home_section_tests {
             String::from_utf8(request).unwrap()
         });
 
-        let anonymous = NeteaseClient::anonymous_home_client(true).unwrap();
+        let anonymous = NeteaseClient::cookieless_client(true).unwrap();
         anonymous
             .http
             .primary()
@@ -1844,23 +2254,314 @@ mod home_section_tests {
 }
 
 #[cfg(test)]
+mod write_credential_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::time::Duration;
+
+    fn netease_jar(music_u: &str) -> Arc<Jar> {
+        let jar = Arc::new(Jar::default());
+        let url: reqwest::Url = BASE_URL.parse().unwrap();
+        jar.add_cookie_str(
+            &format!("MUSIC_U={music_u}; Domain=music.163.com; Path=/"),
+            &url,
+        );
+        jar.add_cookie_str("__csrf=csrf-a; Domain=music.163.com; Path=/", &url);
+        jar
+    }
+
+    /// 只接一次连接，回 {"code":200}，交出请求行和请求头
+    fn capture_once(listener: std::net::TcpListener) -> std::thread::JoinHandle<String> {
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream.read(&mut buffer).unwrap();
+                assert!(read > 0);
+                request.extend_from_slice(&buffer[..read]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"code\":200}")
+                .unwrap();
+            String::from_utf8(request).unwrap()
+        })
+    }
+
+    #[tokio::test]
+    async fn a_write_for_an_account_that_was_switched_away_is_never_sent() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let jar = netease_jar("fixture-a");
+        let http = Client::builder()
+            .cookie_provider(jar.clone())
+            .no_proxy()
+            .build()
+            .unwrap();
+        let client = NeteaseClient::new(&http).with_cookie_jar(jar.clone());
+        let account_a = client.comment_account().unwrap();
+        jar.add_cookie_str(
+            "MUSIC_U=fixture-b; Domain=music.163.com; Path=/",
+            &BASE_URL.parse().unwrap(),
+        );
+
+        let body = client
+            .weapi_write_as(&account_a, &url, |_| json!({}))
+            .await
+            .unwrap();
+
+        assert_eq!(body["code"], 301);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sent_write_that_times_out_after_switching_accounts_keeps_its_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/write", listener.local_addr().unwrap());
+        let jar = netease_jar("fixture-a");
+        let switch = jar.clone();
+        // 收到请求后才换号，且不回响应：请求已经发出，结果未知
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream.read(&mut buffer).unwrap();
+                assert!(read > 0);
+                request.extend_from_slice(&buffer[..read]);
+            }
+            switch.add_cookie_str(
+                "MUSIC_U=fixture-b; Domain=music.163.com; Path=/",
+                &BASE_URL.parse().unwrap(),
+            );
+            let _ = stream.read(&mut buffer);
+        });
+        let http = Client::builder()
+            .cookie_provider(jar.clone())
+            .no_proxy()
+            .timeout(Duration::from_millis(500))
+            .build()
+            .unwrap();
+        let client = NeteaseClient::new(&http).with_cookie_jar(jar.clone());
+        let account_a = client.comment_account().unwrap();
+
+        let result = client.weapi_write_as(&account_a, &url, |_| json!({})).await;
+
+        assert!(result.is_err(), "{result:?}");
+        assert_ne!(client.comment_account(), Some(account_a));
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_fallback_send_carries_the_checked_snapshot_instead_of_the_shared_jar() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/write", listener.local_addr().unwrap());
+        let server = capture_once(listener);
+        let jar = netease_jar("fixture-a");
+        // 同一个 Jar 里还有别的 Cookie 会自动匹配这个地址，显式 Cookie 头必须盖过它
+        jar.add_cookie_str("MUSIC_U=fixture-jar; Path=/", &url.parse().unwrap());
+        // 主通道的代理连不上，请求只能经兜底通道发出
+        let dead_proxy = tokio::net::TcpSocket::new_v4().unwrap();
+        dead_proxy.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let proxy = format!("http://{}", dead_proxy.local_addr().unwrap());
+        let primary = Client::builder()
+            .cookie_provider(jar.clone())
+            .proxy(reqwest::Proxy::all(&proxy).unwrap())
+            .build()
+            .unwrap();
+        let fallback = Client::builder()
+            .cookie_provider(jar.clone())
+            .no_proxy()
+            .build()
+            .unwrap();
+        let client = NeteaseClient::with_fallback(&primary, &fallback).with_cookie_jar(jar.clone());
+        let account = client.comment_account().unwrap();
+
+        let body = client
+            .weapi_write_as(&account, &url, |csrf| json!({"csrf_token": csrf}))
+            .await
+            .unwrap();
+
+        assert_eq!(body["code"], 200);
+        let request = server.join().unwrap();
+        let cookies: Vec<&str> = request
+            .lines()
+            .filter(|line| line.to_ascii_lowercase().starts_with("cookie:"))
+            .collect();
+        assert_eq!(cookies.len(), 1, "{request}");
+        assert!(cookies[0].contains("MUSIC_U=fixture-a"), "{request}");
+        assert!(!cookies[0].contains("fixture-jar"), "{request}");
+        assert!(request.contains("csrf_token=csrf-a"), "{request}");
+    }
+
+    #[test]
+    fn login_digests_identify_accounts_without_exposing_the_cookie() {
+        let jar = netease_jar("fixture-a");
+        let http = Client::builder()
+            .cookie_provider(jar.clone())
+            .build()
+            .unwrap();
+        let client = NeteaseClient::new(&http).with_cookie_jar(jar);
+        let account = client.comment_account().unwrap();
+        assert_eq!(account, login_digest("fixture-a"));
+        assert_ne!(account, login_digest("fixture-b"));
+        assert!(!account.contains("fixture-a"));
+    }
+}
+
+#[cfg(test)]
 mod search_tests {
     use super::*;
 
+    use crate::api::netease::crypto::abroad_tests::ABROAD_CIPHER;
+    use crate::api::netease::errors::NeteaseFailureKind;
+    use std::collections::VecDeque;
+
     #[test]
-    fn search_body_state_detects_encrypted_and_rejected_results() {
-        // #61：登录态 cloudsearch 的 result 是十六进制密文字符串
+    fn search_response_classification_detects_encrypted_and_rejected_results() {
+        // #61：result 是解不开的十六进制字符串时换接口
         let encrypted = json!({"code": 200, "result": "35b174dd82395f39a1c0"});
-        assert_eq!(search_body_state(&encrypted), SearchBodyState::Unreadable);
+        assert!(matches!(
+            classify_search_response(Ok(encrypted)),
+            SearchAttempt::Unusable(_)
+        ));
         let rejected = json!({"code": 50000005});
-        assert_eq!(
-            search_body_state(&rejected),
-            SearchBodyState::Rejected(50000005)
-        );
+        assert!(matches!(
+            classify_search_response(Ok(rejected)),
+            SearchAttempt::Unusable(error) if error.to_string().contains("NETEASE_API code=50000005")
+        ));
         let plain = json!({"code": 200, "result": {"songs": [], "songCount": 0}});
-        assert_eq!(search_body_state(&plain), SearchBodyState::Readable);
+        assert!(matches!(
+            classify_search_response(Ok(plain)),
+            SearchAttempt::Ready(_)
+        ));
         let empty = json!({"code": 200});
-        assert_eq!(search_body_state(&empty), SearchBodyState::Readable);
+        assert!(matches!(
+            classify_search_response(Ok(empty)),
+            SearchAttempt::Ready(_)
+        ));
+        let blocked = json!({"code": -462, "abroad": true, "result": "abcd"});
+        assert!(matches!(
+            classify_search_response(Ok(blocked)),
+            SearchAttempt::Blocked(failure) if failure.kind == NeteaseFailureKind::RiskControl
+        ));
+        let broken = json!({"code": 200, "abroad": true, "result": "abcd"});
+        assert!(matches!(
+            classify_search_response(Ok(broken)),
+            SearchAttempt::Unusable(AppError::Crypto(_))
+        ));
+    }
+
+    fn abroad_body() -> Value {
+        json!({"result": ABROAD_CIPHER, "code": 200, "abroad": true})
+    }
+
+    /// 按接口顺序回放预设响应，并记录实际请求了哪些接口
+    async fn run_search(
+        responses: Vec<AppResult<Value>>,
+    ) -> (AppResult<Value>, Vec<SearchEndpoint>) {
+        let mut responses = VecDeque::from(responses);
+        let mut requested = Vec::new();
+        let result = search_with_fallbacks(|endpoint| {
+            requested.push(endpoint);
+            std::future::ready(responses.pop_front().expect("unexpected search request"))
+        })
+        .await;
+        (result, requested)
+    }
+
+    #[tokio::test]
+    async fn abroad_search_is_decrypted_without_any_fallback_request() {
+        let (result, requested) = run_search(vec![Ok(abroad_body())]).await;
+        let body = result.unwrap();
+        assert_eq!(body["result"]["songs"][0]["id"], 186001);
+        assert_eq!(requested, [SearchEndpoint::WebCloudsearch]);
+        assert_eq!(parse_search_songs(&body)[0].artists, ["周杰伦"]);
+    }
+
+    #[tokio::test]
+    async fn login_required_web_search_falls_back_to_the_pc_search_and_decrypts_it() {
+        let (result, requested) =
+            run_search(vec![Ok(json!({"code": 50000005})), Ok(abroad_body())]).await;
+        assert_eq!(result.unwrap()["result"]["songCount"], 1);
+        assert_eq!(
+            requested,
+            [
+                SearchEndpoint::WebCloudsearch,
+                SearchEndpoint::PcCloudsearch
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn risk_control_and_throttling_fail_without_fallback_requests() {
+        for (body, kind) in [
+            (
+                json!({"code": -462, "data": {"blockText": "blocked", "url": "https://st.music.163.com/encrypt-pages?verifyId=2"}}),
+                "NETEASE_RISK_CONTROL code=-462: blocked",
+            ),
+            (json!({"code": 405}), "NETEASE_THROTTLED code=405"),
+        ] {
+            let (result, requested) = run_search(vec![Ok(body)]).await;
+            assert!(result.unwrap_err().to_string().ends_with(kind));
+            assert_eq!(requested, [SearchEndpoint::WebCloudsearch]);
+        }
+        // 回退接口也被风控时不再继续请求下一个
+        let (result, requested) = run_search(vec![
+            Ok(json!({"code": 50000005})),
+            Ok(json!({"code": -460})),
+        ])
+        .await;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("NETEASE_RISK_CONTROL code=-460"));
+        assert_eq!(requested.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn search_that_fails_everywhere_reports_the_primary_code_instead_of_an_empty_result() {
+        let (result, requested) = run_search(vec![
+            Ok(json!({"code": 50000005})),
+            Ok(json!({"code": 50000005})),
+            Err(AppError::Api("fixture legacy failure".into())),
+        ])
+        .await;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("NETEASE_API code=50000005"));
+        assert_eq!(
+            requested,
+            [
+                SearchEndpoint::WebCloudsearch,
+                SearchEndpoint::PcCloudsearch,
+                SearchEndpoint::LegacyWeb
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn broken_abroad_payload_falls_back_to_the_legacy_search() {
+        let legacy = json!({"code": 200, "result": {"songs": [], "songCount": 0}});
+        let (result, requested) = run_search(vec![
+            Ok(json!({"code": 200, "abroad": true, "result": "abcd"})),
+            Ok(json!({"code": 200, "abroad": true, "result": "ef01"})),
+            Ok(legacy.clone()),
+        ])
+        .await;
+        assert_eq!(result.unwrap(), legacy);
+        assert_eq!(requested.len(), 3);
     }
 
     #[test]

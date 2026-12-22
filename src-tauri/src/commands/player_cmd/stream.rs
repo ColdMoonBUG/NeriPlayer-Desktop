@@ -36,6 +36,46 @@ pub(crate) fn playback_referer(url: &str) -> &'static str {
     }
 }
 
+/// 各平台直链所在的域名（含子域名）；B 站 CDN 对齐 Android BiliStreamDomains
+const MEDIA_ROUTE_DOMAINS: [(&str, &[&str]); 4] = [
+    (
+        "bilibili",
+        &[
+            "bilibili.com",
+            "bilivideo.com",
+            "bilivideo.cn",
+            "mountaintoys.cn",
+        ],
+    ),
+    ("youtube-playback", &["youtube.com", "googlevideo.com"]),
+    ("qq", &["qqmusic.qq.com", "y.qq.com"]),
+    ("netease", &["126.net", "163.com", "netease.com"]),
+];
+
+/// 直链所属平台的路由标签，与解析它的平台客户端所用 FallbackHttp 的 target 一致
+///
+/// 只看主机名：路径或查询参数里带平台域名的局域网地址不能被引到该平台记下的兜底路由上
+pub(crate) fn media_route(url: &str) -> Option<&'static str> {
+    let host = reqwest::Url::parse(url)
+        .ok()?
+        .host_str()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    MEDIA_ROUTE_DOMAINS
+        .iter()
+        .find(|(_, domains)| {
+            domains
+                .iter()
+                .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+        })
+        .map(|(route, _)| *route)
+}
+
+/// 取流、下载用的客户端：沿用解析这条直链的平台 API 实际走通的路由
+pub(crate) fn media_client(state: &AppState, url: &str) -> reqwest::Client {
+    state.media_http(media_route(url))
+}
+
 // 通用桌面 Chrome UA (非 YouTube 直链使用)
 const DEFAULT_PLAYBACK_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
@@ -60,8 +100,7 @@ pub(super) async fn download_url_bytes(
     let start = std::time::Instant::now();
     ensure_playback_request(state, request_generation)?;
     let download = async {
-        let resp = state
-            .http()
+        let resp = media_client(state, url)
             .get(url)
             .header("Referer", playback_referer(url))
             .header("User-Agent", playback_user_agent(url))
@@ -138,23 +177,43 @@ pub(super) async fn download_url_to_temp_audio(
     request_generation: u64,
 ) -> AppResult<String> {
     let data = download_url_bytes(url, state, "playback_temp", request_generation).await?;
-    tokio::task::spawn_blocking(move || -> AppResult<String> {
-        // 创建新临时文件前顺带回收上次会话遗留的同前缀孤儿文件
-        sweep_orphaned_temp_audio();
-        let mut file = tempfile::Builder::new()
-            .prefix("neri-playback-")
-            .suffix(".audio")
-            .tempfile()
-            .map_err(|e| AppError::Other(e.to_string()))?;
-        file.write_all(&data)
-            .map_err(|e| AppError::Other(e.to_string()))?;
-        let (_file, path) = file
-            .keep()
-            .map_err(|e| AppError::Other(e.error.to_string()))?;
-        Ok(path.to_string_lossy().to_string())
-    })
-    .await
-    .map_err(|e| AppError::Other(e.to_string()))?
+    let path = tokio::task::spawn_blocking(move || write_temp_audio(&data))
+        .await
+        .map_err(|e| AppError::Other(e.to_string()))??;
+    Ok(path.to_string_lossy().to_string())
+}
+
+fn write_temp_audio(data: &[u8]) -> AppResult<PathBuf> {
+    // 创建新临时文件前顺带回收上次会话遗留的同前缀孤儿文件
+    sweep_orphaned_temp_audio();
+    let mut file = tempfile::Builder::new()
+        .prefix("neri-playback-")
+        .suffix(".audio")
+        .tempfile()
+        .map_err(|e| AppError::Other(e.to_string()))?;
+    file.write_all(data)
+        .map_err(|e| AppError::Other(e.to_string()))?;
+    let (_file, path) = file
+        .keep()
+        .map_err(|e| AppError::Other(e.error.to_string()))?;
+    Ok(path)
+}
+
+/// 整曲已经在内存里：缓存目录写不了就落到临时文件照样播，内容不对才拒绝
+pub(super) fn store_complete_audio(cache: &RemoteAudioCache, data: &[u8]) -> AppResult<PathBuf> {
+    match cache.publish_complete_bytes(data) {
+        Ok(path) => Ok(path),
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+            Err(AppError::Other(error.to_string()))
+        }
+        Err(error) => {
+            log::warn!(
+                target: "playback_cache_fallback",
+                "playback cache unavailable, using a temporary file: {error}",
+            );
+            write_temp_audio(data)
+        }
+    }
 }
 
 pub(super) async fn download_url_to_playback_cache(
@@ -166,7 +225,7 @@ pub(super) async fn download_url_to_playback_cache(
     let data =
         download_url_bytes(url, state, "playback_cache_fallback", request_generation).await?;
     ensure_playback_request(state, request_generation)?;
-    tokio::task::spawn_blocking(move || cache.publish_complete_bytes(&data))
+    tokio::task::spawn_blocking(move || store_complete_audio(&cache, &data))
         .await
         .map_err(|err| AppError::Other(err.to_string()))?
 }
@@ -190,8 +249,7 @@ pub(super) async fn start_streaming_download(
         cache.is_some(),
     );
     let referer = playback_referer(url);
-    let request = state
-        .http()
+    let request = media_client(state, url)
         .get(url)
         .header("Referer", referer)
         .header("User-Agent", playback_user_agent(url))

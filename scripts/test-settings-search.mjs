@@ -23,7 +23,7 @@ const sectionIds = [...sectionsSource.matchAll(/^\s+\| '(\w+)'$/gm)].map(match =
 assert.ok(sectionIds.length >= 15, 'SettingsSectionId union is parsed')
 
 const template = view.slice(view.indexOf('<template>')) + lyricsPanels.slice(lyricsPanels.indexOf('<template>'))
-const panels = [...template.matchAll(/<div v-show="activeSettingsSection === '(\w+)'" class="settings-section-panel" data-section="(\w+)">/g)]
+const panels = [...template.matchAll(/<div v-if="activeSettingsSection === '(\w+)'" class="settings-section-panel" data-section="(\w+)">/g)]
 assert.ok(panels.length > 0, 'every settings panel carries data-section')
 for (const [, shown, tagged] of panels) {
   assert.equal(shown, tagged, `panel ${shown} is tagged with its own section id`)
@@ -33,6 +33,12 @@ for (const id of sectionIds) {
   assert.ok(panels.some(panel => panel[1] === id), `section ${id} has a panel`)
 }
 
+// 左栏的分组列出且只列出一遍全部分区，顺序与 SETTINGS_SECTION_IDS 一致
+const navIds = [...sectionsSource.matchAll(/\{ id: '(\w+)', label:/g)].map(match => match[1])
+const orderedIds = [...sectionsSource.match(/SETTINGS_SECTION_IDS: SettingsSectionId\[\] = \[([\s\S]*?)\]/)[1].matchAll(/'(\w+)'/g)].map(match => match[1])
+assert.deepEqual(navIds, orderedIds, 'every section is listed once in the sidebar, in order')
+assert.deepEqual([...navIds].sort(), [...sectionIds].sort())
+
 const indexed = new Set(index.map(entry => `${entry.section}:${entry.title}`))
 const missing = []
 panels.forEach((panel, i) => {
@@ -41,7 +47,37 @@ panels.forEach((panel, i) => {
     if (!indexed.has(`${panel[1]}:${match[1]}`)) missing.push(`${panel[1]}:${match[1]}`)
   }
 })
+// 拆成子组件的设置项同样要能搜到；反过来，索引里的标题也必须在某个分区的模板里真实存在，
+// 否则搜得到却定位不到
+const childFiles = {
+  home: ['settings/appearance/HomeLayoutSetting', 'library/LibraryTabOrderSetting', 'settings/content/YouTubeContentSettings'],
+  appearance: ['settings/appearance/ThemeAppearanceSettings', 'settings/appearance/AppIconSetting'],
+  storage: ['settings/CacheLocationSetting'],
+  performance: ['graphics/GraphicsModeSetting', 'graphics/HighRefreshRateSetting'],
+}
+const rendered = new Set()
+panels.forEach((panel, i) => {
+  const body = template.slice(panel.index, panels[i + 1]?.index ?? template.length)
+  for (const match of body.matchAll(/class="setting-title"[^>]*>\s*\{\{ t\('([\w.]+)'\) \}\}/g)) rendered.add(`${panel[1]}:${match[1]}`)
+})
+for (const [section, files] of Object.entries(childFiles)) {
+  for (const file of files) {
+    const source = await read(`../src/components/${file}.vue`)
+    const titles = [...source.matchAll(/class="setting-title"[^>]*>\s*\{\{ t\('([\w.]+)'\) \}\}/g)].map(match => match[1])
+    assert.ok(titles.length > 0, `${file} renders setting titles`)
+    for (const title of titles) {
+      rendered.add(`${section}:${title}`)
+      if (!indexed.has(`${section}:${title}`)) missing.push(`${section}:${title}`)
+    }
+  }
+}
 assert.deepEqual(missing, [], 'every static setting title is searchable')
+// 音效、快捷键、字幕、音频信息和播放记录同步的标题由数据生成，不在模板里；字幕和播放记录同步在下面按真实渲染核对
+const audioInfo = ['audio_bitrate', 'audio_format', 'audio_channels', 'audio_sample_rate', 'audio_bit_depth'].map(key => `settings.${key}`)
+const stale = index.filter(entry => !['audio_effects', 'shortcuts'].includes(entry.section)
+  && !/^(bili_subtitle\.|settings\.play_history_sync)/.test(entry.title) && !audioInfo.includes(entry.title) && entry.title !== 'settings.accounts'
+  && !rendered.has(`${entry.section}:${entry.focus ?? entry.title}`)).map(entry => `${entry.section}:${entry.title}`)
+assert.deepEqual(stale, [], 'every indexed title exists in its section')
 for (const entry of index) assert.ok(sectionIds.includes(entry.section), `index entry ${entry.title} points to a real section`)
 
 const matcher = {}
@@ -55,10 +91,10 @@ const searchStatement = searchBody.find(statement => ts.isVariableStatement(stat
 const searchCompiled = ts.transpileModule(searchStatement.getText(parsed), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText
-function searchSettings(query, { mac = false, windows = false } = {}) {
-  return new Function('computed', 'settingsQuery', 'settingsNavGroups', 'SETTINGS_SEARCH_INDEX', 'SETTINGS_SECTION_IDS', 't', 'filterAndRank', 'searchValue', 'isMacPlatform', 'isWindowsPlatform', `${searchCompiled}\nreturn settingsSearchResults`)(
+function searchSettings(query, { mac = false, windows = false, linux = false } = {}) {
+  return new Function('computed', 'settingsQuery', 'settingsNavGroups', 'SETTINGS_SEARCH_INDEX', 'SETTINGS_SECTION_IDS', 't', 'filterAndRank', 'searchValue', 'isMacPlatform', 'isWindowsPlatform', 'isLinuxPlatform', `${searchCompiled}\nreturn settingsSearchResults`)(
     callback => callback(), { value: query }, { value: [] }, index, sectionIds, key => key,
-    matcher.filterAndRank, matcher.searchValue, mac, windows,
+    matcher.filterAndRank, matcher.searchValue, mac, windows, linux,
   )
 }
 for (const mac of [false, true]) {
@@ -71,16 +107,28 @@ for (const windows of [false, true]) {
   assert.equal(results.some(result => result.key === 'audio:settings.audio_exclusive'), windows,
     'WASAPI exclusive output must only appear in search on Windows')
 }
+for (const linux of [false, true]) {
+  const results = searchSettings('refresh rate', { linux })
+  assert.equal(results.some(result => result.key === 'performance:settings.high_refresh_rate'), linux,
+    'the high refresh rate switch must only appear in search on Linux')
+}
 
 for (const [query, expected] of [
   ['长音', 'lyrics:settings.lyric_emphasis_threshold'],
   ['long note', 'lyrics:settings.lyric_emphasis_threshold'],
+  ['歌词字体', 'lyrics:settings.lyric_font'],
+  ['壁纸', 'appearance:settings.background_image'],
+  ['灰色', 'quality:settings.netease_auto_source_switch'],
+  ['卡顿', 'performance:settings.low_performance_mode'],
+  ['语言', 'general:settings.language'],
+  ['日志', 'performance:settings.log_level'],
+  ['流光', 'now_playing:settings.dynamic_bg'],
   ['滚动', 'desktop_lyrics:desktop_lyrics.max_width'],
   ['max width', 'desktop_lyrics:desktop_lyrics.max_width'],
 ]) {
   const results = searchSettings(query)
   assert.ok(results.some(result => result.key === expected),
-    `lyric preferences must be discoverable with ${query}`)
+    `${expected} must be discoverable with ${query}`)
 }
 
 // Render the child component and exercise the parent's real search-focus function.
@@ -157,5 +205,44 @@ try {
     assert.deepEqual(root.querySelectorAll('.search-highlight'), [])
   }
 } finally { app.unmount() }
+
+// 播放记录同步的分组标题不在设置卡片里，结果必须落到能定位的卡片上
+const historySource = await read('../src/components/settings/accounts/PlayHistorySyncSettings.vue')
+const historyScript = compileScript(parse(historySource).descriptor, {
+  id: 'play-history-search', genDefaultAs: 'component', inlineTemplate: true,
+})
+const historyCompiled = ts.transpileModule(historyScript.content, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText
+const historyDependencies = {
+  vue, pinia: { storeToRefs: vue.toRefs }, 'vue-i18n': { useI18n: () => ({ t: key => key }) },
+  '@/stores/auth': { useAuthStore: () => ({ netease: { loggedIn: true }, bilibili: { loggedIn: true } }) },
+  '@/stores/settings': { useSettingsStore: () => vue.reactive({ neteasePlayHistorySyncEnabled: false, biliPlayHistorySyncEnabled: false }) },
+}
+const historyComponent = new Function('require', 'exports', `${historyCompiled}\nreturn component`)(name => {
+  assert.ok(name in historyDependencies, name); return historyDependencies[name]
+}, {})
+const accountsRoot = node('panel'), accountsTimers = []
+const focusAccounts = new Function('settingsContentRef', 'audioEffectsSettingsRef', 't', 'setTimeout', `${focusCompiled}\nreturn focusSettingsItem`)(
+  { value: { querySelector(selector) { assert.equal(selector, '.settings-section-panel[data-section="accounts"]'); return accountsRoot } } },
+  { value: null }, key => key, (callback, delay) => accountsTimers.push({ callback, delay }),
+)
+const historyEntries = index.filter(entry => entry.section === 'accounts' && entry.title.startsWith('settings.play_history_sync'))
+assert.equal(historyEntries.length, 3, 'the group heading and both platform switches are searchable')
+const historyApp = renderer.createApp(historyComponent)
+historyApp.mount(accountsRoot)
+try {
+  for (const entry of historyEntries) {
+    const result = searchSettings(entry.title).find(item => item.key === `accounts:${entry.title}`)
+    assert.ok(result, `${entry.title} is listed in the search results`)
+    const target = result.focusTitle ?? result.title
+    await focusAccounts('accounts', target)
+    const highlighted = accountsRoot.querySelectorAll('.search-highlight')
+    assert.equal(highlighted.length, 1, `${entry.title} must scroll to a rendered setting card`)
+    assert.ok(highlighted[0].querySelectorAll('.setting-title').some(element => element.textContent === target))
+    assert.deepEqual(accountsTimers.map(timer => timer.delay), [1800], `${entry.title} needs no retries`)
+    accountsTimers.shift().callback()
+  }
+} finally { historyApp.unmount() }
 
 console.log(`Settings search index covers ${index.length} entries across ${panels.length} panels, including rendered subtitle cards`)

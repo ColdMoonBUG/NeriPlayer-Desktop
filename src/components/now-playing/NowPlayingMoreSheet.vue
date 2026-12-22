@@ -1,11 +1,13 @@
 <script setup lang="ts">
-// 更多选项面板（对齐 Android MoreOptionsSheet）。样式在 NowPlaying.global.scss，Teleport 到 body 后同样生效
-import { computed, ref } from 'vue'
+// 播放页右上角「⋮」下面的菜单（内容对齐 Android MoreOptionsSheet）。样式在 NowPlaying.global.scss，Teleport 到 body 后同样生效
+import { computed, nextTick, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { usePlayerStore } from '@/stores/player'
 import { LYRIC_FONT_SCALE_MAX, LYRIC_FONT_SCALE_MIN, LYRIC_FONT_SCALE_STEP, useSettingsStore } from '@/stores/settings'
 import { useToastStore } from '@/stores/toast'
 import { useCurrentLyricsStore } from '@/stores/currentLyrics'
+import { useAuthStore } from '@/stores/auth'
+import { useRoamingStore } from '@/stores/roaming'
 import { AUDIO_EFFECT_PRESETS } from '@/modules/audioEffects/model'
 import { biliSubtitleTarget } from '@/modules/lyrics/biliSubtitle'
 import { formatLyricOffsetMs, LYRIC_OFFSET_STEP_MS } from '@/modules/lyrics/lyricOffset'
@@ -19,8 +21,13 @@ import BiliSubtitleSettings from '../bilibili/BiliSubtitleSettings.vue'
 import BilibiliCoverImage from '../BilibiliCoverImage.vue'
 import LyricsMatchPanel from '../LyricsMatchPanel.vue'
 import EditableRangeValue from '../ui/EditableRangeValue.vue'
+import GlidePill from '../ui/GlidePill.vue'
+import NowPlayingEncyclopedia from './NowPlayingEncyclopedia.vue'
 import NowPlayingFontScaleView from './NowPlayingFontScaleView.vue'
+import NowPlayingNeteasePlaylist from './NowPlayingNeteasePlaylist.vue'
+import NowPlayingRoaming from '../roaming/NowPlayingRoaming.vue'
 import NowPlayingTrackDetail from './NowPlayingTrackDetail.vue'
+import NowPlayingDislikeArtists from './sheet/NowPlayingDislikeArtists.vue'
 import { platformLabel } from './nowPlayingHelpers'
 import { useNowPlayingSheetContext } from './sheetContext'
 import { useCurrentTrackDownload } from './useCurrentTrackDownload'
@@ -28,6 +35,9 @@ import { useLyricOffsetControls } from './useLyricOffsetControls'
 import { useLyricsEditing } from './useLyricsEditing'
 import { useTrackInfoEditing } from './useTrackInfoEditing'
 import { useTrackNavigation } from './useTrackNavigation'
+import { useArtistDislike } from './sheet/useArtistDislike'
+import { useHeartbeatDislike } from '@/composables/useHeartbeatDislike'
+import { useNeteasePlaylistCollection } from '@/composables/useNeteaseSyncPlaylists'
 
 const log = createLogger('now-playing')
 
@@ -35,18 +45,51 @@ const player = usePlayerStore()
 const settings = useSettingsStore()
 const toast = useToastStore()
 const currentLyrics = useCurrentLyricsStore()
+const auth = useAuthStore()
+const roaming = useRoamingStore()
+const { collecting: neteaseCollecting, currentSong: neteaseCollectSong } = useNeteasePlaylistCollection()
+const { canDislike, dislikeLabel, toggleDislike, isDisliked } = useHeartbeatDislike()
 const { t } = useI18n()
 
 const context = useNowPlayingSheetContext()
 const {
   showMoreSheet, hideMoreSheet, moreSheetView, moreSheetTransition, goToSubView, goBackToMain,
-  albumName, commentTarget, quality, shareSong, openQualitySwitcher, openBiliVideoSkip,
+  commentTarget, quality, shareSong, openQualitySwitcher, openBiliVideoSkip,
   openListenTogetherFromMore, openComments, openAudioEffectsSettings,
 } = context
 // 搜索、编辑这类需要输入的子视图常驻（#53）：点面板外不关闭，只轻晃一下提示，用 × 或 Esc 关闭
 const PERSISTENT_SHEET_VIEWS = new Set(['lyrics-fill', 'search', 'editinfo', 'lyrics-editor'])
 const sheetPersistent = computed(() => PERSISTENT_SHEET_VIEWS.has(moreSheetView.value))
 const sheetNudge = ref(false)
+const sheetRef = ref<HTMLElement | null>(null)
+
+// 整个面板是同一个滚动容器：从主菜单底部点进较长的子视图时，不能停在主菜单的滚动位置
+function scrollSheetToTop() {
+  sheetRef.value?.scrollTo({ top: 0 })
+}
+
+// 进出子视图时菜单从原来的大小长到新的大小；宽度跟着正在显示的内容走，旧内容离场途中不会突然变宽
+const RESIZE_MS = 340
+const settledView = ref(moreSheetView.value)
+watch(showMoreSheet, open => { if (open) void nextTick(() => { settledView.value = moreSheetView.value }) })
+let previousSize: { width: number; height: number } | null = null
+
+function measureSheet() {
+  const sheet = sheetRef.value
+  previousSize = sheet && { width: sheet.offsetWidth, height: sheet.offsetHeight }
+}
+
+async function growSheet() {
+  const sheet = sheetRef.value
+  const from = previousSize
+  settledView.value = moreSheetView.value
+  await nextTick()
+  if (!sheet || !from || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
+  sheet.animate([
+    { width: `${from.width}px`, height: `${from.height}px`, overflow: 'hidden' },
+    { width: `${sheet.offsetWidth}px`, height: `${sheet.offsetHeight}px`, overflow: 'hidden' },
+  ], { duration: RESIZE_MS, easing: getComputedStyle(sheet).getPropertyValue('--spring-soft').trim() || 'ease-out' })
+}
 
 function onMoreOverlayClick() {
   if (sheetPersistent.value) sheetNudge.value = true
@@ -57,25 +100,58 @@ const { currentSource, switchableQualities, canSwitchCurrentAudioQuality, curren
 
 const {
   lyricsEditorText, lyricsTranslationEditorText, lyricsRomanizationEditorText, lyricsEditorTab,
-  openLyricsEditor, leaveLyricsEditor, applyLyricsFromEditor,
+  openLyricsEditor, leaveLyricsEditor, applyLyricsFromEditor, clearLyricsFromEditor,
   lyricMatchTarget, lyricMatchSession, openLyricMatch, leaveLyricMatch, onLyricMatchPicked,
 } = useLyricsEditing(context)
 const {
-  searchQuery, searchResults, isSearching, infoSearchPlatform, infoApplyCandidate, applyInfoFields, infoSearched,
-  fieldPickerRef, openInfoSearch, selectInfoSearchPlatform, doSearch, applySearchResult, confirmApplySearchResult,
+  searchQuery, searchResults, isSearching, infoSearchPlatform, infoApplyCandidate, isApplyingInfo, applyInfoFields, infoSearched,
+  infoSearchFailed, fieldPickerRef, openInfoSearch, selectInfoSearchPlatform, doSearch, applySearchResult, confirmApplySearchResult,
   editTitle, editArtist, editCoverUrl, openEditInfo, saveEditInfo, restoreInfo,
 } = useTrackInfoEditing(context)
 const {
   downloadActionIcon, downloadActionLabel, downloadActionDesc, downloadActionDisabled, handleDownloadAction,
 } = useCurrentTrackDownload(showMoreSheet)
-const { canViewNeteaseAlbum, primaryArtistName, canViewNeteaseArtist, openCurrentAlbum, openCurrentArtist } =
+const { canViewAlbum, albumLinkLabel, primaryArtistName, canViewNeteaseArtist, openCurrentAlbum, openCurrentArtist } =
   useTrackNavigation(context)
 const {
   currentLyricDefaultOffsetMs, currentLyricUserOffsetMs, currentLyricTotalOffsetMs, lyricOffsetSliderMin,
   lyricOffsetSliderMax, nudgeLyricOffset, resetLyricOffsetToDefault, currentLyricSourceLabel, lyricOffsetSummary,
 } = useLyricOffsetControls()
 
+const {
+  choices: artistChoices, marked: markedArtists, waiting: artistDislikeWaiting, isMarked: isArtistMarked,
+  resolveArtists, toggle: toggleArtistDislike, activate: activateArtistDislike,
+} = useArtistDislike(() => player.currentTrack, songId => context.ipc.getNeteaseSongDetail(songId))
+const artistDislikeNames = computed(() =>
+  (markedArtists.value.length ? markedArtists.value : artistChoices.value).map(choice => choice.name).join(' / '))
+
+// 打开菜单就先查歌手 id：手机上按 id 标记过的歌手要显示成已标记
+watch([showMoreSheet, () => player.currentTrack?.id], ([open]) => {
+  if (open) void resolveArtists()
+}, { immediate: true })
+// 选择面板里是点开时那首歌的歌手，切歌就退回主菜单
+watch(() => player.currentTrack?.id, () => {
+  if (moreSheetView.value === 'dislike-artists') goBackToMain()
+})
+
+function openArtistPicker() {
+  // 等歌手 id 期间可能已经关掉面板或进了别的子视图
+  if (showMoreSheet.value && moreSheetView.value === 'main') goToSubView('dislike-artists')
+}
+
 const canManageBiliVideoSkip = computed(() => !!player.currentTrack && !!resolveBiliVideoSkipBvid(player.currentTrack))
+const canCollectToNetease = computed(() => !!neteaseCollectSong.value)
+// 子视图要等主菜单离场后才挂载，这期间可能已经切歌，所以在点击这一刻记下要收藏的歌
+const neteaseCollectTargetId = ref<number | null>(null)
+
+function openNeteasePlaylistPicker() {
+  if (!auth.netease.loggedIn) {
+    toast.error(t('player.netease_playlist_login_required'))
+    return
+  }
+  neteaseCollectTargetId.value = neteaseCollectSong.value?.neteaseId ?? null
+  goToSubView('netease-playlist')
+}
 
 async function toggleDesktopLyrics() {
   try {
@@ -100,7 +176,7 @@ function nudgeLyricFontScale(steps: number) {
   settings.lyricFontScale = Math.min(LYRIC_FONT_SCALE_MAX, Math.max(LYRIC_FONT_SCALE_MIN, Number(next.toFixed(2))))
 }
 
-// 「更多」里音频效果一行直接写出当前生效的设置，都是默认时显示说明
+// 音频效果一行直接写出当前生效的设置，都是默认时留空
 const audioEffectsSummary = computed(() => {
   const parts: string[] = []
   if (player.playbackSpeed !== 1) parts.push(`${player.playbackSpeed.toFixed(2)}x`)
@@ -112,12 +188,15 @@ const audioEffectsSummary = computed(() => {
     parts.push(player.audioEffects.userPresets.find(preset => preset.id === id)?.name
       ?? (AUDIO_EFFECT_PRESETS.some(preset => preset.id === id) ? t(`dsp.presets.${id}`) : t('dsp.manual')))
   }
-  return parts.length ? parts.join(' · ') : t('player.audio_effects_desc')
+  return parts.join(' · ')
 })
 
 function openLyricsFill() {
   openLyricMatch('track')
 }
+
+// 正在播放页的「自动匹配核对」提示直接打开歌词匹配
+defineExpose({ openLyricsFill })
 
 const isQualitySwitching = ref(false)
 
@@ -145,11 +224,18 @@ async function switchQuality(key: string) {
 </script>
 
 <template>
-  <!-- 更多选项面板（对齐 Android MoreOptionsSheet） -->
   <Teleport to="body">
     <Transition name="more-sheet">
     <div v-if="player.hasPlaybackSession && showMoreSheet" class="np-more-overlay" @click="onMoreOverlayClick">
-      <div class="np-more-sheet" :class="{ 'np-more-sheet--nudge': sheetNudge, 'np-more-sheet--wide': sheetPersistent }" @click.stop @animationend="sheetNudge = false">
+      <div
+        ref="sheetRef"
+        class="np-more-sheet"
+        role="dialog"
+        :aria-label="t('player.more_options')"
+        :class="{ 'np-more-sheet--nudge': sheetNudge, 'np-more-sheet--menu': settledView === 'main', 'np-more-sheet--wide': PERSISTENT_SHEET_VIEWS.has(settledView) }"
+        @click.stop
+        @animationend.self="sheetNudge = false"
+      >
         <button
           v-if="sheetPersistent"
           type="button"
@@ -161,12 +247,26 @@ async function switchQuality(key: string) {
           <span class="material-symbols-rounded">close</span>
         </button>
 
-        <Transition :name="moreSheetTransition" mode="out-in">
+        <Transition :name="moreSheetTransition" mode="out-in" @before-leave="measureSheet" @before-enter="scrollSheetToTop" @enter="growSheet">
         <div :key="moreSheetView" class="np-more-sheet-content">
 
-        <!-- 主菜单：分组与顺序对齐 Android MoreOptionsMainContent；常用的偏移、字号直接在行内加减 -->
-        <template v-if="moreSheetView === 'main'">
-          <h4 class="np-more-title">{{ t('player.more_options') }}</h4>
+        <!-- 主菜单：最常点的几项摆成一排图标，其余按 Android MoreOptionsMainContent 的分组往下排；偏移、字号直接在行内加减 -->
+        <div v-if="moreSheetView === 'main'" class="np-more-menu">
+          <GlidePill selector=".np-more-list-item, .np-more-quick button" />
+          <div class="np-more-quick">
+            <button v-if="commentTarget" @click="openComments()">
+              <span class="material-symbols-rounded">chat_bubble</span>{{ t('player.comments') }}
+            </button>
+            <button v-if="currentSource !== 'local'" :disabled="downloadActionDisabled" :title="downloadActionDesc" @click="handleDownloadAction">
+              <span class="material-symbols-rounded">{{ downloadActionIcon }}</span>{{ downloadActionLabel }}
+            </button>
+            <button @click="shareSong">
+              <span class="material-symbols-rounded">share</span>{{ t('player.share') }}
+            </button>
+            <button :title="t('listen_together.entry_desc')" @click="openListenTogetherFromMore">
+              <span class="material-symbols-rounded">headphones</span>{{ t('listen_together.title') }}
+            </button>
+          </div>
 
           <!-- 歌曲信息 -->
           <div class="np-more-group">
@@ -184,12 +284,55 @@ async function switchQuality(key: string) {
               </div>
               <span class="material-symbols-rounded np-more-chevron">chevron_right</span>
             </button>
-            <button v-if="commentTarget" class="np-more-list-item" @click="openComments()">
-              <span class="material-symbols-rounded">chat_bubble</span>
+            <!-- 歌曲百科只有网易云提供（对齐 Android neteaseExclusiveFeatureAvailable） -->
+            <button v-if="commentTarget?.platform === 'netease'" class="np-more-list-item" @click="goToSubView('encyclopedia')" :title="t('player.encyclopedia_desc')">
+              <span class="material-symbols-rounded">menu_book</span>
               <div class="np-more-list-info">
-                <span class="np-more-list-headline">{{ t('player.comments') }}</span>
+                <span class="np-more-list-headline">{{ t('player.encyclopedia') }}</span>
               </div>
               <span class="material-symbols-rounded np-more-chevron">chevron_right</span>
+            </button>
+            <!-- 只有正在播放网易云音频的歌能收藏（对齐 Android canCollectToNeteasePlaylist） -->
+            <button
+              v-if="canCollectToNetease"
+              class="np-more-list-item"
+              :disabled="neteaseCollecting"
+              :title="t('player.netease_playlist_collect_desc')"
+              @click="openNeteasePlaylistPicker"
+            >
+              <span class="material-symbols-rounded">playlist_add</span>
+              <div class="np-more-list-info">
+                <span class="np-more-list-headline">{{ t('player.netease_playlist_collect') }}</span>
+              </div>
+              <span class="material-symbols-rounded np-more-chevron">chevron_right</span>
+            </button>
+            <button
+              v-if="canDislike(player.currentTrack)"
+              class="np-more-list-item"
+              :aria-pressed="isDisliked(player.currentTrack)"
+              @click="toggleDislike(player.currentTrack)"
+            >
+              <span class="material-symbols-rounded" :class="{ filled: isDisliked(player.currentTrack) }">thumb_down</span>
+              <div class="np-more-list-info">
+                <span class="np-more-list-headline">{{ dislikeLabel(player.currentTrack) }}</span>
+              </div>
+            </button>
+            <button
+              v-if="artistChoices.length"
+              class="np-more-list-item"
+              :aria-busy="artistDislikeWaiting"
+              @click="activateArtistDislike(openArtistPicker)"
+            >
+              <span class="material-symbols-rounded" :class="{ filled: markedArtists.length }">person_off</span>
+              <div class="np-more-list-info">
+                <Transition name="np-more-swap" mode="out-in">
+                  <span :key="markedArtists.length ? 'marked' : 'action'" class="np-more-list-headline">
+                    {{ t(markedArtists.length ? 'player.heartbeat_dislike_artist_marked' : 'player.heartbeat_dislike_artist_action') }}
+                  </span>
+                </Transition>
+                <span class="np-more-list-desc">{{ artistDislikeNames }}</span>
+              </div>
+              <span v-if="artistChoices.length > 1" class="material-symbols-rounded np-more-chevron">chevron_right</span>
             </button>
           </div>
 
@@ -203,25 +346,13 @@ async function switchQuality(key: string) {
               </div>
               <span class="material-symbols-rounded np-more-chevron">chevron_right</span>
             </button>
-            <button class="np-more-list-item" @click="goToSubView('effects')">
+            <button class="np-more-list-item" :title="t('player.audio_effects_desc')" @click="goToSubView('effects')">
               <span class="material-symbols-rounded">tune</span>
               <div class="np-more-list-info">
                 <span class="np-more-list-headline">{{ t('player.audio_effects') }}</span>
-                <span class="np-more-list-desc">{{ audioEffectsSummary }}</span>
+                <span v-if="audioEffectsSummary" class="np-more-list-desc">{{ audioEffectsSummary }}</span>
               </div>
               <span class="material-symbols-rounded np-more-chevron">chevron_right</span>
-            </button>
-            <button
-              v-if="currentSource !== 'local'"
-              class="np-more-list-item"
-              :disabled="downloadActionDisabled"
-              @click="handleDownloadAction"
-            >
-              <span class="material-symbols-rounded">{{ downloadActionIcon }}</span>
-              <div class="np-more-list-info">
-                <span class="np-more-list-headline">{{ downloadActionLabel }}</span>
-                <span v-if="downloadActionDesc" class="np-more-list-desc">{{ downloadActionDesc }}</span>
-              </div>
             </button>
           </div>
 
@@ -236,11 +367,11 @@ async function switchQuality(key: string) {
               <span class="material-symbols-rounded np-more-chevron">chevron_right</span>
             </button>
             <div class="np-more-list-item np-more-list-item--stepper">
-              <button class="np-more-stepper-main" @click="goToSubView('offset')">
+              <button class="np-more-stepper-main" :title="lyricOffsetSummary" @click="goToSubView('offset')">
                 <span class="material-symbols-rounded">timer</span>
                 <div class="np-more-list-info">
                   <span class="np-more-list-headline">{{ t('player.lyric_offset') }}</span>
-                  <span class="np-more-list-desc" :class="{ 'np-more-list-desc--custom': currentLyricUserOffsetMs !== 0 }">{{ lyricOffsetSummary }}</span>
+                  <span class="np-more-list-desc" :class="{ 'np-more-list-desc--custom': currentLyricUserOffsetMs !== 0 }">{{ formatLyricOffsetMs(currentLyricTotalOffsetMs) }}</span>
                 </div>
               </button>
               <div class="np-more-stepper">
@@ -290,11 +421,10 @@ async function switchQuality(key: string) {
                 <span class="np-more-list-headline">{{ t(settings.desktopLyrics.locked ? 'desktop_lyrics.unlock' : 'desktop_lyrics.lock') }}</span>
               </div>
             </button>
-            <button class="np-more-list-item" @click="openLyricsFill">
+            <button class="np-more-list-item" @click="openLyricsFill" :title="t('player.lyrics_fill_desc')">
               <span class="material-symbols-rounded">lyrics</span>
               <div class="np-more-list-info">
                 <span class="np-more-list-headline">{{ t('player.lyrics_fill') }}</span>
-                <span class="np-more-list-desc">{{ t('player.lyrics_fill_desc') }}</span>
               </div>
               <span class="material-symbols-rounded np-more-chevron">chevron_right</span>
             </button>
@@ -316,10 +446,10 @@ async function switchQuality(key: string) {
               </div>
               <span class="material-symbols-rounded np-more-chevron">chevron_right</span>
             </button>
-            <button v-if="canViewNeteaseAlbum" class="np-more-list-item" @click="openCurrentAlbum">
+            <button v-if="canViewAlbum" class="np-more-list-item" @click="openCurrentAlbum">
               <span class="material-symbols-rounded">library_music</span>
               <div class="np-more-list-info">
-                <span class="np-more-list-headline">{{ t('player.view_album', { name: albumName }) }}</span>
+                <span class="np-more-list-headline">{{ albumLinkLabel }}</span>
               </div>
             </button>
             <button v-if="canViewNeteaseArtist" class="np-more-list-item" @click="openCurrentArtist">
@@ -328,30 +458,23 @@ async function switchQuality(key: string) {
                 <span class="np-more-list-headline">{{ t('player.view_artist', { name: primaryArtistName }) }}</span>
               </div>
             </button>
-            <button class="np-more-list-item" @click="shareSong">
-              <span class="material-symbols-rounded">share</span>
+            <button v-if="auth.netease.loggedIn" class="np-more-list-item" :class="{ active: roaming.activeMode }" @click="goToSubView('roaming')">
+              <span class="material-symbols-rounded">radio</span>
               <div class="np-more-list-info">
-                <span class="np-more-list-headline">{{ t('player.share') }}</span>
-              </div>
-            </button>
-            <button class="np-more-list-item" @click="openListenTogetherFromMore">
-              <span class="material-symbols-rounded">headphones</span>
-              <div class="np-more-list-info">
-                <span class="np-more-list-headline">{{ t('listen_together.title') }}</span>
-                <span class="np-more-list-desc">{{ t('listen_together.entry_desc') }}</span>
+                <span class="np-more-list-headline">{{ t('roaming.title') }}</span>
+                <span v-if="roaming.activeTitle" class="np-more-list-desc">{{ roaming.activeTitle }}</span>
               </div>
               <span class="material-symbols-rounded np-more-chevron">chevron_right</span>
             </button>
-            <button class="np-more-list-item" @click="goToSubView('track-detail')">
+            <button class="np-more-list-item" @click="goToSubView('track-detail')" :title="t('player.track_detail_desc')">
               <span class="material-symbols-rounded">article</span>
               <div class="np-more-list-info">
                 <span class="np-more-list-headline">{{ t('player.track_detail') }}</span>
-                <span class="np-more-list-desc">{{ t('player.track_detail_desc') }}</span>
               </div>
               <span class="material-symbols-rounded np-more-chevron">chevron_right</span>
             </button>
           </div>
-        </template>
+        </div>
 
         <template v-else-if="moreSheetView === 'bili-subtitles'">
           <div class="np-more-sub-header">
@@ -471,6 +594,7 @@ async function switchQuality(key: string) {
             </button>
           </div>
           <div v-if="isSearching" class="np-more-status">{{ t('player.searching') }}</div>
+          <div v-else-if="infoSearchFailed" class="np-more-status">{{ t('explore.search_failed') }}</div>
           <div v-else-if="infoSearched && searchResults.length === 0" class="np-more-status">{{ t('player.no_results') }}</div>
           <div class="np-more-search-results" :class="{ compact: !!infoApplyCandidate }">
             <button
@@ -520,7 +644,7 @@ async function switchQuality(key: string) {
               </label>
             </div>
             <div class="np-more-form-actions compact">
-              <button class="np-more-form-btn primary" @click="confirmApplySearchResult">
+              <button class="np-more-form-btn primary" :disabled="isApplyingInfo" @click="confirmApplySearchResult">
                 <span class="material-symbols-rounded">check</span>
                 {{ t('player.apply_selection') }}
               </button>
@@ -573,6 +697,30 @@ async function switchQuality(key: string) {
         <!-- 子视图：歌曲详情 -->
         <template v-else-if="moreSheetView === 'track-detail'">
           <NowPlayingTrackDetail />
+        </template>
+
+        <!-- 子视图：歌曲百科 -->
+        <template v-else-if="moreSheetView === 'encyclopedia'">
+          <NowPlayingEncyclopedia />
+        </template>
+
+        <!-- 子视图：私人漫游，与首页卡片的「全部场景」是同一个面板 -->
+        <template v-else-if="moreSheetView === 'roaming'">
+          <NowPlayingRoaming />
+        </template>
+
+        <template v-else-if="moreSheetView === 'netease-playlist'">
+          <NowPlayingNeteasePlaylist :locked-id="neteaseCollectTargetId" />
+        </template>
+
+        <!-- 子视图：歌里有多位歌手时选不喜欢哪一位 -->
+        <template v-else-if="moreSheetView === 'dislike-artists'">
+          <NowPlayingDislikeArtists
+            :choices="artistChoices"
+            :is-marked="isArtistMarked"
+            @toggle="toggleArtistDislike"
+            @back="goBackToMain()"
+          />
         </template>
 
         <!-- 子视图：音质切换 -->
@@ -663,7 +811,7 @@ async function switchQuality(key: string) {
                 <span class="material-symbols-rounded">check</span>
                 {{ t('player.lyrics_apply') }}
               </button>
-              <button class="np-more-form-btn" @click="lyricsEditorText = ''; lyricsTranslationEditorText = ''; lyricsRomanizationEditorText = ''; applyLyricsFromEditor()">
+              <button class="np-more-form-btn" @click="clearLyricsFromEditor">
                 <span class="material-symbols-rounded">clear_all</span>
                 {{ t('player.lyrics_clear') }}
               </button>

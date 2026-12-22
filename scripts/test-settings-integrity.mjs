@@ -58,7 +58,11 @@ const settingsModule = load(await read('../src/stores/settings.ts'), {
   '@/modules/lyrics/lyricSourcePreference': load(await read('../src/modules/lyrics/lyricSourcePreference.ts')),
   '@/modules/settings/uiScaleRange': load(await read('../src/modules/settings/uiScaleRange.ts')),
   '@/modules/settings/textScale': load(await read('../src/modules/settings/textScale.ts')),
+  '@/modules/settings/appIcon': load(await read('../src/modules/settings/appIcon.ts')),
   '@/utils/theme/cleanScheme': load(await read('../src/utils/theme/cleanScheme.ts')),
+  '@/modules/library/libraryTabOrder': load(await read('../src/modules/library/libraryTabOrder.ts')),
+  '@/modules/home/homeLayout': load(await read('../src/modules/home/homeLayout.ts')),
+  '@/modules/insight/musicMood': load(await read('../src/modules/insight/musicMood.ts')),
 })
 const { roundToStepPrecision } = load(await read('../src/utils/editableRange.ts'))
 
@@ -111,6 +115,20 @@ const RUST_INTEGER_KEYS = [...rustStruct.matchAll(/pub (\w+): (?:i32|u32),/g)]
   .map(match => camel(match[1]))
   .filter(key => key !== 'formatVersion')
 
+await regression('lightweight mode is opt-in and survives saving and reopening settings', async store => {
+  loadResult = { settings: { closeToTray: true }, persisted: true }
+  await store.hydrate()
+  assert.equal(store.lightweightMode, false)
+  store.lightweightMode = true
+  await flushPersist()
+  assert.equal(saved.at(-1).lightweightMode, true)
+  store.applySnapshot({ lightweightMode: 'true' })
+  assert.equal(store.lightweightMode, false)
+  store.applySnapshot(saved.at(-1))
+  assert.equal(store.lightweightMode, true)
+  assert.match(settingsView, /v-model="lightweightMode" :disabled="!closeToTray"/)
+})
+
 await regression('old settings preserve single-click playback and the default local library order', store => {
   store.applySnapshot({})
   assert.equal(store.doubleClickPlay, false)
@@ -154,6 +172,52 @@ await regression('library interaction preferences survive hydration, IPC save an
   } finally {
     pinia.disposePinia(reloadedInstance)
   }
+})
+
+await regression('library tab order keeps known tabs and survives hydration and IPC save', async store => {
+  store.applySnapshot({})
+  assert.deepEqual(store.libraryTabOrder, [])
+  store.applySnapshot({ libraryTabOrder: [' favorite ', 'my_music', 'bilibili', 'favorite', 3] })
+  assert.deepEqual(store.libraryTabOrder, ['favorite', 'bilibili'])
+  for (const malformed of ['favorite,local', { 0: 'favorite' }, null, 7]) {
+    store.applySnapshot({ libraryTabOrder: malformed, defaultScreen: 'library' })
+    assert.deepEqual(store.libraryTabOrder, [], JSON.stringify(malformed))
+    assert.equal(store.defaultScreen, 'library')
+  }
+  loadResult = { settings: { libraryTabOrder: ['downloads', 'favorite'] }, persisted: true }
+  await store.hydrate()
+  assert.deepEqual(store.libraryTabOrder, ['downloads', 'favorite'])
+  store.libraryTabOrder = ['netease', 'downloads']
+  await flushPersist()
+  assert.deepEqual(saved.at(-1).libraryTabOrder, ['netease', 'downloads'])
+  // 没有 Rust bridge 的浏览器开发模式只靠 localStorage 影子，刷新后顺序不能丢
+  assert.deepEqual(JSON.parse(storage.get('neri:library_tab_order')), ['netease', 'downloads'])
+  loadResult = { settings: {}, persisted: false }
+  const reloadedInstance = pinia.createPinia()
+  pinia.setActivePinia(reloadedInstance)
+  try {
+    const reloaded = settingsModule.useSettingsStore()
+    assert.deepEqual(reloaded.libraryTabOrder, ['netease', 'downloads'], 'the order is known before hydration')
+    await reloaded.hydrate()
+    assert.deepEqual(reloaded.libraryTabOrder, ['netease', 'downloads'])
+  } finally {
+    pinia.disposePinia(reloadedInstance)
+  }
+  // 排回默认顺序后存空数组，表示跟随默认
+  store.libraryTabOrder = ['local', 'favorite', 'downloads', 'netease', 'bilibili', 'youtube_music']
+  await flushPersist()
+  assert.deepEqual(saved.at(-1).libraryTabOrder, [])
+})
+
+await regression('mood recognition is on by default and an unknown source falls back', store => {
+  store.applySnapshot({})
+  assert.equal(store.trackMoodEnabled, true)
+  assert.equal(store.trackInsightSource, 'netease')
+  store.applySnapshot({ trackMoodEnabled: false, trackInsightSource: 'local' })
+  assert.equal(store.trackMoodEnabled, false)
+  assert.equal(store.snapshot().trackInsightSource, 'local')
+  store.applySnapshot({ trackInsightSource: 'somewhere' })
+  assert.equal(store.trackInsightSource, 'netease')
 })
 
 await regression('translation scale defaults preserve the existing size and independent lyric settings', store => {

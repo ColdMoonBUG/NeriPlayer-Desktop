@@ -1,14 +1,8 @@
 // 仅开发模式下、在普通浏览器（非 Tauri）里打开时加载：模拟窗口与 IPC，
 // 让界面能在浏览器里完整渲染，便于做 UI 调整和多尺寸检查。生产构建不会引入本文件。
 import { mockIPC, mockWindows } from '@tauri-apps/api/mocks'
-
-const COVER_HUES = [12, 38, 160, 205, 262, 318]
-
-function sampleCover(index: number): string {
-  const hue = COVER_HUES[index % COVER_HUES.length]
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="240" height="240"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="hsl(${hue},62%,62%)"/><stop offset="1" stop-color="hsl(${(hue + 40) % 360},55%,32%)"/></linearGradient></defs><rect width="240" height="240" fill="url(#g)"/></svg>`
-  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`
-}
+import { sampleCover } from './previewCovers'
+import { respondPlayer } from './previewPlayer'
 
 const SAMPLE_TITLES = [
   '夜に駆ける', 'Blue Hour', '晴天', 'Lemon', 'Wonderwall', '稻香', 'Clair de Lune', 'Shape of You',
@@ -43,6 +37,17 @@ function samplePlaylists() {
   }))
 }
 
+/** 最近打开过的歌单，本地与平台混排 */
+function samplePlaylistUsage() {
+  return [
+    { source: 'local', id: '1' }, { source: 'netease', id: '901', name: '城市夜行', trackCount: 40 },
+    { source: 'local', id: '3' }, { source: 'neteaseAlbum', id: '902', name: 'Ambient Works', trackCount: 11 },
+    { source: 'netease', id: '903', name: '雨天的 Lo-fi，适合一个人慢慢听', trackCount: 43 }, { source: 'local', id: '2' },
+  ].map((playlist, index) => ({
+    ...playlist, coverUrl: sampleCover(index + 1), lastOpenedAt: Date.now() - index * 3_600_000, openCount: 6 - index,
+  }))
+}
+
 function neteaseSongs(count: number) {
   return Array.from({ length: count }, (_, index) => ({
     id: 1000 + index,
@@ -64,11 +69,51 @@ function neteasePlaylists(count: number) {
   }))
 }
 
+/** 歌单详情：名称和封面与首页卡片对得上；晚一点才返回，看得到加载中的样子 */
+async function neteasePlaylistDetail(id: number): Promise<unknown> {
+  await new Promise(resolve => setTimeout(resolve, 350))
+  const playlist = neteasePlaylists(36).find(item => item.id === id)
+  const usage = samplePlaylistUsage().find(item => item.id === String(id))
+  return {
+    code: 200,
+    playlist: {
+      name: playlist?.name ?? usage?.name ?? '示例歌单', coverImgUrl: playlist?.picUrl ?? usage?.coverUrl ?? sampleCover(0),
+      trackCount: 24, playCount: playlist?.playCount ?? 86_000, creator: { nickname: 'Preview' },
+      description: '夜里开车时听的歌。慢一点，留一点空白。', tracks: neteaseSongs(24),
+    },
+  }
+}
+
 function homeSection(args: Record<string, unknown> | undefined): unknown {
   const source = String(args?.source ?? '')
-  const songSections = ['personal_radar', 'daily_recommend', 'private_fm', 'top_soaring', 'personalized_new_songs', 'top_hot', 'top_new']
-  if (songSections.includes(source)) return { code: 200, data: { dailySongs: neteaseSongs(12) } }
-  return { code: 200, result: neteasePlaylists(10) }
+  const full = Number(args?.limit ?? 30) > 30
+  if (source === 'daily_recommend') return dailyRecommend(0)
+  const songSections = ['personal_radar', 'top_soaring', 'personalized_new_songs', 'top_hot', 'top_new']
+  if (songSections.includes(source)) return { code: 200, result: neteaseSongs(full ? 40 : 12) }
+  return { code: 200, result: neteasePlaylists(full ? 36 : 10) }
+}
+
+/** 第 daysAgo 天的日推；每三首带一条推荐理由 */
+function dailyRecommend(daysAgo: number): unknown {
+  const reasons = ['根据你常听的歌曲推荐', '超 80% 人播放', '小众佳作']
+  const songs = neteaseSongs(30).map(song => ({ ...song, id: song.id + daysAgo * 100 }))
+  return {
+    code: 200,
+    data: {
+      dailySongs: daysAgo % 2 ? songs.reverse() : songs,
+      recommendReasons: songs.flatMap((song, index) => index % 3 ? [] : [{ songId: song.id, reason: reasons[index / 3 % reasons.length] }]),
+    },
+  }
+}
+
+const PREVIEW_HISTORY_DATES = ['2026-12-20', '2026-12-18', '2026-12-15', '2026-12-11', '2026-12-07']
+
+// 每次给 3 首没给过的歌；延迟一会儿，看得到「正在准备」的状态
+let previewRoamingId = 6000
+async function roamingSongs(): Promise<unknown> {
+  await new Promise(resolve => setTimeout(resolve, 700))
+  previewRoamingId += 3
+  return { code: 200, data: neteaseSongs(16).slice(previewRoamingId / 3 % 13).slice(0, 3).map((song, index) => ({ ...song, id: previewRoamingId + index })) }
 }
 
 const STAT_PERIOD_SIZES = { day: 4, week: 9, month: 15, year: 21, all: 24 } as const
@@ -136,12 +181,95 @@ function exploreSearch(args: Record<string, unknown> | undefined): unknown {
   }
 }
 
+const SAMPLE_MOODS = [
+  ['energetic', 'euphoric'], ['calm', 'dreamy', 'relaxed'], ['longing', 'sad'], ['sad', 'heartbroken'], ['confident'],
+  ['healing', 'happy'], ['lonely', 'melancholy'], ['romantic', 'sweet', 'happy'], ['passionate', 'tense'],
+]
+const SAMPLE_TAGS = ['流行', '日语', '华语', '古典', '合成器']
+
+/** 每隔几首留一首没识别的，覆盖率才看得出区别 */
+function sampleTrackMoods(identityKeys: string[]) {
+  return Object.fromEntries(identityKeys.flatMap((key, index) => {
+    if (index % 6 === 5) return []
+    const moods = SAMPLE_MOODS[index % SAMPLE_MOODS.length]
+    const total = moods.length * (moods.length + 1) / 2
+    return [[key, {
+      moods: moods.map((mood, rank) => ({ mood, weight: (moods.length - rank) / total })),
+      tags: [SAMPLE_TAGS[index % SAMPLE_TAGS.length]],
+      bpm: 96,
+      source: 'netease',
+      supplement: null,
+    }]]
+  }))
+}
+
+// 浏览器预览没有 Windows 的 WebView2，按 Windows 的样子给出渲染方式，设置页才看得到这一项；
+// 想看自动切换后的说明，先在控制台 localStorage.setItem('preview:graphics-notice', 'recovery')
+let previewGraphics = {
+  supported: true,
+  savedMode: 'auto',
+  savedOrigin: null as string | null,
+  activeMode: 'auto',
+  activeOrigin: 'default',
+  lastFailure: null,
+}
+
+// 开机自启的登记在系统里，浏览器预览只在内存里记着开关，设置页才看得到这一项
+let previewAutostart = { supported: true, enabled: false }
+
+function takePreviewGraphicsNotice(): string | null {
+  const notice = localStorage.getItem('preview:graphics-notice')
+  localStorage.removeItem('preview:graphics-notice')
+  return notice
+}
+
+// 想看网易云登录后才有的入口（如每日推荐、私人漫游、心动模式），先在控制台 localStorage.setItem('preview:netease-login', '1')
+function previewAuthStatus() {
+  const account = (platform: string, loggedIn: boolean) => ({
+    platform, logged_in: loggedIn, account_id: loggedIn && platform !== 'youtube' ? '1' : null, nickname: loggedIn ? 'Preview' : null, avatar_url: null,
+  })
+  const netease = localStorage.getItem('preview:netease-login') === '1'
+  return { netease: account('netease', netease), bilibili: account('bilibili', false), youtube: account('youtube', false) }
+}
+
+function heartbeatSongs(args?: Record<string, unknown>) {
+  const excluded = new Set(Array.isArray(args?.excludeIds) ? args.excludeIds : [])
+  const songs = neteaseSongs(40).map(song => ({ ...song, id: song.id + 500 })).filter(song => !excluded.has(song.id))
+  return { status: 'ok', songs: songs.slice(0, Number(args?.limit ?? 30)) }
+}
+
 function respond(cmd: string, args?: Record<string, unknown>): unknown {
+  const player = respondPlayer(cmd, args)
+  if (player !== undefined) return player
   switch (cmd) {
+    case 'check_auth_status':
+      return previewAuthStatus()
+    case 'get_netease_heartbeat_songs':
+      return heartbeatSongs(args)
+    case 'get_graphics_status':
+      return previewGraphics
+    case 'set_graphics_mode':
+      previewGraphics = { ...previewGraphics, savedMode: String(args?.mode ?? 'auto'), savedOrigin: 'user' }
+      return previewGraphics
+    case 'take_graphics_notice':
+      return takePreviewGraphicsNotice()
+    case 'get_autostart_status':
+      return previewAutostart
+    case 'set_autostart_enabled':
+      previewAutostart = { ...previewAutostart, enabled: args?.enabled === true }
+      return previewAutostart
     case 'explore_search':
       return exploreSearch(args)
     case 'get_netease_home_section':
       return homeSection(args)
+    case 'get_netease_playlist_detail':
+      return neteasePlaylistDetail(Number(args?.playlistId))
+    case 'get_netease_daily_history_dates':
+      return { code: 200, data: { dates: PREVIEW_HISTORY_DATES } }
+    case 'get_netease_daily_history_songs':
+      return dailyRecommend(PREVIEW_HISTORY_DATES.indexOf(String(args?.date)) + 1)
+    case 'get_netease_roaming_songs':
+      return roamingSongs()
     case 'get_settings':
       throw new Error('preview: settings come from localStorage')
     case 'ui_scale_supported':
@@ -156,14 +284,18 @@ function respond(cmd: string, args?: Record<string, unknown>): unknown {
     case 'get_playlist_tracks':
       return sampleTracks(18).map(track => ({ ...track, durationMs: track.duration_ms, coverUrl: track.cover_url, audioUrl: track.url }))
     case 'get_playlist_usage_stats':
-      return {}
+      return samplePlaylistUsage()
     case 'load_user_data_snapshot':
       return null
     case 'get_playback_stats_overview':
       return playbackStatsOverview()
+    case 'get_track_moods':
+      return sampleTrackMoods(Array.isArray(args?.identityKeys) ? args.identityKeys : [])
+    case 'backfill_track_moods':
+      return { asked: 0, updated: 0, remaining: 0, failedKeys: [] }
   }
   if (cmd.startsWith('plugin:window|') || cmd.startsWith('plugin:webview|')) return null
-  if (/^(list|get_.*s$|load_.*s$)/.test(cmd)) return []
+  if (/^(list|search|get_.*s$|load_.*s$)/.test(cmd)) return []
   return null
 }
 

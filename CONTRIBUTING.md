@@ -4,7 +4,7 @@
 
 感谢你愿意为 NeriPlayer Desktop 做出贡献。
 本文描述**当前桌面客户端的真实实现**，请以源码和运行行为为准同步维护文档。
-项目目前处于预览阶段，开发和测试请使用可恢复的数据副本。
+开发和测试请使用可恢复的数据副本。
 
 ---
 
@@ -72,6 +72,8 @@
 平台前置条件参见 [Tauri 官方文档](https://v2.tauri.app/start/prerequisites/)：
 
 - Windows 使用 MSVC Rust 工具链、Microsoft C++ Build Tools 的桌面 C++ 工作负载与 WebView2。
+  仓库的 `.cargo/config.toml` 让 MSVC 构建静态链接 C/C++ 运行库，用户不必另装 VC++ 运行库；
+  自行设置 `RUSTFLAGS` 会覆盖该文件，需同时带上 `-C target-feature=+crt-static`，否则 `neri-playback` 构建会报错。
 - macOS 桌面开发需要 Xcode Command Line Tools。
 - Linux 需要 WebKitGTK 4.1、GTK、OpenSSL、托盘和 ALSA 开发依赖。
   Ubuntu 22.04 可参考以下命令，其他发行版需按官方文档映射包名：
@@ -79,14 +81,13 @@
   ```bash
   sudo apt-get update
   sudo apt-get install -y build-essential pkg-config curl wget file libssl-dev \
-    libxdo-dev libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev \
+    libxdo-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
     patchelf libasound2-dev
   ```
 
   CI 使用的完整清单在 `scripts/linux/install-build-deps.sh`，Ubuntu 22.04 上可直接运行。
 
 构建 RPM 另需 `rpm`；FFmpeg 共享库的额外工具和目标限制见其独立文档。
-Windows 构建 MSI 还需要启用 VBScript 可选功能，排查步骤见上述 Tauri 文档。
 如需 Clippy / rustfmt，安装 `minimal` profile 不自带的组件：
 
 ```bash
@@ -195,7 +196,7 @@ pnpm tauri build -- --locked
 
 | 平台 | Rust 目标 | FFmpeg 目标 | Release 产物 |
 | --- | --- | --- | --- |
-| Windows x64 | `x86_64-pc-windows-msvc` | `windows-x86_64` | NSIS `.exe`、`.msi` |
+| Windows x64 | `x86_64-pc-windows-msvc` | `windows-x86_64` | NSIS `.exe` |
 | macOS Apple Silicon | `aarch64-apple-darwin` | `macos-aarch64` | `.dmg`，最低系统配置 11.0 |
 | macOS Intel | `x86_64-apple-darwin` | `macos-x86_64` | `.dmg`，最低系统配置 10.15 |
 | Linux x64 | `x86_64-unknown-linux-gnu` | `linux-x86_64` | `.deb`、`.rpm`、`.AppImage.tar.gz` |
@@ -206,7 +207,7 @@ Linux 本地生成 `.AppImage`，工作流上传时压为 `.tar.gz`。
 
 Linux 产物会把 glibc 符号版本钉在构建机上：滚动发行版本机编出的包在 Debian / Ubuntu LTS 上会报
 `GLIBC_2.xx not found`。Release 与 Artifacts 工作流在 `ubuntu:22.04` 容器里构建，下限固定为 glibc 2.35，
-并用 `scripts/linux/check-glibc.sh` 校验主程序与随包 FFmpeg。要把本地测试包发给别人时，用 Docker 或
+并用 `scripts/linux/check-glibc.sh` 校验主程序与随包 FFmpeg，用 `scripts/linux/check-appimage-tray.sh` 确认 AppImage 里的托盘库及其依赖都从包内加载。要把本地测试包发给别人时，用 Docker 或
 Podman 运行 `scripts/linux/build-in-container.sh`，产物在 `src-tauri/target/linux-glibc-2.35/`，结束时会打印所需的最高 GLIBC 版本。
 
 Flatpak 是可选渠道：`packaging/flatpak/` 把 `.deb` 重新打包进固定的 GNOME 51 运行时（WebKitGTK 版本随之固定），
@@ -222,7 +223,7 @@ macOS 使用 ad-hoc 签名，未经 Apple 公证。Release 检查 dylib 架构�
 手动发布时，公开版本号和 MSI 内部版本号均为 `YY.M.月内分钟数`，每月 1 日 00:00 从 0 起算。例如，2026 年 11 月 21 日 13:40 对应 `26.11.29620`。
 `scripts/run-tauri.mjs` 注入 `NERI_BUILD_EPOCH`，CI 统一 Git SHA、epoch 与 UUID，
 用于关联多平台产物；不代表二进制逐字节可复现。`package.json` / Cargo 的 `1.0.0`
-是打包元数据，不表示项目已脱离预览阶段。
+是打包元数据，与公开版本号无关。
 
 ---
 
@@ -240,7 +241,9 @@ macOS 使用 ad-hoc 签名，未经 Apple 公证。Release 检查 dylib 架构�
   - 播放器、AMLL 歌词、菜单、共用交互与工具函数；语言资源在 `src/i18n/`。
   - 分层只能向下依赖：`types → utils → modules → composables / stores / integrations → components → views`。
 - `src-tauri/src/`（应用壳层 `neri-player-desktop`）
-  - `main.rs`、`lib.rs`、`state.rs`：Tauri 应用与共享运行状态，命令注册、窗口、托盘、插件和原生事件。
+  - `main.rs`：组装根，只按顺序接起插件、托管状态、启动步骤、命令注册与运行期事件。
+  - `lib.rs`、`state.rs`：模块入口与共享运行状态；`ipc_registry.rs` 是命令注册表与按窗口放行的 IPC 护栏，
+    `playback_ticker.rs` 推送播放位置、同步媒体会话并检测曲终，`app_lifecycle.rs` 处理窗口与退出事件。
   - `commands/`：按业务划分的 IPC 入口（播放、账号、下载、本地文件、存储、同步、探索、诊断），
     较大的命令模块拆成子目录，例如 `player_cmd/`、`sync_cmd/`、`download_cmd/`、`discover/`。
   - `auth/cookies.rs`、`settings/`、`logging/`：凭据持久化、设置与统一日志。
@@ -255,7 +258,7 @@ macOS 使用 ad-hoc 签名，未经 Apple 公证。Release 检查 dylib 架构�
 - `scripts/`、`tools/quality/`、`.github/workflows/`
   - 前端回归、开发启动、FFmpeg 构建、跨端辅助检查、质量门禁与 CI / 发布。
 
-新增 IPC 时，需要实现 `commands/` 入口（业务逻辑放进对应 crate）、在 `main.rs` 的 `generate_handler!` 注册，
+新增 IPC 时，需要实现 `commands/` 入口（业务逻辑放进对应 crate）、在 `ipc_registry.rs` 的 `generate_handler!` 注册，
 并同步前端命令、参数和返回类型；新的 `invoke()` 放在 stores / modules，不放进组件和页面。JavaScript 参数与 Rust / serde 命名保持一致。
 共享状态复用已有 store / module，事件监听随组件或作用域销毁时清理。
 
@@ -284,7 +287,8 @@ macOS 使用 ad-hoc 签名，未经 Apple 公证。Release 检查 dylib 架构�
   开发缓存可加载库，不表示 Release 已包含库；macOS Intel 的 CI 解码覆盖也不同于其他目标。
 - **同步范围是元数据**：本地路径不等于另一台设备可访问的媒体地址，云同步不替代音频备份，
   完整配置导出也不是数据库与媒体的完整备份。
-- **V4 与旧客户端存在升级边界**：当前归档使用 V4，发布点仍为 `neriplayer-sync-v3.manifest`。
+- **V5 与旧客户端存在升级边界**：当前归档使用 V5，发布点仍为 `neriplayer-sync-v3.manifest`。
+  远端低于 V5 时，用户确认每台设备都已更新之前不同步。
   保留旧格式读取、迁移确认和完整对象校验，不能仅凭文件名判断协议版本。
   修改 ProtoBuf、记录类型、删除或顺序语义时必须对照 Android 实现。
 - **一起听跨仓库维护**：本仓库只能覆盖桌面客户端；Worker 和 Android 的变化需要单独核对。
@@ -317,7 +321,7 @@ macOS 使用 ad-hoc 签名，未经 Apple 公证。Release 检查 dylib 架构�
 #### 3. 修改下载、本地音乐或标签
 
 1. 查看 `src/modules/download/`、`src/stores/download.ts` 与
-   `commands/download_cmd/`（`mod.rs`、`catalog.rs`、`recovery.rs`、`artwork.rs`），以及 `neri-library` 的
+   `commands/download_cmd/`（`mod.rs`、`catalog.rs`、`recovery.rs`、`validation.rs`、`artwork.rs`），以及 `neri-library` 的
    `download_metadata.rs`、`downloads.rs`。
 2. 修改扫描和标签时检查 `commands/local_files_cmd.rs`，以及 `neri-library` 的 `library/local_index.rs`
    与 `library/local_file_tags.rs`，区分索引、歌单记录和真实文件。
@@ -350,15 +354,17 @@ Bilibili CC 字幕移植依据 Android PR #575，参考提交 `43cf89ae2e331f80e
 
 1. 先读 `neri-model` 的 `sync/models.rs`、`sync/proto_models.rs`，`neri-library` 的 `sync/serializer.rs`、
    `sync/archive/`、`sync/merge/`、`sync/manager.rs`，以及 `commands/sync_cmd/`，记录对照的 Android 提交。
-2. 保持 ProtoBuf 字段号与 V4 记录类型；新字段需要缺省读取，旧字段号不能重新分配。
+2. 保持 ProtoBuf 字段号与 V4/V5 共用的记录类型；新字段需要缺省读取，旧字段号不能重新分配。
    保留三路合并、因果 token、删除记录和成员恢复语义。
-3. Bilibili 分 P 跳过规则按 `bvid + cid` 绑定，使用 `biliVideoSkipRules` 和 V4 类型 14；
+3. Bilibili 分 P 跳过规则按 `bvid + cid` 绑定，使用 `biliVideoSkipRules` 和记录类型 14；
    清空时保留 tombstone，避免旧端恢复规则。
 4. 迁移授权必须与当前后端、目标、凭据和远端内容匹配。GitHub 发布保留 HEAD 条件更新；
    WebDAV 同时维护有限排他集合租约和无锁兼容路径，保留适用的 ETag 条件写入、
    清单指纹检查、发布后回读及完整对象校验。旧单文件可在有租约或无租约时迁移；
    无租约迁移的每个对象和新清单均使用 `If-None-Match: *` 只创建不覆盖，
    发布前还会重读旧源并核对升级确认指纹。不要跳过这些并发与迁移保护。
+   V4 只读，写入代码 `sync/archive/v4.rs` 仅供测试生成旧归档；V5 里的旧歌词来源发布后不再改写，重新发布时逐字节沿用；
+   记录以补丁相对远端基线发布，两端对同一条记录的编码必须逐字节相同，否则没有改动的数据也会重新上传。
 5. 执行桌面写 → Android 读 → Android 写 → 桌面读，覆盖编辑、删除、恢复与冲突。
    固定夹具的编解码测试不能替代 provider 和双端运行验收。
 
@@ -374,7 +380,7 @@ Bilibili CC 字幕移植依据 Android PR #575，参考提交 `43cf89ae2e331f80e
 #### 8. 修改窗口、快捷键或系统集成
 
 1. 从 `src/main.ts`、`src/components/TitleBar.vue`、`src/modules/shortcuts/`、
-   `src/integrations/tray.ts` 及对应 Rust 命令 / `main.rs` 追踪生命周期。
+   `src/integrations/tray.ts` 及对应 Rust 命令 / `main.rs`、`app_lifecycle.rs` 追踪生命周期。
 2. 保留单实例、窗口状态、事件清理、IME 输入与全局快捷键边界；不要扩大不必要的 Tauri 权限。
 3. 在实际 WebView 环境检查主窗口、托盘弹窗、桌面歌词、媒体键和退出路径。
    涉及平台分支时，明确记录已验证平台与未验证平台。
@@ -407,6 +413,19 @@ Bilibili CC 字幕移植依据 Android PR #575，参考提交 `43cf89ae2e331f80e
 过渡与动态背景闪烁（上游 WebKit bug 327524 / 326841，修复未回合到 2.54.x），仍保留 GPU 加速。
 显式设置该变量（如 `=1`）或设置 `NERI_WEBKIT_KEEP_SKIA_COMPOSITOR=1` 可保留 Skia；实际版本与决定记录在 `linux-graphics` 日志中。
 
+Debian / Ubuntu 打包的 WebKitGTK（含 AppImage 内置的 Ubuntu 22.04 版）带有
+`disable-nvidia-dmabuf.patch`，在 NVIDIA 上不启用 DMA-BUF renderer。2.50 起这是唯一的加速合成路径，
+`webkit://gpu` 会显示 `Policy: never`，整页由 CPU 绘制，滚动与歌词页明显卡顿。兼容层因此默认设置
+`WEBKIT_FORCE_DMABUF_RENDERER=1`；未打补丁的 WebKit 不读取该变量。另外 nvidia-drm 不支持
+`drmWaitVBlank`，WebKit 会退回 60Hz 定时器，NVIDIA 驱动的显示器上 WebView 最高 60fps。
+
+「设置 → 动效设置 → 高刷新率」（`src-tauri/src/linux_high_refresh.rs`，默认关闭，重启生效）解除这个上限：
+驱动不支持时由可执行文件导出的 `drmWaitVBlank` 按 CRTC 刷新周期模拟 vblank，在页面加载前关闭 WebKit 的
+`PreferPageRenderingUpdatesNear60FPS`，并给 GTK3 帧时钟补上显示器的刷新间隔。开启时若未显式设置
+`WEBKIT_FORCE_VBLANK_TIMER`，会把它设为 `0`，兼容层不再强制定时 vblank。开关存为配置目录下的空文件
+`linux-high-refresh-rate`（如 `~/.config/moe.ouom.neriplayer.desktop/`），进不了界面时删掉它即可关闭；
+是否生效看 `webview` 日志里的 `PreferPageRenderingUpdatesNear60FPS disabled` 与 `emulating vblank`。
+
 已经显式设置的 NVIDIA / WebKit 环境变量优先，兼容层不覆盖它们。
 例如显式设置 `WEBKIT_DISABLE_DMABUF_RENDERER` 时，不再叠加强制 SHM。
 可按问题逐项对照以下开关，修改后以新进程验证：
@@ -421,6 +440,7 @@ Bilibili CC 字幕移植依据 Android PR #575，参考提交 `43cf89ae2e331f80e
 | `NERI_WEBKIT_DMABUF_NO_GBM=1` | 请求绕过 NVIDIA GBM 分配路径，默认不启用 |
 | `NERI_WEBKIT_FORCE_VBLANK_TIMER=1` | 请求使用定时 vblank，默认不启用 |
 | `NERI_WEBKIT_SOFTWARE_COMPOSITING=1` | 关闭加速合成，作为排障兜底，可能明显降低性能 |
+| `NERI_WEBKIT_NO_FORCE_DMABUF=1` | 不设置 `WEBKIT_FORCE_DMABUF_RENDERER`，打补丁的 WebKit 会在 NVIDIA 上退回 CPU 绘制，仅用于排障 |
 
 在 Linux shell 中仅对本次开发启动设置变量，例如：
 
@@ -430,6 +450,11 @@ NERI_WEBKIT_KEEP_DMABUF=1 pnpm tauri dev
 
 不需要为排障全局修改系统配置。记录驱动、桌面会话、WebKitGTK 版本、实际环境变量和
 `linux-graphics` 日志；这些兼容策略不能替代目标系统上的实际界面验证。
+
+`src-tauri/src/startup/webkit_watch.rs` 监听主窗口与桌面歌词窗口的 `web-process-terminated`：web 进程崩溃或超出内存上限时，
+按 `startup/webview_failure.rs` 与 Windows 共用的规则就地重新加载（每个窗口 10 分钟内最多 3 次），主窗口的页面没了时先暂停播放，
+重新加载后的界面与引擎状态一致；次数用完则等用户从托盘或启动器再次打开窗口时重新加载，不再留下无法恢复的空白窗口。
+处理结果记录在 `webview` 日志中。
 
 ---
 
@@ -523,7 +548,7 @@ node -p "typeof require('node:zlib').zstdDecompressSync"
 
 门禁规则与基线说明见 [tools/quality/README.md](tools/quality/README.md)，可维护性度量可用 `python3 -B tools/quality/maintainability.py --run` 复现。
 CI 和 Artifacts 对纯文档、许可证和模板变更设有路径忽略；没有运行记录不等于检查通过。
-GitHub prerelease 标记与项目仍处于预览阶段是不同概念。工作流检查包内容不替代安装后的原生验收。
+工作流检查包内容不替代安装后的原生验收。
 
 ---
 

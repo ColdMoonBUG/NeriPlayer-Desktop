@@ -335,13 +335,199 @@ pub(super) fn output_device_to_switch(
     (current != Some(target)).then(|| target.to_string())
 }
 
+/// 自己正占着的 ALSA PCM 轮询时打不开，不会出现在枚举结果里；它还在，补回去，免得当成已拔出而切走
+pub(super) fn keep_held_output(
+    mut available: Vec<String>,
+    current: Option<&str>,
+    held: impl FnOnce(&str) -> bool,
+) -> Vec<String> {
+    if let Some(name) = current {
+        if output_device_removed(Some(name), &available) && held(name) {
+            available.push(name.to_string());
+        }
+    }
+    available
+}
+
+/// 正在用的设备不在最新的枚举结果里，即已被拔出或断开
+pub(super) fn output_device_removed(current: Option<&str>, available: &[String]) -> bool {
+    current.is_some_and(|name| !available.iter().any(|item| item == name))
+}
+
+/// 走声音服务器的 ALSA PCM：真正的输出设备是服务器的默认 sink，PCM 本身不会随设备消失
+pub(super) fn routes_through_sound_server(pcm_name: &str) -> bool {
+    matches!(pcm_name, "default" | "pipewire" | "pulse")
+}
+
+/// 声音服务器的 PCM 在当前声道数与样本格式下接受的采样率范围
+///
+/// cpal 的 ALSA 默认配置只要范围里有 44.1 kHz 就选它，经 PipeWire 输出时每首 48 kHz 的歌都先被
+/// 应用转成 44.1k，再被 PipeWire 转回 48k（#111）。记下服务器接受的范围，开流时直接用音源的采样率，
+/// 重采样交给声音服务器自己的高质量重采样器，或者在采样率一致时完全不用
+#[cfg(target_os = "linux")]
+pub(super) fn sound_server_rates(
+    device: &cpal::Device,
+    name: &str,
+    config: &StreamConfig,
+    sample_format: SampleFormat,
+) -> Vec<(u32, u32)> {
+    if !routes_through_sound_server(name) {
+        return Vec::new();
+    }
+    match device.supported_output_configs() {
+        Ok(configs) => configs
+            .filter(|supported| {
+                supported.channels() == config.channels
+                    && supported.sample_format() == sample_format
+            })
+            .map(|supported| (supported.min_sample_rate().0, supported.max_sample_rate().0))
+            .collect(),
+        Err(error) => {
+            log::warn!(
+                target: "cpal-output",
+                "could not list the sample rates of {name}, resampling to the default rate: {error}"
+            );
+            Vec::new()
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn sound_server_rates(
+    _device: &cpal::Device,
+    _name: &str,
+    _config: &StreamConfig,
+    _sample_format: SampleFormat,
+) -> Vec<(u32, u32)> {
+    Vec::new()
+}
+
+/// 共享输出的会话采样率：声音服务器接受音源的采样率就直接用，否则用设备默认采样率
+pub(super) fn shared_output_rate(
+    server_rates: &[(u32, u32)],
+    source_rate: u32,
+    default_rate: u32,
+) -> u32 {
+    let accepted = source_rate > 0
+        && server_rates
+            .iter()
+            .any(|&(min, max)| (min..=max).contains(&source_rate));
+    if accepted {
+        source_rate
+    } else {
+        default_rate
+    }
+}
+
+/// sink 移除的观察要对应到当时那次播放：新的播放请求已取代它时不暂停新曲目；
+/// 只对经由服务器输出的 PCM 生效，没档案时用的是默认 PCM
+pub(super) fn sound_server_sink_removal_applies(
+    removed: bool,
+    observed_playback_generation: u64,
+    session_playback_generation: Option<u64>,
+    profile_name: Option<&str>,
+) -> bool {
+    removed
+        && session_playback_generation == Some(observed_playback_generation)
+        && profile_name.is_none_or(routes_through_sound_server)
+}
+
+/// 跟踪声音服务器（PipeWire / PulseAudio）的默认 sink
+///
+/// 蓝牙耳机断开时服务器移除它的 sink、把流改路由到剩下的 sink，ALSA 枚举和 cpal
+/// 流错误都看不出来。只在播放中查询默认 sink（一次轻量 `pactl`），默认 sink 变了
+/// 才列一次 sink，判断原来那个是不是已经没了。
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+pub(super) struct SoundServerSinkWatch {
+    last_default: Option<String>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl SoundServerSinkWatch {
+    pub(super) fn reset(&mut self) {
+        self.last_default = None;
+    }
+
+    /// 返回 true 表示播放中在用的默认 sink 已从服务器消失。
+    /// 空闲时清掉基线，免得恢复播放时把暂停期间的变化当成刚刚拔出
+    pub(super) fn observe(
+        &mut self,
+        active: bool,
+        current_default: impl FnOnce() -> Option<String>,
+        sink_names: impl FnOnce() -> Option<Vec<String>>,
+    ) -> bool {
+        if !active {
+            self.reset();
+            return false;
+        }
+        let Some(current) = current_default() else {
+            return false;
+        };
+        let Some(previous) = self
+            .last_default
+            .as_ref()
+            .filter(|previous| **previous != current)
+        else {
+            self.last_default = Some(current);
+            return false;
+        };
+        // 列不出 sink 时保留原基线，下一轮重新核实，不能就此丢掉这次移除
+        let Some(names) = sink_names() else {
+            return false;
+        };
+        // 默认 sink 变了但原来那个还在：插入了新设备或手动切换，照常播放
+        let removed = !names.contains(previous);
+        self.last_default = Some(current);
+        removed
+    }
+}
+
 /// Snapshot for the device watcher: ALSA device names plus the ALSA default.
 ///
 /// Deliberately not `list_audio_output_devices()`: that one may list sound server
 /// sinks through `pactl`, which must not be spawned on every poll. The engine also
 /// matches its preferred ALSA device against these names, so sinks do not belong here.
+///
+/// Linux 上不走 cpal 枚举：cpal 0.15 每列一次设备，就把每个 PCM 按播放、录音各打开一次。
+/// 经 PipeWire / PulseAudio 输出的 PCM 每打开一次都要连一次声音服务器，起一个数据线程并向 rtkit
+/// 申请实时优先级。播放时每 2 秒一轮，几十秒就用完用户的 rtkit 配额（默认 20 秒 25 次），
+/// 渲染线程和其他程序的申请随之被拒。声音服务器在运行时这些 PCM 一直能用，真正的设备移除由
+/// `SoundServerSinkWatch` 判断，所以只确认服务器还在；其他 PCM 只按播放方向打开一次
+#[cfg(target_os = "linux")]
 fn poll_alsa_output_devices() -> AppResult<(Vec<String>, Option<String>)> {
     crate::quiet::silence_library_diagnostics();
+    let hints = alsa_pcm_hints();
+    if hints.is_empty() {
+        return poll_cpal_output_devices();
+    }
+    let servers = RunningSoundServers::detect();
+    let mut available: Vec<String> = Vec::new();
+    for (name, description) in hints {
+        if name == "null" || available.contains(&name) {
+            continue;
+        }
+        let reachable = match sound_server_behind(&name, description.as_deref()) {
+            Some(server) if servers.is_running(server) => true,
+            _ => playback_pcm_opens(&name),
+        };
+        if reachable {
+            available.push(name);
+        }
+    }
+    let default = cpal::default_host()
+        .default_output_device()
+        .and_then(|device| device.name().ok());
+    Ok((available, default))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn poll_alsa_output_devices() -> AppResult<(Vec<String>, Option<String>)> {
+    crate::quiet::silence_library_diagnostics();
+    poll_cpal_output_devices()
+}
+
+fn poll_cpal_output_devices() -> AppResult<(Vec<String>, Option<String>)> {
     let host = cpal::default_host();
     let default = host
         .default_output_device()
@@ -353,12 +539,157 @@ fn poll_alsa_output_devices() -> AppResult<(Vec<String>, Option<String>)> {
     Ok((available, default))
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SoundServer {
+    PipeWire,
+    PulseAudio,
+}
+
+#[cfg(target_os = "linux")]
+/// 这个 PCM 背后的声音服务器。`default` 看 alsa-lib 的描述：pipewire-alsa、pulseaudio-alsa
+/// 改写默认设备时会写上 “currently PipeWire Media Server / PulseAudio Sound Server”
+pub(super) fn sound_server_behind(name: &str, description: Option<&str>) -> Option<SoundServer> {
+    match name {
+        "pipewire" => Some(SoundServer::PipeWire),
+        "pulse" => Some(SoundServer::PulseAudio),
+        "default" => {
+            let description = description?;
+            if description.contains("PipeWire") {
+                Some(SoundServer::PipeWire)
+            } else if description.contains("PulseAudio") {
+                Some(SoundServer::PulseAudio)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+/// 看套接字判断声音服务器是否在运行，不建立连接。socket 激活时套接字一直在，连上就会拉起服务
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct RunningSoundServers {
+    pub(super) pipewire: bool,
+    pub(super) pulse: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl RunningSoundServers {
+    fn detect() -> Self {
+        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from);
+        let pipewire_remote = std::env::var("PIPEWIRE_REMOTE").ok();
+        let pulse_server = std::env::var("PULSE_SERVER").ok();
+        Self::from_environment(
+            runtime_dir.as_deref(),
+            pipewire_remote.as_deref(),
+            pulse_server.as_deref(),
+        )
+    }
+
+    pub(super) fn from_environment(
+        runtime_dir: Option<&std::path::Path>,
+        pipewire_remote: Option<&str>,
+        pulse_server: Option<&str>,
+    ) -> Self {
+        let remote = pipewire_remote
+            .map(str::trim)
+            .filter(|remote| !remote.is_empty())
+            .unwrap_or("pipewire-0");
+        let pipewire = if remote.starts_with('/') {
+            std::path::Path::new(remote).exists()
+        } else {
+            runtime_dir.is_some_and(|dir| dir.join(remote).exists())
+        };
+        // PULSE_SERVER 可能指向远程服务器，无法本地核实，按设置了就算在运行
+        let pulse = pulse_server.is_some_and(|server| !server.trim().is_empty())
+            || runtime_dir.is_some_and(|dir| dir.join("pulse").join("native").exists());
+        Self { pipewire, pulse }
+    }
+
+    pub(super) fn is_running(self, server: SoundServer) -> bool {
+        match server {
+            SoundServer::PipeWire => self.pipewire,
+            SoundServer::PulseAudio => self.pulse,
+        }
+    }
+}
+
+/// 这个 PCM 是否经由正在运行的声音服务器输出：名字或 alsa-lib 描述指向 PipeWire / PulseAudio，
+/// 且对应的服务器套接字在
+#[cfg(target_os = "linux")]
+pub(super) fn served_by_running_sound_server(name: &str) -> bool {
+    if !routes_through_sound_server(name) {
+        return false;
+    }
+    let description = alsa_pcm_hints()
+        .into_iter()
+        .find(|(hint, _)| hint == name)
+        .and_then(|(_, description)| description);
+    sound_server_behind(name, description.as_deref())
+        .is_some_and(|server| RunningSoundServers::detect().is_running(server))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn served_by_running_sound_server(_name: &str) -> bool {
+    false
+}
+
+/// 只按播放方向打开一次并读一次硬件参数，对应 cpal 判断“能输出”的条件
+#[cfg(target_os = "linux")]
+fn playback_pcm_opens(name: &str) -> bool {
+    probe_playback_pcm(name).is_ok()
+}
+
+/// 失败时返回 errno
+#[cfg(target_os = "linux")]
+fn probe_playback_pcm(name: &str) -> Result<(), i32> {
+    alsa::pcm::PCM::new(name, alsa::Direction::Playback, true)
+        .and_then(|pcm| alsa::pcm::HwParams::any(&pcm).map(|_| ()))
+        .map_err(|error| error.errno())
+}
+
+/// PCM 在，但已被占用。没有 dmix 的设备同一时间只能打开一次，自己正在用时就是这个结果
+#[cfg(target_os = "linux")]
+pub(super) fn playback_pcm_busy(name: &str) -> bool {
+    probe_playback_pcm(name) == Err(libc::EBUSY)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn playback_pcm_busy(_name: &str) -> bool {
+    false
+}
+
+/// 直连的 ALSA 设备已经没了
+///
+/// cpal 把 ALSA 流的各种错误都报成笼统的后端错误，分不出是拔出还是暂时故障，
+/// 所以流出错时再打开一次看看。经声音服务器的设备由 `SoundServerSinkWatch` 判断
+#[cfg(target_os = "linux")]
+pub(super) fn direct_output_missing(profile: Option<&OutputDeviceProfile>) -> bool {
+    profile.is_some_and(|profile| {
+        !profile.via_sound_server
+            && probe_playback_pcm(&profile.name).is_err_and(pcm_error_means_missing)
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn direct_output_missing(_profile: Option<&OutputDeviceProfile>) -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn pcm_error_means_missing(errno: i32) -> bool {
+    matches!(errno, libc::ENODEV | libc::ENOENT | libc::ENXIO)
+}
+
 /// 在独立线程里定期枚举输出设备，把结果交给控制线程
 ///
 /// Windows 上一次枚举要 250–300 ms。放在控制线程里时，这段时间到达的
 /// 播放、seek、暂停命令都得排队等它。控制线程断开后，监视线程随之退出
 pub(super) fn spawn_output_device_watch(
     commands: mpsc::Sender<AudioCmd>,
+    playback_generation: Arc<AtomicU64>,
 ) -> Option<mpsc::Sender<bool>> {
     let (activity_tx, activity_rx) = mpsc::channel();
     let spawned = thread::Builder::new()
@@ -366,7 +697,25 @@ pub(super) fn spawn_output_device_watch(
         .spawn(move || {
             let mut last_error: Option<String> = None;
             let mut active = false;
-            while wait_for_output_device_poll(&activity_rx, &mut active) {
+            let mut went_inactive = false;
+            #[cfg(target_os = "linux")]
+            let mut sink_watch = SoundServerSinkWatch::default();
+            while wait_for_output_device_poll(&activity_rx, &mut active, &mut went_inactive) {
+                // 先于 pactl 查询读取：查询期间发起的新播放请求算作更新，观察结果不作用于它
+                let observed_playback_generation = playback_generation.load(Ordering::Acquire);
+                // 暂停过（哪怕很快又恢复）就丢掉基线，暂停期间拔掉的设备不算恢复后刚拔出
+                #[cfg(target_os = "linux")]
+                if std::mem::take(&mut went_inactive) {
+                    sink_watch.reset();
+                }
+                #[cfg(target_os = "linux")]
+                let sound_server_sink_removed = sink_watch.observe(
+                    active,
+                    crate::system_sinks::default_sink,
+                    crate::system_sinks::sink_names,
+                );
+                #[cfg(not(target_os = "linux"))]
+                let sound_server_sink_removed = false;
                 let (available, default) = match poll_alsa_output_devices() {
                     Ok(snapshot) => {
                         if last_error.take().is_some() {
@@ -384,7 +733,12 @@ pub(super) fn spawn_output_device_watch(
                     }
                 };
                 if commands
-                    .send(AudioCmd::OutputDevicesListed { available, default })
+                    .send(AudioCmd::OutputDevicesListed {
+                        available,
+                        default,
+                        sound_server_sink_removed,
+                        observed_playback_generation,
+                    })
                     .is_err()
                 {
                     break;
@@ -400,9 +754,11 @@ pub(super) fn spawn_output_device_watch(
     }
 }
 
+/// `went_inactive` 记下等待期间是否收到过“停止播放”，暂停后很快恢复时不会单独轮询一次
 pub(super) fn wait_for_output_device_poll(
     receiver: &mpsc::Receiver<bool>,
     active: &mut bool,
+    went_inactive: &mut bool,
 ) -> bool {
     loop {
         let interval = if *active {
@@ -412,6 +768,7 @@ pub(super) fn wait_for_output_device_poll(
         };
         match receiver.recv_timeout(interval) {
             Ok(next_active) => {
+                *went_inactive |= !next_active;
                 let started_playing = next_active && !*active;
                 *active = next_active;
                 // 状态变化直接唤醒，不需要另设空闲 tick；恢复播放时立即检查设备

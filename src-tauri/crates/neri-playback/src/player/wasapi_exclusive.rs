@@ -3,12 +3,14 @@
 //! 所有 COM 对象都在专用渲染线程里创建和使用，避免跨线程传递非 Send 的接口；
 //! 外部只通过命令通道控制播放/暂停/停止，初始化结果经同步通道回报。
 //! 采用事件驱动：设备每消耗完一个周期就触发事件，线程整块填满一个周期的缓冲。
+//! 打开分两步：先协商格式和采样率（[`PendingExclusiveStream::open`]），调用方按协商出的
+//! 采样率建好会话状态，再把渲染回调交给渲染线程（[`PendingExclusiveStream::attach`]）。
 
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::core::PCSTR;
 use windows::Win32::Devices::Properties::DEVPKEY_Device_FriendlyName;
@@ -29,8 +31,10 @@ use windows::Win32::System::Threading::{CreateEventA, WaitForSingleObject};
 use windows::Win32::System::Variant::VT_LPWSTR;
 
 use super::exclusive_format::{
-    channel_mask, frames_to_hns, ExclusiveFormat, ExclusiveSampleKind, EXCLUSIVE_FORMAT_CANDIDATES,
+    channel_mask, frames_to_hns, ExclusiveFormat, ExclusiveSampleKind, ExclusiveWakeStats,
+    EXCLUSIVE_FORMAT_CANDIDATES,
 };
+use super::render_priority::RenderPriority;
 
 /// 渲染回调拿到的设备缓冲，按协商出的样本类型区分
 pub enum ExclusiveBuffer<'a> {
@@ -39,7 +43,12 @@ pub enum ExclusiveBuffer<'a> {
     I16(&'a mut [i16]),
 }
 
+type RenderCallback = Box<dyn FnMut(ExclusiveBuffer<'_>) + Send>;
+type ErrorCallback = Box<dyn FnMut(ExclusiveStreamError) + Send>;
+
 enum Command {
+    /// 交来渲染回调：协商出采样率之后会话状态才建得出来，所以不能在 open 时给
+    Attach(RenderCallback, ErrorCallback),
     Play,
     Pause,
     Stop,
@@ -49,48 +58,45 @@ enum Command {
 const EVENT_WAIT_MS: u32 = 200;
 const INIT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// 已独占设备、协商好格式，但还没交来渲染回调的流；丢弃即归还设备
+pub struct PendingExclusiveStream {
+    commands: mpsc::Sender<Command>,
+    worker: Option<JoinHandle<()>>,
+    pub sample_rate: u32,
+    pub format: ExclusiveFormat,
+}
+
 pub struct ExclusiveStream {
     commands: mpsc::Sender<Command>,
     worker: Option<JoinHandle<()>>,
-    pub format: ExclusiveFormat,
-    pub buffer_frames: u32,
 }
 
-impl ExclusiveStream {
-    /// endpoint 为 None 时用系统默认输出；名字与 cpal 的设备名（友好名称）一致
-    pub fn open<R, E>(
+pub struct ExclusiveStreamError {
+    pub message: String,
+    /// 端点失效（设备被拔出或禁用）
+    pub device_removed: bool,
+}
+
+impl PendingExclusiveStream {
+    /// 按 sample_rates 的顺序协商，用第一个设备接受的采样率；endpoint 为 None 时用
+    /// 系统默认输出，名字与 cpal 的设备名（友好名称）一致
+    pub fn open(
         endpoint: Option<String>,
-        sample_rate: u32,
+        sample_rates: Vec<u32>,
         channels: u16,
-        render: R,
-        on_error: E,
-    ) -> Result<Self, String>
-    where
-        R: FnMut(ExclusiveBuffer<'_>) + Send + 'static,
-        E: FnMut(String) + Send + 'static,
-    {
+    ) -> Result<Self, String> {
         let (commands, command_rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let worker = std::thread::Builder::new()
             .name("wasapi-exclusive".into())
-            .spawn(move || {
-                run(
-                    endpoint,
-                    sample_rate,
-                    channels,
-                    render,
-                    on_error,
-                    command_rx,
-                    ready_tx,
-                )
-            })
+            .spawn(move || run(endpoint, sample_rates, channels, command_rx, ready_tx))
             .map_err(|error| format!("Could not start exclusive output thread: {error}"))?;
         match ready_rx.recv_timeout(INIT_TIMEOUT) {
-            Ok(Ok((format, buffer_frames))) => Ok(Self {
+            Ok(Ok((sample_rate, format))) => Ok(Self {
                 commands,
                 worker: Some(worker),
+                sample_rate,
                 format,
-                buffer_frames,
             }),
             Ok(Err(error)) => {
                 let _ = worker.join();
@@ -104,6 +110,31 @@ impl ExclusiveStream {
         }
     }
 
+    pub fn attach<R, E>(mut self, render: R, on_error: E) -> Result<ExclusiveStream, String>
+    where
+        R: FnMut(ExclusiveBuffer<'_>) + Send + 'static,
+        E: FnMut(ExclusiveStreamError) + Send + 'static,
+    {
+        // 线程句柄转给 ExclusiveStream，本对象 drop 时不再发 Stop
+        let stream = ExclusiveStream {
+            commands: self.commands.clone(),
+            worker: self.worker.take(),
+        };
+        stream
+            .commands
+            .send(Command::Attach(Box::new(render), Box::new(on_error)))
+            .map_err(|_| "Exclusive audio output thread has stopped".to_string())?;
+        Ok(stream)
+    }
+}
+
+impl Drop for PendingExclusiveStream {
+    fn drop(&mut self) {
+        shutdown(&self.commands, &mut self.worker);
+    }
+}
+
+impl ExclusiveStream {
     pub fn play(&self) -> Result<(), String> {
         self.commands
             .send(Command::Play)
@@ -119,10 +150,14 @@ impl ExclusiveStream {
 
 impl Drop for ExclusiveStream {
     fn drop(&mut self) {
-        let _ = self.commands.send(Command::Stop);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        shutdown(&self.commands, &mut self.worker);
+    }
+}
+
+fn shutdown(commands: &mpsc::Sender<Command>, worker: &mut Option<JoinHandle<()>>) {
+    if let Some(worker) = worker.take() {
+        let _ = commands.send(Command::Stop);
+        let _ = worker.join();
     }
 }
 
@@ -149,28 +184,23 @@ struct Opened {
     render_client: IAudioRenderClient,
     event: EventHandle,
     format: ExclusiveFormat,
+    sample_rate: u32,
     buffer_frames: u32,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run<R, E>(
+fn run(
     endpoint: Option<String>,
-    sample_rate: u32,
+    sample_rates: Vec<u32>,
     channels: u16,
-    mut render: R,
-    mut on_error: E,
     commands: mpsc::Receiver<Command>,
-    ready: mpsc::SyncSender<Result<(ExclusiveFormat, u32), String>>,
-) where
-    R: FnMut(ExclusiveBuffer<'_>),
-    E: FnMut(String),
-{
+    ready: mpsc::SyncSender<Result<(u32, ExclusiveFormat), String>>,
+) {
     if let Err(error) = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok() {
         let _ = ready.send(Err(format!("CoInitializeEx failed: {error}")));
         return;
     }
     let _com = ComGuard;
-    let opened = match unsafe { open_client(endpoint.as_deref(), sample_rate, channels) } {
+    let opened = match unsafe { open_client(endpoint.as_deref(), &sample_rates, channels) } {
         Ok(opened) => opened,
         Err(error) => {
             let _ = ready.send(Err(error));
@@ -182,24 +212,31 @@ fn run<R, E>(
         let _ = ready.send(Err(error));
         return;
     }
-    if ready
-        .send(Ok((opened.format, opened.buffer_frames)))
-        .is_err()
-    {
+    let priority = RenderPriority::raise("exclusive");
+    if ready.send(Ok((opened.sample_rate, opened.format))).is_err() {
         return;
     }
     log::info!(
         target: "cpal-output",
-        "exclusive output ready: {} Hz, {} ch, {:?} {}/{} bit, buffer={} frames",
-        sample_rate,
+        "exclusive output ready: {} Hz, {} ch, {:?} {}/{} bit, buffer={} frames, priority={}",
+        opened.sample_rate,
         channels,
         opened.format.kind,
         opened.format.valid_bits,
         opened.format.container_bits,
-        opened.buffer_frames
+        opened.buffer_frames,
+        priority.label()
     );
+    // 调用方按协商出的采样率建好会话后才交来回调；在此之前被丢弃就直接归还设备
+    let (mut render, mut on_error) = match commands.recv() {
+        Ok(Command::Attach(render, on_error)) => (render, on_error),
+        _ => return,
+    };
 
     let samples = opened.buffer_frames as usize * usize::from(channels);
+    let period_us = (frames_to_hns(opened.buffer_frames, opened.sample_rate) / 10).max(1) as u64;
+    let mut wake_stats = ExclusiveWakeStats::default();
+    let mut last_wake: Option<Instant> = None;
     let mut running = false;
     loop {
         let command = if running {
@@ -214,14 +251,20 @@ fn run<R, E>(
         match command {
             Some(Command::Play) if !running => {
                 if let Err(error) = unsafe { opened.client.Start() } {
-                    on_error(format!("exclusive Start failed: {error}"));
+                    on_error(ExclusiveStreamError {
+                        message: format!("exclusive Start failed: {error}"),
+                        device_removed: error.code() == AUDCLNT_E_DEVICE_INVALIDATED,
+                    });
                     break;
                 }
                 running = true;
+                // 暂停期间没有事件，恢复后的第一次唤醒不和暂停前比
+                last_wake = None;
             }
             Some(Command::Pause) if running => {
                 let _ = unsafe { opened.client.Stop() };
                 running = false;
+                log_wake_stats("paused", &mut wake_stats, period_us);
                 continue;
             }
             Some(Command::Stop) => break,
@@ -232,6 +275,11 @@ fn run<R, E>(
         }
         if unsafe { WaitForSingleObject(opened.event.0, EVENT_WAIT_MS) } != WAIT_OBJECT_0 {
             continue;
+        }
+        let now = Instant::now();
+        if let Some(previous) = last_wake.replace(now) {
+            let gap_us = now.duration_since(previous).as_micros();
+            wake_stats.observe(u64::try_from(gap_us).unwrap_or(u64::MAX), period_us);
         }
         let buffer = match unsafe { opened.render_client.GetBuffer(opened.buffer_frames) } {
             Ok(buffer) => buffer,
@@ -261,18 +309,39 @@ fn run<R, E>(
         }
     }
     let _ = unsafe { opened.client.Stop() };
+    log_wake_stats("stopped", &mut wake_stats, period_us);
 }
 
-fn report_stream_error<E: FnMut(String)>(
+fn log_wake_stats(reason: &str, stats: &mut ExclusiveWakeStats, period_us: u64) {
+    let stats = std::mem::take(stats);
+    if stats.wakeups == 0 {
+        return;
+    }
+    log::info!(
+        target: "cpal-output",
+        "exclusive render {reason}: wakeups={}, late_wakeups={}, max_gap_us={}, period_us={}",
+        stats.wakeups,
+        stats.late_wakeups,
+        stats.max_gap_us,
+        period_us
+    );
+}
+
+fn report_stream_error<E: FnMut(ExclusiveStreamError)>(
     on_error: &mut E,
     step: &str,
     error: &windows::core::Error,
 ) {
-    if error.code() == AUDCLNT_E_DEVICE_INVALIDATED {
-        on_error(format!("exclusive output device invalidated during {step}"));
+    let device_removed = error.code() == AUDCLNT_E_DEVICE_INVALIDATED;
+    let message = if device_removed {
+        format!("exclusive output device invalidated during {step}")
     } else {
-        on_error(format!("exclusive {step} failed: {error}"));
-    }
+        format!("exclusive {step} failed: {error}")
+    };
+    on_error(ExclusiveStreamError {
+        message,
+        device_removed,
+    });
 }
 
 unsafe fn prefill_silence(opened: &Opened) -> Result<(), String> {
@@ -288,14 +357,37 @@ unsafe fn prefill_silence(opened: &Opened) -> Result<(), String> {
 
 unsafe fn open_client(
     endpoint: Option<&str>,
-    sample_rate: u32,
+    sample_rates: &[u32],
     channels: u16,
 ) -> Result<Opened, String> {
     let device = find_device(endpoint)?;
     let mut last_error = String::from("No exclusive format accepted by the device");
+    for (index, &sample_rate) in sample_rates.iter().enumerate() {
+        match open_at_rate(&device, sample_rate, channels) {
+            Ok(opened) => return Ok(opened),
+            Err(error) => {
+                if let Some(next) = sample_rates.get(index + 1) {
+                    log::info!(
+                        target: "cpal-output",
+                        "exclusive output rejected {sample_rate} Hz ({error}), trying {next} Hz"
+                    );
+                }
+                last_error = error;
+            }
+        }
+    }
+    Err(last_error)
+}
+
+unsafe fn open_at_rate(
+    device: &IMMDevice,
+    sample_rate: u32,
+    channels: u16,
+) -> Result<Opened, String> {
+    let mut last_error = format!("No exclusive format accepted at {sample_rate} Hz");
     for format in EXCLUSIVE_FORMAT_CANDIDATES {
         let wave = wave_format(format, sample_rate, channels);
-        let probe = activate(&device)?;
+        let probe = activate(device)?;
         let supported = probe.IsFormatSupported(
             AUDCLNT_SHAREMODE_EXCLUSIVE,
             &wave.Format as *const WAVEFORMATEX,
@@ -310,7 +402,7 @@ unsafe fn open_client(
             );
             continue;
         }
-        match initialize(&device, probe, &wave, format, sample_rate) {
+        match initialize(device, probe, &wave, format, sample_rate) {
             Ok(opened) => return Ok(opened),
             Err(error) => last_error = error,
         }
@@ -366,6 +458,7 @@ unsafe fn initialize(
         render_client,
         event,
         format,
+        sample_rate,
         buffer_frames,
     })
 }

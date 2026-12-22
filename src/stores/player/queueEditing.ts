@@ -3,8 +3,10 @@ import { invoke } from '@tauri-apps/api/core'
 import { useListenTogetherStore } from '@/stores/listenTogether'
 import { resolvePlaybackQueueStartIndex } from '@/modules/playback/playbackQueue'
 import { buildQueueDisplayOrder } from '@/modules/playback/queueDisplayOrder'
+import type { LocalPlaylistSourceSnapshot } from '@/modules/playback/playerState'
 import { createLogger } from '@/utils/logger'
 import type { RepeatMode, TrackInfo } from '@/types/track'
+import { publishMediaMetadata } from './mediaMetadata'
 import { tracePlaybackUi } from './trace'
 import type { PlaybackCommandSource, PlaybackControl, PlayerCoreState, PlayFunction } from './types'
 
@@ -74,7 +76,7 @@ export interface QueueEditingContext extends PlayerCoreState {
 /** 队列编辑、播放模式与队列展示顺序 */
 export function createQueueEditing(ctx: QueueEditingContext) {
   const {
-    queue, queueIndex, currentTrack, queueSelectionNeedsPlayback, repeatMode, shuffleEnabled,
+    queue, queueEpoch, queueIndex, currentTrack, queueSelectionNeedsPlayback, nextQueueOffset, repeatMode, shuffleEnabled,
     shuffleBag, shuffleHistory, shuffleFuture, play, pause, savePlayerState, maybePrefetchNext,
     blockedByListenTogether, blocksLocalSongInRoom, rebuildShuffleBag, shiftShuffleIndicesForRemove, toggleShuffle,
   } = ctx
@@ -112,17 +114,10 @@ export function createQueueEditing(ctx: QueueEditingContext) {
         }
       }
       queueSelectionNeedsPlayback.value = false
+      nextQueueOffset.value = 1
       currentTrack.value = track
       queueIndex.value = nextQueueIndex
-      // 推送元数据到后端镜像, 供系统媒体会话(SMTC/MPRIS)展示标题/歌手/封面/时长（PB-01）
-      void invoke('update_media_metadata', {
-        id: track.id,
-        title: track.title,
-        artist: track.artist,
-        album: track.album || '',
-        coverUrl: track.coverUrl || null,
-        durationMs: track.durationMs || 0,
-      }).catch(() => {})
+      publishMediaMetadata(track)
       trackCommitted = true
     }
 
@@ -240,13 +235,30 @@ export function createQueueEditing(ctx: QueueEditingContext) {
     return localPlaylistSource?.members.has(localPlaylistMemberKey(track)) ? localPlaylistSource.id : null
   }
 
-  /** @param localPlaylistId 从本地歌单开始播放时传入，用于歌单播放统计 */
+  /** 轻量模式释放页面时带走来源歌单，重建后歌单播放次数照常计入 */
+  const localPlaylistSourceAccess = {
+    snapshot: (): LocalPlaylistSourceSnapshot | null =>
+      localPlaylistSource && { id: localPlaylistSource.id, members: [...localPlaylistSource.members] },
+    restore: (saved: LocalPlaylistSourceSnapshot | null) => {
+      localPlaylistSource = saved && { id: saved.id, members: new Set(saved.members) }
+    },
+  }
+
+  /** 一起听里不能控制播放、不能放本地文件时先拦下并提示，队列原样保留；等换完队列再拦，队列就和房间对不上了 */
+  function rejectsQueueStart(track: TrackInfo): boolean {
+    return blockedByListenTogether('local') || blocksLocalSongInRoom(track, 'local')
+  }
+
+  /**
+   * @param localPlaylistId 从本地歌单开始播放时传入，用于歌单播放统计
+   * @returns 有没有换成这批歌；false 表示队列没动
+   */
   function playAll(
     tracks: TrackInfo[],
     requestedTrackId?: string,
     requestedPlaylistKey?: string,
     localPlaylistId?: string,
-  ) {
+  ): boolean {
     const startIndex = resolvePlaybackQueueStartIndex(
       tracks,
       requestedTrackId,
@@ -258,14 +270,16 @@ export function createQueueEditing(ctx: QueueEditingContext) {
         undefined,
         `tracks=${tracks.length}, requestedId=${requestedTrackId || '-'}, requestedKey=${requestedPlaylistKey || '-'}`,
       )
-      return
+      return false
     }
+    if (rejectsQueueStart(tracks[startIndex])) return false
     tracePlaybackUi(
       'queue_start_resolved',
       tracks[startIndex],
       `index=${startIndex}, tracks=${tracks.length}, requestedId=${requestedTrackId || '-'}`,
     )
     queue.value = [...tracks]
+    queueEpoch.value++
     queueIndex.value = startIndex
     shuffleHistory.value = []
     shuffleFuture.value = []
@@ -278,18 +292,21 @@ export function createQueueEditing(ctx: QueueEditingContext) {
       shuffleBag.value = []
     }
     void play(queue.value[startIndex], 'local', 0, false, true, startIndex, true)
+    return true
   }
 
-  // 洗牌后替换队列并播放
-  function shufflePlay(tracks: TrackInfo[], localPlaylistId?: string) {
-    if (tracks.length === 0) return
-    setLocalPlaylistSource(tracks, localPlaylistId)
+  /** 洗牌后替换队列并播放；返回值同 playAll */
+  function shufflePlay(tracks: TrackInfo[], localPlaylistId?: string): boolean {
+    if (tracks.length === 0) return false
     const shuffled = [...tracks]
     for (let i = shuffled.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1));
       [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]]
     }
+    if (rejectsQueueStart(shuffled[0])) return false
+    setLocalPlaylistSource(tracks, localPlaylistId)
     queue.value = shuffled
+    queueEpoch.value++
     queueIndex.value = 0
     shuffleHistory.value = []
     shuffleFuture.value = []
@@ -299,6 +316,7 @@ export function createQueueEditing(ctx: QueueEditingContext) {
       shuffleBag.value = []
     }
     void play(shuffled[0], 'local', 0, false, true, 0, true)
+    return true
   }
 
   async function playQueueItem(index: number, commandSource: PlaybackCommandSource = 'local') {
@@ -361,6 +379,7 @@ export function createQueueEditing(ctx: QueueEditingContext) {
     if (queue.value.length === 0) {
       queueIndex.value = -1
       queueSelectionNeedsPlayback.value = false
+      nextQueueOffset.value = 1
       currentTrack.value = null
       shuffleBag.value = []
       shuffleHistory.value = []
@@ -372,7 +391,8 @@ export function createQueueEditing(ctx: QueueEditingContext) {
     if (index < queueIndex.value) {
       queueIndex.value--
     } else if (wasCurrentTrack) {
-      // 被删除的是当前曲目，索引保持（指向下一首），但不超界
+      // 被删除的是当前曲目，索引保持（指向下一首），但不超界；删的是队尾时选中的是前一首，它已经播过
+      nextQueueOffset.value = index < queue.value.length ? 0 : 1
       queueIndex.value = Math.min(queueIndex.value, queue.value.length - 1)
       // 这里只更新选中项，尚未加载替代歌曲，不能提前消费它的待播记录
       queueSelectionNeedsPlayback.value = true
@@ -384,8 +404,10 @@ export function createQueueEditing(ctx: QueueEditingContext) {
   // 清空队列
   function clearQueue() {
     queue.value = []
+    queueEpoch.value++
     queueIndex.value = -1
     queueSelectionNeedsPlayback.value = false
+    nextQueueOffset.value = 1
     shuffleBag.value = []
     shuffleHistory.value = []
     shuffleFuture.value = []
@@ -395,7 +417,7 @@ export function createQueueEditing(ctx: QueueEditingContext) {
   return {
     queueDisplayIndices, queueDisplayCurrentIndex, createTrackCommit,
     toggleRepeatMode, playMode, cyclePlayMode, applyListenTogetherPlaybackMode, localPlaylistIdFor,
-    playAll, shufflePlay, playQueueItem, addToQueueEnd, moveQueueItem, removeFromQueue, clearQueue,
+    localPlaylistSourceAccess, playAll, shufflePlay, playQueueItem, addToQueueEnd, moveQueueItem, removeFromQueue, clearQueue,
   }
 }
 

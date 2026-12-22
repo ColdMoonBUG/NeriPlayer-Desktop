@@ -1,9 +1,15 @@
 pub mod approval;
 mod cache;
 mod compact;
+#[cfg(test)]
+pub(super) mod v4;
+mod v5;
 mod wire;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+pub use v5::RemoteArchive;
+pub(super) use wire::encode_section_record;
+
+use std::collections::{hash_map::Entry, BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::io::{Read, Write};
 
@@ -12,16 +18,31 @@ use prost::Message;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::models::SyncData;
-use neri_common::error::AppResult;
-use wire::invalid;
+use super::models::{SyncData, SyncSong};
+use neri_common::error::{AppError, AppResult};
+use wire::{invalid, ObjectBudget};
 
 pub const MANIFEST_FILE: &str = "neriplayer-sync-v3.manifest";
 pub const MAX_OBJECT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_METADATA_BYTES: usize = 32 * 1024 * 1024;
 const MAX_RECORDS: u64 = 131_072;
 const MAX_PARALLEL_DOWNLOADS: usize = 4;
+const RECORD_FRAME_BYTES: usize = 5;
+/// 归档里的歌词全部展开后的总量。每段正文只存一次，还原后每处引用各有一份全文，
+/// 一段正文被上万首歌引用就能占满内存和数据库。取 Android 的最大值（正文上限 128 MiB 的 4 倍），
+/// 它能写出的归档这里都读得回来；复制到歌单和播放记录里的全文按同样的上限另算
+pub(super) const MAX_EXPANDED_BYTES: usize = 512 * 1024 * 1024;
+/// V5 沿用 V4 的归档对象、索引树和压缩窗口，两个协议可以复用同一批对象
+const OBJECT_FORMAT: u8 = 4;
+const COMPACT_WINDOW: u32 = 22;
+const MAX_LEAF_BYTES: usize = 4 * 1024 * 1024;
+const MIN_CHUNK_BYTES: usize = 64 * 1024;
+const V4_MAGIC: &[u8; 8] = b"NPSYNC04";
+const V5_MAGIC: &[u8; 8] = b"NPSYNC05";
+const LYRIC_RECORD: u8 = 15;
 const LEGACY_CANDIDATES: &str = "_legacyLyricCandidates";
+/// Android 把「不喜欢」名单直接放在清单头里，没有对应的记录类型
+const HEADER_LISTS: [&str; 2] = ["dislikeEntries", "dislikeDeletions"];
 
 #[derive(Clone, PartialEq, Message, serde::Serialize, serde::Deserialize)]
 struct ObjectRef {
@@ -73,9 +94,10 @@ struct OriginalManifest {
 struct Stream {
     #[prost(message, optional, tag = "1")]
     root: Option<ObjectRef>,
-    #[prost(int64, tag = "2")]
+    // Kotlin 将没有默认值的计数字段视为必填，空流也要写出零
+    #[prost(int64, required, tag = "2")]
     raw_bytes: i64,
-    #[prost(int64, tag = "3")]
+    #[prost(int64, required, tag = "3")]
     chunks: i64,
 }
 #[derive(Clone, PartialEq, Message)]
@@ -109,6 +131,65 @@ pub struct LoadedArchive {
     pub data: SyncData,
     pub paths: HashSet<String>,
     pub protocol: u8,
+    /// 远端已经是 V5 时，再次发布只写相对它的改动；旧协议没有这一份
+    pub remote: Option<RemoteArchive>,
+}
+
+/// 数据本身有效、只是超出归档容量的情况要单独区分，提示和数据损坏不同
+enum WriteError {
+    Capacity,
+    Invalid(AppError),
+}
+
+impl From<AppError> for WriteError {
+    fn from(error: AppError) -> Self {
+        Self::Invalid(error)
+    }
+}
+
+type WriteResult<T> = Result<T, WriteError>;
+
+/// 一份归档还能写入多少内容
+struct WriteBudget {
+    bytes: usize,
+    records: u64,
+    objects: usize,
+}
+
+impl WriteBudget {
+    fn objects(&mut self, count: usize) -> WriteResult<()> {
+        self.objects = self
+            .objects
+            .checked_sub(count)
+            .ok_or(WriteError::Capacity)?;
+        Ok(())
+    }
+}
+
+/// 未压缩的记录流
+#[derive(Default)]
+struct Records {
+    bytes: Vec<u8>,
+    count: u64,
+}
+
+impl Records {
+    fn append(&mut self, kind: u8, value: &Value, budget: &mut WriteBudget) -> WriteResult<()> {
+        let context = wire::context(kind)?;
+        budget.objects(wire::object_count(context, value)?)?;
+        let payload = wire::encode(context, value)?;
+        budget.records = budget.records.checked_sub(1).ok_or(WriteError::Capacity)?;
+        budget.bytes = budget
+            .bytes
+            .checked_sub(payload.len() + RECORD_FRAME_BYTES)
+            .ok_or(WriteError::Capacity)?;
+        self.bytes.push(kind);
+        self.bytes
+            .extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        self.bytes.extend_from_slice(&payload);
+        self.count += 1;
+        Ok(())
+    }
 }
 
 pub fn digest(bytes: &[u8]) -> String {
@@ -160,7 +241,8 @@ fn envelope(content: &[u8]) -> AppResult<(u8, Vec<u8>)> {
     }
     let protocol = match &content[..8] {
         b"NPSYNC03" => 3,
-        b"NPSYNC04" => 4,
+        magic if magic == V4_MAGIC => 4,
+        magic if magic == V5_MAGIC => 5,
         _ => return Err(invalid("unsupported future protocol")),
     };
     let expected = u32::from_be_bytes(content[8..12].try_into().unwrap()) as usize;
@@ -171,12 +253,12 @@ fn envelope(content: &[u8]) -> AppResult<(u8, Vec<u8>)> {
     Ok((protocol, raw))
 }
 
-fn write_envelope(raw: &[u8]) -> AppResult<Vec<u8>> {
+fn write_envelope(magic: &[u8; 8], raw: &[u8]) -> AppResult<Vec<u8>> {
     if raw.len() > 1024 * 1024 {
         return Err(invalid("manifest exceeds raw budget"));
     }
     let compressed = compress(raw, 20)?;
-    let mut output = b"NPSYNC04".to_vec();
+    let mut output = magic.to_vec();
     output.extend_from_slice(&(raw.len() as u32).to_be_bytes());
     output.extend_from_slice(&Sha256::digest(&compressed));
     output.extend_from_slice(&compressed);
@@ -265,13 +347,15 @@ fn validate_original(value: &OriginalManifest) -> AppResult<()> {
     if raw_total as usize > MAX_METADATA_BYTES {
         return Err(invalid("retained metadata exceeds 32 MiB budget"));
     }
-    let header = wire::decode("data", &value.header)?;
-    if header
-        .as_object()
-        .unwrap()
-        .values()
-        .any(|value| value.as_array().is_some_and(|items| !items.is_empty()))
-    {
+    validate_header(&value.header)
+}
+
+fn validate_header(header: &[u8]) -> AppResult<()> {
+    let header = wire::decode("data", header)?;
+    if header.as_object().unwrap().iter().any(|(name, value)| {
+        !HEADER_LISTS.contains(&name.as_str())
+            && value.as_array().is_some_and(|items| !items.is_empty())
+    }) {
         return Err(invalid("manifest embeds unexpected records"));
     }
     Ok(())
@@ -294,6 +378,29 @@ fn validate_archive_wire(bytes: &[u8], context: &str) -> AppResult<()> {
             (8, 2, None),
             (9, 2, None),
         ],
+        "v5" => &[
+            (1, 0, None),
+            (2, 0, None),
+            (3, 2, None),
+            (4, 2, Some("main")),
+            (5, 2, Some("records")),
+            (6, 2, Some("pool")),
+            (7, 2, None),
+        ],
+        "main" => &[
+            (1, 2, Some("records")),
+            (2, 2, Some("stream")),
+            (3, 0, None),
+            (4, 0, None),
+            (5, 2, None),
+        ],
+        "records" => &[
+            (1, 2, Some("stream")),
+            (2, 0, None),
+            (3, 0, None),
+            (4, 2, None),
+        ],
+        "pool" => &[(1, 2, Some("stream")), (2, 0, None), (3, 0, None)],
         "original" => &[
             (1, 0, None),
             (2, 2, None),
@@ -339,6 +446,11 @@ fn validate_archive_wire(bytes: &[u8], context: &str) -> AppResult<()> {
     }
     let required: &[u64] = match context {
         "v4" => &[1, 2, 3, 4, 5, 6, 7, 8],
+        // 计数字段在 Kotlin 端有默认值，零值可以省略
+        "v5" => &[1, 2, 3, 4, 5, 6],
+        "main" => &[1, 2, 5],
+        "records" => &[1, 4],
+        "pool" => &[1],
         "original" => &[2, 4, 5, 6],
         "ref" => &[1, 2, 3, 4],
         "stream" => &[2, 3],
@@ -352,15 +464,58 @@ fn validate_archive_wire(bytes: &[u8], context: &str) -> AppResult<()> {
     Ok(())
 }
 
+fn object_path(reference: &ObjectRef, protocol: u8) -> String {
+    format!("neriplayer-sync-v{protocol}-{}.zst", reference.hash)
+}
+
+/// 下载或从缓存取到、已经核对过哈希的归档对象
+struct Fetched {
+    reference: ObjectRef,
+    raw: Vec<u8>,
+    compressed: Vec<u8>,
+}
+
 async fn read_stream<F, Fut, V>(
     stream: &Stream,
     protocol: u8,
     fetch: &F,
-    objects: &mut HashMap<String, (ObjectRef, Vec<u8>)>,
+    objects: &mut HashMap<String, Fetched>,
     paths: &mut HashSet<String>,
     directory: Option<&std::path::Path>,
     verify_cached: &V,
 ) -> AppResult<Vec<u8>>
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = AppResult<Vec<u8>>>,
+    V: Fn(&str, &[u8]) -> AppResult<bool>,
+{
+    let leaves = read_leaves(
+        stream,
+        protocol,
+        fetch,
+        objects,
+        paths,
+        directory,
+        verify_cached,
+    )
+    .await?;
+    let mut output = Vec::with_capacity(stream.raw_bytes as usize);
+    for path in leaves {
+        output.extend_from_slice(&objects[&path].raw);
+    }
+    Ok(output)
+}
+
+/// 下载一条流的整棵树，返回按顺序排列的叶子，内容留在 `objects` 里
+async fn read_leaves<F, Fut, V>(
+    stream: &Stream,
+    protocol: u8,
+    fetch: &F,
+    objects: &mut HashMap<String, Fetched>,
+    paths: &mut HashSet<String>,
+    directory: Option<&std::path::Path>,
+    verify_cached: &V,
+) -> AppResult<Vec<String>>
 where
     F: Fn(String) -> Fut,
     Fut: Future<Output = AppResult<Vec<u8>>>,
@@ -382,7 +537,7 @@ where
             return Err(invalid("Merkle nesting or visit budget exceeded"));
         }
         validate_ref(&reference, protocol)?;
-        let path = format!("neriplayer-sync-v{protocol}-{}.zst", reference.hash);
+        let path = object_path(&reference, protocol);
         if let Some(descriptor) = descriptors.insert(path.clone(), reference.clone()) {
             if descriptor != reference {
                 return Err(invalid(
@@ -392,7 +547,7 @@ where
         }
         if objects
             .get(&path)
-            .is_some_and(|(descriptor, _)| descriptor != &reference)
+            .is_some_and(|object| object.reference != reference)
         {
             return Err(invalid(
                 "conflicting descriptors for content addressed object",
@@ -400,11 +555,12 @@ where
         }
         if reference.index {
             if !objects.contains_key(&path) {
-                let raw =
-                    read_object(&reference, protocol, fetch, directory, verify_cached).await?;
-                objects.insert(path.clone(), (reference.clone(), raw));
+                let object =
+                    read_object(reference.clone(), protocol, fetch, directory, verify_cached)
+                        .await?;
+                objects.insert(path.clone(), object);
             }
-            let raw = &objects[&path].1;
+            let raw = &objects[&path].raw;
             paths.insert(path);
             validate_archive_wire(raw, "index")?;
             let index: ObjectIndex = proto_decode(raw)?;
@@ -431,7 +587,6 @@ where
     }
 
     // 先验证整棵树，再按 Android 的上限下载叶子，避免异常清单放大请求和解压缓冲
-    let mut output = Vec::with_capacity(stream.raw_bytes as usize);
     for batch in leaves.chunks(MAX_PARALLEL_DOWNLOADS) {
         let mut scheduled = HashSet::new();
         let mut missing = Vec::new();
@@ -442,39 +597,34 @@ where
         }
         let downloaded: Vec<_> = stream::iter(missing)
             .map(|(path, reference)| async move {
-                let raw =
-                    read_object(&reference, protocol, fetch, directory, verify_cached).await?;
-                Ok::<_, neri_common::error::AppError>((path, reference, raw))
+                let object =
+                    read_object(reference, protocol, fetch, directory, verify_cached).await?;
+                Ok::<_, neri_common::error::AppError>((path, object))
             })
             .buffer_unordered(MAX_PARALLEL_DOWNLOADS)
             .try_collect()
             .await?;
-        for (path, reference, raw) in downloaded {
-            objects.insert(path, (reference, raw));
-        }
-        for (path, _) in batch {
-            output.extend_from_slice(&objects[path].1);
-            paths.insert(path.clone());
-        }
+        objects.extend(downloaded);
+        paths.extend(batch.iter().map(|(path, _)| path.clone()));
     }
-    Ok(output)
+    Ok(leaves.into_iter().map(|(path, _)| path).collect())
 }
 
 async fn read_object<F, Fut, V>(
-    reference: &ObjectRef,
+    reference: ObjectRef,
     protocol: u8,
     fetch: &F,
     directory: Option<&std::path::Path>,
     verify_cached: &V,
-) -> AppResult<Vec<u8>>
+) -> AppResult<Fetched>
 where
     F: Fn(String) -> Fut,
     Fut: Future<Output = AppResult<Vec<u8>>>,
     V: Fn(&str, &[u8]) -> AppResult<bool>,
 {
-    let path = format!("neriplayer-sync-v{protocol}-{}.zst", reference.hash);
+    let path = object_path(&reference, protocol);
     let cached =
-        directory.and_then(|directory| cache::read_downloaded(directory, reference, protocol));
+        directory.and_then(|directory| cache::read_downloaded(directory, &reference, protocol));
     let (compressed, downloaded) = if let Some(compressed) = cached {
         if verify_cached(&path, &compressed)? {
             (compressed, false)
@@ -506,9 +656,13 @@ where
         return Err(invalid("raw checksum mismatch"));
     }
     if let Some(directory) = directory.filter(|_| downloaded) {
-        cache::write_downloaded(directory, reference, &compressed, protocol);
+        cache::write_downloaded(directory, &reference, &compressed, protocol);
     }
-    Ok(raw)
+    Ok(Fetched {
+        reference,
+        raw,
+        compressed,
+    })
 }
 
 pub async fn load<F, Fut>(content: &[u8], fetch: F) -> AppResult<LoadedArchive>
@@ -532,10 +686,13 @@ where
 {
     let _cache_trim = cache::TrimOnDrop(directory);
     let (protocol, raw) = envelope(content)?;
-    validate_archive_wire(&raw, if protocol == 4 { "v4" } else { "original" })?;
+    if protocol == 5 {
+        return v5::load(&raw, &fetch, &verify_cached, directory).await;
+    }
     let mut objects = HashMap::new();
     let mut paths = HashSet::new();
     let (original, main, legacy) = if protocol == 3 {
+        validate_archive_wire(&raw, "original")?;
         let original: OriginalManifest = proto_decode(&raw)?;
         validate_original(&original)?;
         let main = read_stream(
@@ -572,10 +729,7 @@ where
         };
         (original, main, legacy)
     } else {
-        let value: V4Manifest = proto_decode(&raw)?;
-        if value.protocol != 4 || value.schema != 1 {
-            return Err(invalid("unsupported or missing protocol/schema version"));
-        }
+        let value = read_v4_manifest(&raw)?;
         let original = value
             .original
             .ok_or_else(|| invalid("missing original manifest"))?;
@@ -640,23 +794,21 @@ where
         }
         (original, main, legacy)
     };
-    let mut decoded_objects = 0;
-    let mut data = read_records(&original, &main, &mut decoded_objects)?;
+    let mut budget = ObjectBudget::new(wire::MAX_DECODED_OBJECTS);
+    let mut data = read_records(
+        &original.header,
+        &main,
+        original.records as u64,
+        &mut budget,
+        &mut |_, _| Ok(()),
+    )?;
     if let Some(source) = &original.legacy {
-        let records = frames(&legacy, source.records as u64)?;
-        let mut candidates = Vec::new();
-        for (kind, payload) in records {
-            if kind != 15 {
-                return Err(invalid("unrelated legacy lyric record"));
-            }
-            let song = wire::decode_budgeted("song", &payload, &mut decoded_objects)?;
-            if !song["lyricSyncEdited"].is_null() || song["lyricSyncRevision"].as_i64() != Some(0) {
-                return Err(invalid("invalid legacy lyric candidate"));
-            }
-            candidates.push(song);
-        }
-        data.extensions
-            .insert(LEGACY_CANDIDATES.into(), Value::Array(candidates));
+        let candidates =
+            read_legacy_records(&legacy, source.records as u64, &mut budget, &mut |_| Ok(()))?;
+        data.extensions.insert(
+            LEGACY_CANDIDATES.into(),
+            Value::Array(legacy_candidate_values(candidates.iter())?),
+        );
     } else if !legacy.is_empty() {
         return Err(invalid("unexpected legacy bytes"));
     }
@@ -665,6 +817,7 @@ where
         data,
         paths,
         protocol,
+        remote: None,
     })
 }
 
@@ -682,10 +835,8 @@ where
     load_cached_at(content, fetch, verify_cached, directory.as_deref()).await
 }
 
-fn frames(bytes: &[u8], expected: u64) -> AppResult<Vec<(u8, Vec<u8>)>> {
-    if bytes.len() > MAX_METADATA_BYTES || expected > MAX_RECORDS {
-        return Err(invalid("record stream exceeds budget"));
-    }
+/// 逐条切出记录，正文仍借用原始字节；总量由清单校验限制
+fn frames(bytes: &[u8], expected: u64) -> AppResult<Vec<(u8, &[u8])>> {
     let mut input = wire::Cursor::new(bytes);
     let mut records = Vec::new();
     while input.remaining() > 0 {
@@ -698,7 +849,7 @@ fn frames(bytes: &[u8], expected: u64) -> AppResult<Vec<(u8, Vec<u8>)>> {
         if size > wire::MAX_RECORD_BYTES {
             return Err(invalid("record exceeds budget"));
         }
-        records.push((kind, input.bytes(size)?.to_vec()));
+        records.push((kind, input.bytes(size)?));
     }
     if records.len() as u64 != expected {
         return Err(invalid("record count mismatch"));
@@ -706,15 +857,25 @@ fn frames(bytes: &[u8], expected: u64) -> AppResult<Vec<(u8, Vec<u8>)>> {
     Ok(records)
 }
 
+fn typed<T: serde::de::DeserializeOwned>(value: Value) -> AppResult<T> {
+    serde_json::from_value(value).map_err(|error| invalid(&error.to_string()))
+}
+
+fn untyped<T: serde::Serialize>(value: &T) -> AppResult<Value> {
+    serde_json::to_value(value).map_err(|error| invalid(&error.to_string()))
+}
+
+/// 每条记录解码后立即转成模型；一条通用 JSON 值比模型大几倍，整份归档不能同时以这种形式停留在内存里
 fn read_records(
-    original: &OriginalManifest,
+    header: &[u8],
     bytes: &[u8],
-    decoded_objects: &mut usize,
+    count: u64,
+    budget: &mut ObjectBudget,
+    restore_lyrics: &mut dyn FnMut(u8, &mut Value) -> AppResult<()>,
 ) -> AppResult<SyncData> {
-    let mut data = wire::decode_budgeted("data", &original.header, decoded_objects)?;
+    let mut data: SyncData = typed(wire::decode_budgeted("data", header, budget)?)?;
     let mut phase = 0;
-    let mut current_playlist: Option<(String, Value)> = None;
-    for (kind, bytes) in frames(bytes, original.records as u64)? {
+    for (kind, bytes) in frames(bytes, count)? {
         let next = match kind {
             1 | 2 => 1,
             3 | 4 => 3,
@@ -724,84 +885,162 @@ fn read_records(
             return Err(invalid("record sections are out of order"));
         }
         phase = next;
-        let value = wire::decode_budgeted(wire::context(kind)?, &bytes, decoded_objects)?;
-        if matches!(kind, 1 | 3) {
-            if let Some((section, previous)) = current_playlist.take() {
-                data[&section].as_array_mut().unwrap().push(previous);
-            }
-            if !value["songs"].as_array().unwrap().is_empty() {
-                return Err(invalid("playlist header embeds songs"));
-            }
-            current_playlist = Some((wire::section(kind)?.into(), value));
-        } else if matches!(kind, 2 | 4) {
-            let (section, playlist) = current_playlist
-                .as_mut()
-                .ok_or_else(|| invalid("song has no playlist"))?;
-            if section != wire::section(kind)? {
-                return Err(invalid("song has wrong playlist kind"));
-            }
-            playlist["songs"].as_array_mut().unwrap().push(value);
-        } else {
-            if let Some((section, previous)) = current_playlist.take() {
-                data[&section].as_array_mut().unwrap().push(previous);
-            }
-            data[wire::section(kind)?]
+        let mut value = wire::decode_budgeted(wire::context(kind)?, bytes, budget)?;
+        if matches!(kind, 1 | 3) && !value["songs"].as_array().unwrap().is_empty() {
+            return Err(invalid("playlist header embeds songs"));
+        }
+        restore_lyrics(kind, &mut value)?;
+        match kind {
+            1 => data.playlists.push(typed(value)?),
+            2 => data
+                .playlists
+                .last_mut()
+                .ok_or_else(|| invalid("song has no playlist"))?
+                .songs
+                .push(typed(value)?),
+            3 => data.favorite_playlists.push(typed(value)?),
+            4 => data
+                .favorite_playlists
+                .last_mut()
+                .ok_or_else(|| invalid("song has no playlist"))?
+                .songs
+                .push(typed(value)?),
+            5 => data.recent_plays.push(typed(value)?),
+            6 => data.sync_log.push(typed(value)?),
+            7 => data.recent_play_deletions.push(typed(value)?),
+            8 => data.playback_stats.push(typed(value)?),
+            9 => data.playback_stat_buckets.push(typed(value)?),
+            10 => data.playlist_song_deletions.push(typed(value)?),
+            _ => data.extensions[wire::section(kind)?]
                 .as_array_mut()
                 .unwrap()
-                .push(value);
+                .push(value),
         }
     }
-    if let Some((section, previous)) = current_playlist {
-        data[&section].as_array_mut().unwrap().push(previous);
-    }
-    serde_json::from_value(data).map_err(|e| invalid(&e.to_string()))
+    Ok(data)
 }
 
-fn write_records(data: &SyncData) -> AppResult<(Vec<u8>, u64)> {
-    let value = serde_json::to_value(data).map_err(|e| invalid(&e.to_string()))?;
-    wire::validate_json("data", &value)?;
-    let mut output = Vec::new();
-    let mut records = 0;
-    for kind in [1, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] {
-        if let Some(items) = value[wire::section(kind)?].as_array() {
-            for item in items {
-                let mut header = item.clone();
-                if matches!(kind, 1 | 3) {
-                    header["songs"] = Value::Array(Vec::new());
-                }
-                append_record(
-                    &mut output,
-                    kind,
-                    &wire::encode(wire::context(kind)?, &header)?,
-                    &mut records,
-                )?;
-                if matches!(kind, 1 | 3) {
-                    for song in item["songs"].as_array().unwrap() {
-                        append_record(
-                            &mut output,
-                            kind + 1,
-                            &wire::encode("song", song)?,
-                            &mut records,
-                        )?;
-                    }
-                }
+/// 旧歌词来源里的候选：只有身份和歌词，编辑状态未知
+fn read_legacy_records(
+    bytes: &[u8],
+    count: u64,
+    budget: &mut ObjectBudget,
+    restore_lyrics: &mut dyn FnMut(&mut Value) -> AppResult<()>,
+) -> AppResult<Vec<SyncSong>> {
+    let mut candidates = Vec::new();
+    for (kind, payload) in frames(bytes, count)? {
+        if kind != LYRIC_RECORD {
+            return Err(invalid("unrelated legacy lyric record"));
+        }
+        let mut song = wire::decode_budgeted("song", payload, budget)?;
+        if !song["lyricSyncEdited"].is_null() || song["lyricSyncRevision"].as_i64() != Some(0) {
+            return Err(invalid("invalid legacy lyric candidate"));
+        }
+        restore_lyrics(&mut song)?;
+        candidates.push(typed(song)?);
+    }
+    Ok(candidates)
+}
+
+/// 记录按类型升序写出，歌单和收藏后面紧跟它们的歌曲
+fn write_records(
+    data: &SyncData,
+    budget: &mut WriteBudget,
+    share_lyrics: &mut dyn FnMut(&mut Value) -> WriteResult<()>,
+) -> WriteResult<Records> {
+    fn section<T: serde::Serialize>(
+        output: &mut Records,
+        budget: &mut WriteBudget,
+        kind: u8,
+        items: &[T],
+    ) -> WriteResult<()> {
+        for item in items {
+            output.append(kind, &untyped(item)?, budget)?;
+        }
+        Ok(())
+    }
+    let mut output = Records::default();
+    for playlist in &data.playlists {
+        let header = super::models::SyncPlaylist {
+            songs: Vec::new(),
+            ..playlist.clone()
+        };
+        output.append(1, &untyped(&header)?, budget)?;
+        section(&mut output, budget, 2, &playlist.songs)?;
+    }
+    for playlist in &data.favorite_playlists {
+        let header = super::models::SyncFavoritePlaylist {
+            songs: Vec::new(),
+            ..playlist.clone()
+        };
+        output.append(3, &untyped(&header)?, budget)?;
+        section(&mut output, budget, 4, &playlist.songs)?;
+    }
+    section(&mut output, budget, 5, &data.recent_plays)?;
+    section(&mut output, budget, 6, &data.sync_log)?;
+    section(&mut output, budget, 7, &data.recent_play_deletions)?;
+    section(&mut output, budget, 8, &data.playback_stats)?;
+    section(&mut output, budget, 9, &data.playback_stat_buckets)?;
+    section(&mut output, budget, 10, &data.playlist_song_deletions)?;
+    for kind in 11..=16 {
+        for item in extension_records(data, wire::section(kind)?)? {
+            if kind == LYRIC_RECORD {
+                let mut song = item.clone();
+                share_lyrics(&mut song)?;
+                output.append(kind, &song, budget)?;
+            } else {
+                output.append(kind, item, budget)?;
             }
         }
     }
-    Ok((output, records))
+    Ok(output)
 }
 
-fn append_record(output: &mut Vec<u8>, kind: u8, bytes: &[u8], count: &mut u64) -> AppResult<()> {
-    if *count >= MAX_RECORDS
-        || output.len().saturating_add(bytes.len()).saturating_add(5) > MAX_METADATA_BYTES
-    {
-        return Err(invalid("retained metadata budget exceeded"));
+fn extension_records<'a>(data: &'a SyncData, section: &str) -> AppResult<&'a [Value]> {
+    match data.extensions.get(section) {
+        None => Ok(&[]),
+        Some(items) => items
+            .as_array()
+            .map(Vec::as_slice)
+            .ok_or_else(|| invalid("record list expected")),
     }
-    output.push(kind);
-    output.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-    output.extend_from_slice(bytes);
-    *count += 1;
-    Ok(())
+}
+
+fn write_legacy_records(
+    data: &SyncData,
+    budget: &mut WriteBudget,
+    share_lyrics: &mut dyn FnMut(&mut Value) -> WriteResult<()>,
+) -> WriteResult<Records> {
+    let mut output = Records::default();
+    for candidate in extension_records(data, LEGACY_CANDIDATES)? {
+        let mut song = candidate.clone();
+        share_lyrics(&mut song)?;
+        output.append(LYRIC_RECORD, &song, budget)?;
+    }
+    Ok(output)
+}
+
+/// 清单头：去掉所有逐条写成记录的列表，只留「不喜欢」名单和标量字段
+fn encode_header(data: &SyncData, budget: &mut WriteBudget) -> WriteResult<Vec<u8>> {
+    let mut header = SyncData {
+        version: data.version.clone(),
+        device_id: data.device_id.clone(),
+        device_name: data.device_name.clone(),
+        last_modified: data.last_modified,
+        playback_stats_cleared_at: data.playback_stats_cleared_at,
+        ..Default::default()
+    };
+    for (name, value) in &data.extensions {
+        let value = if value.is_array() && !HEADER_LISTS.contains(&name.as_str()) {
+            Value::Array(Vec::new())
+        } else {
+            value.clone()
+        };
+        header.extensions.insert(name.clone(), value);
+    }
+    let header = untyped(&header)?;
+    budget.objects(wire::object_count("data", &header)?)?;
+    Ok(wire::encode("data", &header)?)
 }
 
 fn store_object(
@@ -811,10 +1050,7 @@ fn store_object(
     objects: &mut BTreeMap<String, Vec<u8>>,
 ) -> AppResult<ObjectRef> {
     if let Some((reference, compressed)) = cache::read(raw, index, protocol) {
-        objects.insert(
-            format!("neriplayer-sync-v{protocol}-{}.zst", reference.hash),
-            compressed,
-        );
+        objects.insert(object_path(&reference, protocol), compressed);
         return Ok(reference);
     }
     let compressed = compress(raw, if protocol == 4 { 22 } else { 20 })?;
@@ -830,69 +1066,63 @@ fn store_object(
     };
     validate_ref(&reference, protocol)?;
     cache::write(&reference, &compressed, protocol);
-    objects.insert(
-        format!("neriplayer-sync-v{protocol}-{}.zst", reference.hash),
-        compressed,
-    );
+    objects.insert(object_path(&reference, protocol), compressed);
     Ok(reference)
 }
 
-fn tree(raw: &[u8], protocol: u8, objects: &mut BTreeMap<String, Vec<u8>>) -> AppResult<Stream> {
-    let mut level = Vec::new();
-    for bytes in content_chunks(
-        raw,
-        if protocol == 4 {
-            4 * 1024 * 1024
-        } else {
-            1024 * 1024
-        },
-    ) {
-        append_leaf(bytes, protocol, objects, &mut level)?;
+/// 写出一个对象；第二个参数表示是不是索引
+type StoreObject<'a> = dyn FnMut(&[u8], bool) -> AppResult<ObjectRef> + 'a;
+
+/// 把切好的块依次存成叶子，再在上面建立索引
+fn tree_of(chunks: &[&[u8]], store: &mut StoreObject<'_>) -> AppResult<Stream> {
+    let mut leaves = Vec::new();
+    for chunk in chunks {
+        append_leaf(chunk, store, &mut leaves)?;
     }
-    let chunks = level.len() as i64;
+    Ok(Stream {
+        raw_bytes: chunks.iter().map(|chunk| chunk.len() as i64).sum(),
+        chunks: leaves.len() as i64,
+        root: index_root(leaves, &mut |raw| store(raw, true))?,
+    })
+}
+
+/// 在叶子之上逐级建立索引；只有一个叶子时它就是根
+fn index_root(
+    mut level: Vec<ObjectRef>,
+    store: &mut dyn FnMut(&[u8]) -> AppResult<ObjectRef>,
+) -> AppResult<Option<ObjectRef>> {
     while level.len() > 1 {
         let mut next = Vec::new();
         for children in level.chunks(512) {
-            next.push(store_object(
-                &ObjectIndex {
-                    children: children.to_vec(),
-                }
-                .encode_to_vec(),
-                true,
-                protocol,
-                objects,
-            )?);
+            let children = children.to_vec();
+            next.push(store(&ObjectIndex { children }.encode_to_vec())?);
         }
         level = next;
     }
-    Ok(Stream {
-        root: level.pop(),
-        raw_bytes: raw.len() as i64,
-        chunks,
-    })
+    Ok(level.pop())
 }
 
 fn append_leaf(
     raw: &[u8],
-    protocol: u8,
-    objects: &mut BTreeMap<String, Vec<u8>>,
+    store: &mut StoreObject<'_>,
     leaves: &mut Vec<ObjectRef>,
 ) -> AppResult<()> {
-    match store_object(raw, false, protocol, objects) {
+    match store(raw, false) {
         Ok(reference) => {
             leaves.push(reference);
             Ok(())
         }
         Err(error) if raw.len() > 1 && error.to_string().contains("object exceeds wire budget") => {
             let middle = raw.len() / 2;
-            append_leaf(&raw[..middle], protocol, objects, leaves)?;
-            append_leaf(&raw[middle..], protocol, objects, leaves)
+            append_leaf(&raw[..middle], store, leaves)?;
+            append_leaf(&raw[middle..], store, leaves)
         }
         Err(error) => Err(error),
     }
 }
 
-fn content_chunks(raw: &[u8], maximum: usize) -> Vec<&[u8]> {
+/// 按内容切块：块的边界只取决于附近的字节，中间插入或删除内容不会让后面的块全部改变
+fn content_chunks(raw: &[u8], minimum: usize, maximum: usize) -> Vec<&[u8]> {
     let gear: [u64; 256] = std::array::from_fn(|index| {
         let mut value = (index as u64).wrapping_add(-7046029254386353131_i64 as u64);
         value = (value ^ (value >> 30)).wrapping_mul(-4658895280553007687_i64 as u64);
@@ -905,7 +1135,7 @@ fn content_chunks(raw: &[u8], maximum: usize) -> Vec<&[u8]> {
     for (index, byte) in raw.iter().enumerate() {
         rolling = rolling.wrapping_shl(1).wrapping_add(gear[*byte as usize]);
         let length = index + 1 - start;
-        if length == maximum || (length >= 64 * 1024 && rolling & ((1 << 18) - 1) == 0) {
+        if length == maximum || (length >= minimum && rolling & ((1 << 18) - 1) == 0) {
             parts.push(&raw[start..index + 1]);
             start = index + 1;
         }
@@ -916,7 +1146,8 @@ fn content_chunks(raw: &[u8], maximum: usize) -> Vec<&[u8]> {
     parts
 }
 
-pub fn prepare(data: &SyncData, publication_id: Option<String>) -> AppResult<PreparedArchive> {
+/// 只含归档能表达的内容、歌词已经收敛成一份的数据
+fn publishable(data: &SyncData) -> AppResult<SyncData> {
     for key in data.extensions.keys() {
         if !matches!(
             key.as_str(),
@@ -927,78 +1158,30 @@ pub fn prepare(data: &SyncData, publication_id: Option<String>) -> AppResult<Pre
                 | "lyricOverrides"
                 | "playlistUsageDeletions"
                 | LEGACY_CANDIDATES
-        ) {
+        ) && !HEADER_LISTS.contains(&key.as_str())
+        {
             return Err(invalid("unsupported future metadata cannot be rewritten"));
         }
     }
     let mut data = data.normalized_for_sync();
     capture_legacy_lyrics(&mut data)?;
     super::merge::converge_lyrics(&mut data, false)?;
-    let (raw, records) = write_records(&data)?;
-    let mut legacy = Vec::new();
-    let mut legacy_records = 0;
-    if let Some(candidates) = data
-        .extensions
-        .get(LEGACY_CANDIDATES)
-        .and_then(Value::as_array)
-    {
-        for song in candidates {
-            append_record(
-                &mut legacy,
-                15,
-                &wire::encode("song", song)?,
-                &mut legacy_records,
-            )?;
-        }
+    super::merge::strip_container_lyrics(&mut data);
+    Ok(data)
+}
+
+/// 归档一律写成 V5，更低的协议只读（对齐 Android SyncArchiveRepository.prepareV5）。
+/// 远端已经是 V5 时只写相对它的改动
+pub fn prepare(
+    data: &SyncData,
+    remote: Option<&RemoteArchive>,
+    publication_id: Option<String>,
+) -> AppResult<PreparedArchive> {
+    match v5::encode(&publishable(data)?, remote) {
+        Ok(draft) => draft.publish(publication_id),
+        Err(WriteError::Capacity) => Err(invalid("library exceeds the sync capacity")),
+        Err(WriteError::Invalid(error)) => Err(error),
     }
-    if raw.len().saturating_add(legacy.len()) > MAX_METADATA_BYTES {
-        return Err(invalid("retained metadata exceeds 32 MiB budget"));
-    }
-    let mut v3_objects = BTreeMap::new();
-    let main_original = tree(&raw, 3, &mut v3_objects)?;
-    let legacy_original = tree(&legacy, 3, &mut v3_objects)?;
-    let mut header = serde_json::to_value(&data).map_err(|e| invalid(&e.to_string()))?;
-    for value in header.as_object_mut().unwrap().values_mut() {
-        if value.is_array() {
-            *value = Value::Array(Vec::new());
-        }
-    }
-    let original = OriginalManifest {
-        protocol: 3,
-        header: wire::encode("data", &header)?,
-        root: main_original.root,
-        records: records as i64,
-        raw_bytes: raw.len() as i64,
-        chunks: main_original.chunks,
-        legacy: if legacy_records == 0 {
-            None
-        } else {
-            Some(LegacySource {
-                root: legacy_original.root,
-                records: legacy_records as i64,
-                raw_bytes: legacy.len() as i64,
-                chunks: legacy_original.chunks,
-            })
-        },
-    };
-    validate_original(&original)?;
-    let (main, legacy_compact, pool) = compact::pack_literal(&raw, &legacy)?;
-    let mut objects = BTreeMap::new();
-    let manifest = V4Manifest {
-        protocol: 4,
-        schema: 1,
-        original: Some(original),
-        main: Some(tree(&main, 4, &mut objects)?),
-        legacy: Some(tree(&legacy_compact, 4, &mut objects)?),
-        pool: Some(tree(&pool, 4, &mut objects)?),
-        main_raw_hash: digest(&raw),
-        legacy_raw_hash: digest(&legacy),
-        publication_id,
-    };
-    Ok(PreparedArchive {
-        content: write_envelope(&encode_manifest(&manifest)?)?,
-        objects,
-    })
 }
 
 fn encode_manifest(manifest: &V4Manifest) -> AppResult<Vec<u8>> {
@@ -1034,12 +1217,6 @@ fn encode_manifest(manifest: &V4Manifest) -> AppResult<Vec<u8>> {
 }
 
 pub(crate) fn capture_legacy_lyrics(data: &mut SyncData) -> AppResult<()> {
-    let mut candidates = data
-        .extensions
-        .get(LEGACY_CANDIDATES)
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
     let songs = data
         .playlists
         .iter()
@@ -1050,31 +1227,96 @@ pub(crate) fn capture_legacy_lyrics(data: &mut SyncData) -> AppResult<()> {
                 .flat_map(|playlist| playlist.songs.iter()),
         )
         .chain(data.recent_plays.iter().map(|play| &play.song));
-    for song in songs {
-        if song.lyric_sync_edited.is_none()
-            && [
-                song.matched_lyric.as_ref(),
-                song.matched_translated_lyric.as_ref(),
-                song.matched_romanized_lyric.as_ref(),
-                song.original_lyric.as_ref(),
-                song.original_translated_lyric.as_ref(),
-                song.original_romanized_lyric.as_ref(),
-            ]
-            .iter()
-            .any(|value| value.is_some())
-        {
-            let mut value = serde_json::to_value(song).map_err(|e| invalid(&e.to_string()))?;
-            value["lyricSyncRevision"] = Value::from(0);
-            candidates.push(value);
-        }
-    }
-    candidates.sort_by_key(Value::to_string);
-    candidates.dedup();
+    retain_legacy_lyrics(&mut data.extensions, songs)
+}
+
+/// 把来源未知的旧歌词并入候选名单，已经等价保存过的不再重复
+pub(crate) fn retain_legacy_lyrics<'a>(
+    extensions: &mut serde_json::Map<String, Value>,
+    songs: impl Iterator<Item = &'a SyncSong>,
+) -> AppResult<()> {
+    // 已有候选也要重新规整，旧版桌面端写入的候选带着整首歌的元数据
+    let stored: Vec<SyncSong> = extensions
+        .get(LEGACY_CANDIDATES)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(stored_candidate)
+        .collect::<AppResult<_>>()?;
+    let songs: Vec<&SyncSong> = songs.collect();
+    let candidates = legacy_candidate_values(stored.iter().chain(songs))?;
     if !candidates.is_empty() {
-        data.extensions
-            .insert(LEGACY_CANDIDATES.into(), Value::Array(candidates));
+        extensions.insert(LEGACY_CANDIDATES.into(), Value::Array(candidates));
     }
     Ok(())
+}
+
+/// V5 的旧歌词来源不可变。上传副本沿用远端那一份，本机独有的候选只留在本地，
+/// 不会每一轮都被当成需要上传的改动
+pub fn replace_legacy_candidates(target: &mut SyncData, source: &SyncData) {
+    match source.extensions.get(LEGACY_CANDIDATES) {
+        Some(candidates) => target
+            .extensions
+            .insert(LEGACY_CANDIDATES.into(), candidates.clone()),
+        None => target.extensions.remove(LEGACY_CANDIDATES),
+    };
+}
+
+/// 旧 JSON 备份允许整数写成字符串，先去掉会被丢弃的展示字段再反序列化，
+/// 避免它们的形状让整次迁移失败
+fn stored_candidate(value: &Value) -> AppResult<SyncSong> {
+    wire::validate_json("song", value)?;
+    let mut value = value.clone();
+    if let Some(fields) = value.as_object_mut() {
+        fields.retain(|name, _| {
+            matches!(
+                name.as_str(),
+                "id" | "album"
+                    | "mediaUri"
+                    | "channelId"
+                    | "audioId"
+                    | "subAudioId"
+                    | "matchedLyric"
+                    | "lyric"
+                    | "matchedTranslatedLyric"
+                    | "translatedLyric"
+                    | "matchedRomanizedLyric"
+                    | "matchedLyricSource"
+                    | "lyricSource"
+                    | "matchedSongId"
+                    | "lyricSongId"
+                    | "originalLyric"
+                    | "originalTranslatedLyric"
+                    | "originalRomanizedLyric"
+                    | "lyricSyncEdited"
+            )
+        });
+    }
+    serde_json::from_value(value).map_err(|error| invalid(&error.to_string()))
+}
+
+/// 读取、合并和写入共用同一种候选形状与顺序，避免内容没变却被判定为需要上传
+///
+/// 旧歌词没有可靠的先后关系，只去掉对合并结果完全等价的重复项（对齐 Android SyncLyricCandidates）；
+/// 等价的几份里总是留下序列化后最小的那份，结果与输入顺序无关
+fn legacy_candidate_values<'a>(songs: impl Iterator<Item = &'a SyncSong>) -> AppResult<Vec<Value>> {
+    let mut candidates: HashMap<super::merge::LyricStateKey, (String, Value)> = HashMap::new();
+    for song in songs.filter_map(super::merge::legacy_lyric_candidate) {
+        let value = untyped(&song)?;
+        let text = value.to_string();
+        match candidates.entry(super::merge::lyric_state_key(&song)) {
+            Entry::Vacant(entry) => {
+                entry.insert((text, value));
+            }
+            Entry::Occupied(mut entry) if text < entry.get().0 => {
+                entry.insert((text, value));
+            }
+            Entry::Occupied(_) => {}
+        }
+    }
+    let mut candidates: Vec<_> = candidates.into_values().collect();
+    candidates.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(candidates.into_iter().map(|(_, value)| value).collect())
 }
 
 pub fn encode_legacy_proto(data: &SyncData) -> AppResult<Vec<u8>> {
@@ -1102,32 +1344,43 @@ pub fn canonical_object_path(path: &str) -> bool {
 }
 
 pub fn renew_publication_id(content: &[u8]) -> AppResult<Vec<u8>> {
+    let publication_id = Some(uuid::Uuid::new_v4().to_string());
     let (protocol, raw) = envelope(content)?;
-    if protocol != 4 {
-        return Err(invalid("maintenance requires v4"));
+    match protocol {
+        4 => {
+            let mut manifest = read_v4_manifest(&raw)?;
+            manifest.publication_id = publication_id;
+            write_envelope(V4_MAGIC, &encode_manifest(&manifest)?)
+        }
+        5 => v5::renew_publication_id(&raw, publication_id),
+        _ => Err(invalid("maintenance requires v4 or v5")),
     }
-    validate_archive_wire(&raw, "v4")?;
-    let mut manifest: V4Manifest = proto_decode(&raw)?;
-    if manifest.protocol != 4 || manifest.schema != 1 {
-        return Err(invalid("unsupported maintenance schema"));
-    }
-    manifest.publication_id = Some(uuid::Uuid::new_v4().to_string());
-    write_envelope(&encode_manifest(&manifest)?)
 }
 
+fn read_v4_manifest(raw: &[u8]) -> AppResult<V4Manifest> {
+    validate_archive_wire(raw, "v4")?;
+    let manifest: V4Manifest = proto_decode(raw)?;
+    if manifest.protocol != 4 || manifest.schema != 1 {
+        return Err(invalid("unsupported or missing protocol/schema version"));
+    }
+    Ok(manifest)
+}
+
+/// 两份清单除了发布编号以外是否引用完全相同的内容
 pub fn same_closure(left: &[u8], right: &[u8]) -> AppResult<bool> {
     let (left_protocol, left) = envelope(left)?;
     let (right_protocol, right) = envelope(right)?;
-    if left_protocol != 4 || right_protocol != 4 {
-        return Ok(false);
+    match (left_protocol, right_protocol) {
+        (4, 4) => {
+            let mut left = read_v4_manifest(&left)?;
+            let mut right = read_v4_manifest(&right)?;
+            left.publication_id = None;
+            right.publication_id = None;
+            Ok(left == right)
+        }
+        (5, 5) => v5::same_closure(&left, &right),
+        _ => Ok(false),
     }
-    validate_archive_wire(&left, "v4")?;
-    validate_archive_wire(&right, "v4")?;
-    let mut left: V4Manifest = proto_decode(&left)?;
-    let mut right: V4Manifest = proto_decode(&right)?;
-    left.publication_id = None;
-    right.publication_id = None;
-    Ok(left == right)
 }
 
 #[cfg(test)]
@@ -1161,7 +1414,7 @@ pub(crate) fn test_proto_fields(bytes: &[u8]) -> Vec<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sync::models::{SyncPlaylist, SyncSong};
+    use crate::sync::models::SyncPlaylist;
     use serde_json::Map;
 
     #[test]
@@ -1199,7 +1452,7 @@ mod tests {
                 },
             ),
         ] {
-            let prepared = prepare(&data, Some("desktop-interop-test".into())).unwrap();
+            let prepared = v4::prepare(&data, Some("desktop-interop-test".into())).unwrap();
             let path = std::path::PathBuf::from(&destination).join(name);
             std::fs::create_dir_all(&path).unwrap();
             std::fs::write(path.join(MANIFEST_FILE), &prepared.content).unwrap();
@@ -1405,7 +1658,7 @@ mod tests {
     #[tokio::test]
     async fn downloaded_objects_are_reused_only_with_current_remote_proof() {
         let directory = tempfile::tempdir().unwrap();
-        let prepared = prepare(&SyncData::default(), None).unwrap();
+        let prepared = v4::prepare(&SyncData::default(), None).unwrap();
         let fetched = std::sync::atomic::AtomicUsize::new(0);
         let fetch = |path: String| {
             fetched.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1462,7 +1715,7 @@ mod tests {
     #[tokio::test]
     async fn corrupt_cached_objects_are_refetched_before_remote_proof_is_consulted() {
         let directory = tempfile::tempdir().unwrap();
-        let prepared = prepare(&SyncData::default(), None).unwrap();
+        let prepared = v4::prepare(&SyncData::default(), None).unwrap();
         let fetch = |path: String| std::future::ready(Ok(prepared.objects[&path].clone()));
         load_cached_at(
             &prepared.content,
@@ -1500,7 +1753,7 @@ mod tests {
     #[tokio::test]
     async fn rejected_cache_proof_cannot_mask_missing_remote_objects() {
         let directory = tempfile::tempdir().unwrap();
-        let prepared = prepare(&SyncData::default(), None).unwrap();
+        let prepared = v4::prepare(&SyncData::default(), None).unwrap();
         load_cached_at(
             &prepared.content,
             |path: String| std::future::ready(Ok(prepared.objects[&path].clone())),
@@ -1545,7 +1798,7 @@ mod tests {
             let file = std::fs::File::create(&obsolete).unwrap();
             file.set_len(257 * 1024 * 1024).unwrap();
             drop(file);
-            let prepared = prepare(&SyncData::default(), None).unwrap();
+            let prepared = v4::prepare(&SyncData::default(), None).unwrap();
             if cancel {
                 let result = tokio::time::timeout(
                     std::time::Duration::from_millis(20),
@@ -1596,13 +1849,13 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_or_duplicate_archive_fields_fail_before_fetch_or_maintenance() {
-        let prepared = prepare(&SyncData::default(), None).unwrap();
+        let prepared = v4::prepare(&SyncData::default(), None).unwrap();
         let (_, raw) = envelope(&prepared.content).unwrap();
         for (tag, value) in [(10, 1), (1, 4)] {
             let mut changed = raw.clone();
             wire::number(&mut changed, tag << 3);
             wire::number(&mut changed, value);
-            let content = write_envelope(&changed).unwrap();
+            let content = write_envelope(V4_MAGIC, &changed).unwrap();
             assert!(load(&content, |_| std::future::ready(Err(invalid(
                 "must not fetch"
             ))))
@@ -1618,7 +1871,7 @@ mod tests {
             assert!(renew_publication_id(&content).is_err());
             assert!(same_closure(&content, &prepared.content).is_err());
         }
-        let mut malformed = Stream::default().encode_to_vec();
+        let mut malformed = Vec::new();
         assert!(validate_archive_wire(&malformed, "stream").is_err());
         for tag in [2, 3] {
             wire::number(&mut malformed, tag << 3);
@@ -1651,7 +1904,7 @@ mod tests {
                 .unwrap();
             assert_eq!(candidates.len(), 2);
             assert_ne!(candidates[0]["matchedLyric"], candidates[1]["matchedLyric"]);
-            let migrated = prepare(&restored.data, None).unwrap();
+            let migrated = v4::prepare(&restored.data, None).unwrap();
             let reread = load(&migrated.content, |path| {
                 std::future::ready(
                     migrated
@@ -1674,6 +1927,155 @@ mod tests {
                 reread.data.playback_stat_buckets[0].name,
                 "different historical metadata"
             );
+        }
+    }
+
+    /// V5 按整条记录的字节比较改动，所以两端对同一条记录必须编码出相同的字节
+    #[tokio::test]
+    async fn android_records_keep_their_bytes_after_passing_through_the_models() {
+        async fn android_records(version: &str) -> Vec<u8> {
+            let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src/sync/archive/fixtures")
+                .join(version);
+            let content = std::fs::read(directory.join(MANIFEST_FILE)).unwrap();
+            let manifest = read_v4_manifest(&envelope(&content).unwrap().1).unwrap();
+            let original = manifest.original.unwrap();
+            let mut streams = Vec::new();
+            for stream in [manifest.main, manifest.legacy, manifest.pool] {
+                let bytes = read_stream(
+                    &stream.unwrap(),
+                    4,
+                    &|path: String| {
+                        std::future::ready(Ok(std::fs::read(directory.join(path)).unwrap()))
+                    },
+                    &mut HashMap::new(),
+                    &mut HashSet::new(),
+                    None,
+                    &|_, _| Ok(false),
+                )
+                .await
+                .unwrap();
+                streams.push(bytes);
+            }
+            compact::unpack(
+                &streams[0],
+                &streams[1],
+                &streams[2],
+                original.raw_bytes as usize,
+                original.legacy.map_or(0, |legacy| legacy.raw_bytes) as usize,
+            )
+            .unwrap()
+            .0
+        }
+        fn through_model(kind: u8, value: Value) -> Value {
+            use super::super::models as model;
+            match kind {
+                1 => untyped(&typed::<model::SyncPlaylist>(value).unwrap()),
+                2 | 4 => untyped(&typed::<model::SyncSong>(value).unwrap()),
+                3 => untyped(&typed::<model::SyncFavoritePlaylist>(value).unwrap()),
+                5 => untyped(&typed::<model::SyncRecentPlay>(value).unwrap()),
+                6 => untyped(&typed::<model::SyncLogEntry>(value).unwrap()),
+                7 => untyped(&typed::<model::SyncRecentPlayDeletion>(value).unwrap()),
+                8 => untyped(&typed::<model::SyncTrackStat>(value).unwrap()),
+                9 => untyped(&typed::<model::SyncPlaybackStatBucket>(value).unwrap()),
+                10 => untyped(&typed::<model::SyncPlaylistSongDeletion>(value).unwrap()),
+                _ => Ok(value),
+            }
+            .unwrap()
+        }
+        let assert_stable = |source: &str, kind: u8, payload: &[u8]| {
+            let context = wire::context(kind).unwrap();
+            let value = through_model(kind, wire::decode(context, payload).unwrap());
+            assert_eq!(
+                wire::encode(context, &value).unwrap(),
+                payload,
+                "{source} {context}: {value}"
+            );
+        };
+        for version in ["v4-frozen", "v4-dislikes"] {
+            let records = android_records(version).await;
+            let mut input = wire::Cursor::new(&records);
+            while input.remaining() > 0 {
+                let kind = input.byte().unwrap();
+                let size = u32::from_be_bytes(input.bytes(4).unwrap().try_into().unwrap());
+                assert_stable(version, kind, input.bytes(size as usize).unwrap());
+            }
+        }
+        // 样本没有用到的记录类型：全部取默认值时一个字段也不写，全部填满时逐字段写回
+        for kind in 1..=16 {
+            assert_stable("defaults", kind, &[]);
+            assert_stable(
+                "populated",
+                kind,
+                &wire::populated(wire::context(kind).unwrap()),
+            );
+        }
+    }
+
+    /// 夹具由 Android 编码器生成：名单放在清单头里，等于默认值的字段不会写出
+    #[tokio::test]
+    async fn android_dislike_lists_survive_reading_and_republishing() {
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/sync/archive/fixtures/v4-dislikes");
+        let entries = serde_json::json!([
+            {"key":"artist:逃跑计划","kind":"ARTIST","suppressCount":null,"suppressUsed":0,"blockUntilMs":null,"permanent":true,"createdAtMs":1_764_000_000_000_i64,"updatedAtMs":1_764_000_000_500_i64,"title":"逃跑计划","subtitle":"歌手"},
+            {"key":"netease:1","kind":"SONG","suppressCount":0,"suppressUsed":0,"blockUntilMs":null,"permanent":false,"createdAtMs":1_764_000_001_000_i64,"updatedAtMs":1_764_000_001_000_i64,"title":null,"subtitle":null},
+            {"key":"netease:2","kind":"SONG","suppressCount":4,"suppressUsed":2,"blockUntilMs":1_764_900_000_000_i64,"permanent":false,"createdAtMs":1_764_000_002_000_i64,"updatedAtMs":1_764_000_003_000_i64,"title":"夜空中最亮的星","subtitle":null},
+        ]);
+        let deletions = serde_json::json!([
+            {"key":"artist:旧歌手","kind":"ARTIST","deletedAt":1_764_000_004_000_i64},
+            {"key":"netease:3","kind":"SONG","deletedAt":1_764_000_005_000_i64},
+        ]);
+        let assert_lists = |data: &SyncData| {
+            assert_eq!(data.extensions["dislikeEntries"], entries);
+            assert_eq!(data.extensions["dislikeDeletions"], deletions);
+        };
+
+        let manifest = std::fs::read(directory.join(MANIFEST_FILE)).unwrap();
+        let remote = load(&manifest, |path| {
+            std::future::ready(
+                std::fs::read(directory.join(path)).map_err(|error| invalid(&error.to_string())),
+            )
+        })
+        .await
+        .unwrap()
+        .data;
+        assert_lists(&remote);
+
+        // 桌面端自己没有名单，合并后既不能丢条目，也不能因为顺序不同反复上传
+        let merged = crate::sync::merge::three_way_merge(
+            &SyncData::default(),
+            &remote,
+            0,
+            &Default::default(),
+        );
+        assert_lists(&merged);
+        assert_eq!(merged.extensions, remote.extensions);
+
+        let republished = v4::prepare(&merged, None).unwrap();
+        let reread = load(&republished.content, |path| {
+            std::future::ready(
+                republished
+                    .objects
+                    .get(&path)
+                    .cloned()
+                    .ok_or_else(|| invalid("missing object")),
+            )
+        })
+        .await
+        .unwrap();
+        assert_lists(&reread.data);
+
+        for name in ["legacy.bin", "legacy.json"] {
+            let content = std::fs::read(directory.join(name)).unwrap();
+            let legacy = crate::sync::serializer::deserialize(&content).unwrap();
+            let merged = crate::sync::merge::three_way_merge(
+                &SyncData::default(),
+                &legacy,
+                0,
+                &Default::default(),
+            );
+            assert_lists(&merged);
         }
     }
 
@@ -1703,7 +2105,7 @@ mod tests {
             )]),
             ..Default::default()
         };
-        let prepared = prepare(&data, None).unwrap();
+        let prepared = v4::prepare(&data, None).unwrap();
         let loaded = load(&prepared.content, |path| {
             std::future::ready(
                 prepared
@@ -1731,6 +2133,147 @@ mod tests {
         assert!(loaded.data.extensions[LEGACY_CANDIDATES]
             .as_array()
             .is_some_and(|items| !items.is_empty()));
+    }
+
+    async fn reload(prepared: &PreparedArchive) -> SyncData {
+        load(&prepared.content, |path| {
+            std::future::ready(
+                prepared
+                    .objects
+                    .get(&path)
+                    .cloned()
+                    .ok_or_else(|| invalid("missing test object")),
+            )
+        })
+        .await
+        .unwrap()
+        .data
+    }
+
+    fn playlist(id: usize, song: SyncSong) -> SyncPlaylist {
+        SyncPlaylist {
+            id: id.to_string(),
+            name: format!("playlist {id}"),
+            songs: vec![song],
+            created_at: 0,
+            modified_at: 0,
+            is_deleted: false,
+            song_order_version: 1,
+        }
+    }
+
+    /// 同一首歌出现在很多歌单里时，归档只存一份歌词；按份展开会超过 32 MiB 预算
+    #[tokio::test]
+    async fn lyrics_shared_by_many_containers_are_archived_once() {
+        let lyric = "[00:01.00]line\n".repeat(70_000);
+        let song = SyncSong {
+            id: "1".into(),
+            album: "netease".into(),
+            matched_lyric: Some(lyric.clone()),
+            original_lyric: Some(String::new()),
+            lyric_sync_edited: Some(true),
+            lyric_sync_revision: 5,
+            ..Default::default()
+        };
+        let copies = MAX_METADATA_BYTES / lyric.len() + 1;
+        let data = SyncData {
+            playlists: (1..=copies).map(|id| playlist(id, song.clone())).collect(),
+            favorite_playlists: vec![serde_json::from_value(serde_json::json!({
+                "id": "9", "name": "favorite", "source": "netease", "songs": [song]
+            }))
+            .unwrap()],
+            recent_plays: vec![serde_json::from_value(serde_json::json!({
+                "songId": 1, "song": song, "playedAt": 1, "deviceId": "desktop"
+            }))
+            .unwrap()],
+            ..Default::default()
+        };
+
+        let prepared = v4::prepare(&data, None).unwrap();
+        let manifest: V4Manifest = proto_decode(&envelope(&prepared.content).unwrap().1).unwrap();
+        assert!((manifest.original.unwrap().raw_bytes as usize) < lyric.len() * 2);
+
+        let restored = reload(&prepared).await;
+        assert_eq!(restored.playlists.len(), copies);
+        for song in restored
+            .playlists
+            .iter()
+            .flat_map(|playlist| &playlist.songs)
+            .chain(&restored.favorite_playlists[0].songs)
+            .chain([&restored.recent_plays[0].song])
+        {
+            assert_eq!(song.matched_lyric.as_ref(), Some(&lyric));
+            assert_eq!(song.original_lyric.as_deref(), Some(""));
+            assert_eq!(song.lyric_sync_revision, 5);
+        }
+    }
+
+    /// 旧歌词候选只保留身份和歌词；旧版桌面端写入的完整元数据也收敛成同一份
+    #[tokio::test]
+    async fn legacy_lyric_candidates_ignore_display_metadata() {
+        let song = |name: &str, added_at: i64, lyric: &str| SyncSong {
+            id: "1".into(),
+            album: "netease".into(),
+            name: name.into(),
+            added_at,
+            cover_url: format!("https://example.com/{added_at}.jpg"),
+            matched_lyric: Some(lyric.into()),
+            sync_metadata_version: 1,
+            ..Default::default()
+        };
+        let data = SyncData {
+            playlists: vec![
+                playlist(1, song("first", 1, "same")),
+                playlist(2, song("second", 2, "same")),
+                playlist(3, song("third", 3, "different")),
+            ],
+            extensions: Map::from_iter([(
+                LEGACY_CANDIDATES.into(),
+                serde_json::json!([song("stored by an older desktop", 4, "same")]),
+            )]),
+            ..Default::default()
+        };
+
+        let restored = reload(&v4::prepare(&data, None).unwrap()).await;
+        let candidates = restored.extensions[LEGACY_CANDIDATES].as_array().unwrap();
+        assert_eq!(candidates.len(), 2);
+        assert!(candidates.iter().all(|candidate| candidate["name"] == ""));
+
+        // 候选形状在读取和合并之间保持一致，否则没有改动也会重新上传
+        let merged = crate::sync::merge::three_way_merge(&data, &restored, 0, &Default::default());
+        assert_eq!(
+            merged.extensions[LEGACY_CANDIDATES],
+            restored.extensions[LEGACY_CANDIDATES]
+        );
+        assert!(!crate::sync::merge::has_data_changed(
+            &restored,
+            &crate::sync::merge::three_way_merge(&restored, &restored, 0, &Default::default())
+        ));
+    }
+
+    /// 旧 JSON 备份里的整数可能是字符串，候选仍要能迁移进归档
+    #[tokio::test]
+    async fn legacy_json_candidates_with_string_integers_still_migrate() {
+        let data = decode_legacy_json(serde_json::json!({
+            LEGACY_CANDIDATES: [{
+                "id": "1",
+                "album": "netease",
+                "durationMs": "215000",
+                "addedAt": "1764000000000",
+                "syncMetadataVersion": "1",
+                "lyricSyncRevision": "0",
+                "matchedSongId": 42,
+                "matchedLyric": "kept"
+            }]
+        }))
+        .unwrap();
+
+        let restored = reload(&v4::prepare(&data, None).unwrap()).await;
+        let candidates = restored.extensions[LEGACY_CANDIDATES].as_array().unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0]["id"], 1);
+        assert_eq!(candidates[0]["matchedSongId"], "42");
+        assert_eq!(candidates[0]["matchedLyric"], "kept");
     }
 
     #[tokio::test]
@@ -1762,7 +2305,7 @@ mod tests {
         });
         data.extensions
             .insert("lyricOverrides".into(), serde_json::json!([committed]));
-        let prepared = prepare(&data, None).unwrap();
+        let prepared = v4::prepare(&data, None).unwrap();
         let restored = load(&prepared.content, |path| {
             std::future::ready(
                 prepared
@@ -1790,7 +2333,7 @@ mod tests {
 
     #[tokio::test]
     async fn corrupted_or_missing_remote_object_never_applies_partial_data() {
-        let prepared = prepare(&SyncData::default(), None).unwrap();
+        let prepared = v4::prepare(&SyncData::default(), None).unwrap();
         assert!(load(&prepared.content, |_| std::future::ready(Ok(vec![0])))
             .await
             .is_err());
@@ -1805,6 +2348,7 @@ mod tests {
     fn rejects_missing_and_future_v4_versions() {
         for (protocol, schema) in [(0, 1), (4, 0), (5, 1), (4, 2)] {
             let content = write_envelope(
+                V4_MAGIC,
                 &V4Manifest {
                     protocol,
                     schema,
@@ -1921,7 +2465,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let prepared = prepare(&data, None).unwrap();
+        let prepared = v4::prepare(&data, None).unwrap();
         let restored = load(&prepared.content, |path| {
             std::future::ready(
                 prepared

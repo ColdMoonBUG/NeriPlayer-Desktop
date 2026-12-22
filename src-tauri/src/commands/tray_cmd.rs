@@ -8,6 +8,11 @@
 //! 托盘与菜单句柄的方法会派发到主线程并等待执行完，调用时一律不持有 TRAY 锁，
 //! 否则主线程同时处理托盘事件时会互相等待
 
+#[cfg(target_os = "linux")]
+mod host;
+pub mod lightweight;
+pub mod page_visibility;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -47,6 +52,7 @@ const MAX_COVER_URL_BYTES: usize = 1_000_000;
 
 const STATE_EVENT: &str = "tray-popup:state";
 const SHOWN_EVENT: &str = "tray-popup:shown";
+const VOLUME_EVENT: &str = "media:volume-changed";
 const OPEN_NOW_PLAYING_EVENT: &str = "tray:open-now-playing";
 const TOGGLE_DESKTOP_LYRICS_EVENT: &str = "tray:toggle-desktop-lyrics";
 #[cfg(target_os = "macos")]
@@ -55,8 +61,6 @@ const QUIT_EVENT: &str = "tray:quit";
 
 static TRAY: Mutex<Option<TrayRuntime>> = Mutex::new(None);
 static QUITTING: AtomicBool = AtomicBool::new(false);
-/// 主窗口是否被收进托盘（WebView2 页面已设为不可见，重新显示时要恢复）
-static MAIN_HIDDEN: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -66,6 +70,14 @@ pub struct TrayTrack {
     pub artist: String,
     #[serde(default)]
     pub cover_url: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TitleTrack {
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -88,6 +100,10 @@ pub struct TraySnapshot {
     pub texts: HashMap<String, String>,
     #[serde(default)]
     pub track: Option<TrayTrack>,
+    /// 当前曲目，不看有没有播放会话，只用于主窗口标题：网络曲目加载途中暂停会清掉播放会话、
+    /// 托盘随之不显示曲目，但窗口标题应保留歌名
+    #[serde(default)]
+    pub current_track: Option<TitleTrack>,
     #[serde(default)]
     pub theme: TrayTheme,
     #[serde(default)]
@@ -349,6 +365,10 @@ fn sanitize(snapshot: &mut TraySnapshot) {
             track.cover_url.clear();
         }
     }
+    if let Some(track) = snapshot.current_track.as_mut() {
+        track.title = truncate_chars(track.title.trim(), 200);
+        track.artist = truncate_chars(track.artist.trim(), 200);
+    }
     if snapshot.show_menu_bar_lyrics && snapshot.track.is_some() {
         let text: String = snapshot
             .menu_bar_lyric
@@ -387,34 +407,25 @@ fn popup_origin(anchor: (i32, i32), size: (i32, i32), area: (i32, i32, i32, i32)
     )
 }
 
-/// 托盘收起主窗口时告诉 WebView2 页面不可见（同最小化）：否则看不见的页面仍按满帧率跑动画
-fn set_page_visible(window: &WebviewWindow, visible: bool) {
-    #[cfg(windows)]
-    {
-        let result = window.with_webview(move |webview| {
-            // SAFETY: with_webview 的回调在 UI 线程上执行，控制器在窗口存活期间有效
-            if let Err(error) = unsafe { webview.controller().SetIsVisible(visible) } {
-                log::warn!(target: "tray", "WebView2 visibility not set to {visible}: {error}");
-            }
-        });
-        if let Err(error) = result {
-            log::warn!(target: "tray", "could not reach the webview to set visibility: {error}");
-        }
-    }
-    #[cfg(not(windows))]
-    let _ = (window, visible);
-}
-
 pub fn show_main_window(app: &AppHandle) {
+    if lightweight::request(app, lightweight::Request::Show) {
+        return;
+    }
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
-    if MAIN_HIDDEN.swap(false, Ordering::AcqRel) {
-        set_page_visible(&window, true);
-    }
+    page_visibility::reveal(&window);
+    // 渲染进程崩溃且自动重新加载用完时页面是空白的：用户从托盘、启动器再打开时重新加载
+    crate::startup::webview_failure::revive_if_dead(&window);
     let _ = window.unminimize();
     let _ = window.show();
     let _ = window.set_focus();
+    notify_shown(app);
+}
+
+/// 告诉页面窗口已显示，轻量模式据此取消释放
+fn notify_shown(app: &AppHandle) {
+    let _ = app.emit_to("main", "tray:shown", ());
 }
 
 /// 关闭主窗口 = 收进托盘，播放继续
@@ -426,18 +437,24 @@ pub fn hide_main_window(app: &AppHandle) {
         return;
     }
     let _ = window.hide();
-    if !MAIN_HIDDEN.swap(true, Ordering::AcqRel) {
-        set_page_visible(&window, false);
+    page_visibility::enter_tray(&window);
+}
+
+/// 开机自启留在托盘：主窗口从没显示过，直接按收进托盘处理，看不见的页面不再按满帧率渲染
+pub fn keep_main_window_in_tray(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        page_visibility::enter_tray(&window);
     }
 }
 
 /// 主窗口被其他途径（前端 show、系统切换）重新显示并获得焦点时，补上恢复页面渲染
 pub fn main_window_focused(app: &AppHandle) {
-    if !MAIN_HIDDEN.swap(false, Ordering::AcqRel) {
+    let Some(window) = app.get_webview_window("main") else {
         return;
-    }
-    if let Some(window) = app.get_webview_window("main") {
-        set_page_visible(&window, true);
+    };
+    if page_visibility::in_tray() && window.is_visible().unwrap_or(false) {
+        page_visibility::reveal(&window);
+        notify_shown(app);
     }
 }
 
@@ -486,7 +503,78 @@ fn build_native_menu(app: &AppHandle) -> tauri::Result<(Menu<Wry>, NativeMenu)> 
     Ok((menu, items))
 }
 
-pub fn setup(app: &tauri::App) -> tauri::Result<()> {
+/// 托盘对象是否建好。登录时桌面面板可能还没起来，开机自启只看这一项
+pub fn is_created() -> bool {
+    TRAY.lock().is_some()
+}
+
+/// 托盘图标此刻有没有地方显示；没有时关闭主窗口要直接退出，否则窗口收起后再也找不回来
+pub fn is_available() -> bool {
+    is_created() && host_present()
+}
+
+#[cfg(target_os = "linux")]
+fn host_present() -> bool {
+    host::present()
+}
+
+/// Windows 与 macOS 的托盘由系统提供，一直都在
+#[cfg(not(target_os = "linux"))]
+fn host_present() -> bool {
+    true
+}
+
+/// libappindicator-sys 依次尝试打开的库，顺序与它一致；后两个无版本号的名字来自它的 backcompat 特性（tray-icon 开启）
+#[cfg(any(target_os = "linux", test))]
+const APPINDICATOR_LIBRARIES: [&str; 4] = [
+    "libayatana-appindicator3.so.1",
+    "libappindicator3.so.1",
+    "libayatana-appindicator3.so",
+    "libappindicator3.so",
+];
+
+/// 按 libappindicator-sys 的顺序逐个尝试，返回第一个打开成功的库名；全部失败时列出每个库的原因
+#[cfg(any(target_os = "linux", test))]
+fn find_appindicator(
+    mut open: impl FnMut(&str) -> Result<(), String>,
+) -> Result<&'static str, String> {
+    let mut failures = Vec::with_capacity(APPINDICATOR_LIBRARIES.len());
+    for name in APPINDICATOR_LIBRARIES {
+        match open(name) {
+            Ok(()) => return Ok(name),
+            Err(reason) => failures.push(format!("{name}: {reason}")),
+        }
+    }
+    Err(format!(
+        "no AppIndicator library could be loaded ({})",
+        failures.join("; ")
+    ))
+}
+
+/// Linux 托盘图标靠 libappindicator-sys 在运行时 dlopen AppIndicator 库，它打不开时直接 panic，
+/// 上层拿不到错误，应用启动即退出（#129：系统里没装这个库，或 AppImage 内置的旧 GLib
+/// 满足不了系统库的符号）。建托盘前先按同样的方式打开一遍，打不开就当作没有托盘
+#[cfg(target_os = "linux")]
+fn ensure_appindicator_loadable() -> Result<(), String> {
+    let name = find_appindicator(|name| {
+        // 与 libappindicator-sys 用同一版 libloading（RTLD_LAZY | RTLD_LOCAL），探测结果才与它随后的加载一致
+        let library =
+            unsafe { libloading::Library::new(name) }.map_err(|error| error.to_string())?;
+        // 不卸载：libappindicator-sys 随后打开同名库时直接复用这次加载的结果
+        std::mem::forget(library);
+        Ok(())
+    })?;
+    log::info!(target: "tray", "AppIndicator library loaded: {name}");
+    Ok(())
+}
+
+pub fn setup(app: &tauri::App) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    ensure_appindicator_loadable()?;
+    build(app).map_err(|error| error.to_string())
+}
+
+fn build(app: &tauri::App) -> tauri::Result<()> {
     let handle = app.handle().clone();
     let native = if USE_POPUP {
         None
@@ -524,9 +612,21 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+/// 换成所选的应用图标；macOS 菜单栏用的是单色模板图，不跟着换
+#[cfg(not(target_os = "macos"))]
+pub fn set_icon(app: &AppHandle, icon: Option<tauri::image::Image<'_>>) {
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return;
+    };
+    if let Err(error) = tray.set_icon(icon) {
+        log::warn!(target: "tray", "tray icon not changed: {error}");
+    }
+}
+
 fn handle_icon_event(app: &AppHandle, event: TrayIconEvent) {
     // 光标移到图标上就预建面板：WebView 创建、页面加载要几百毫秒，等到右键再建会明显迟滞
     if USE_POPUP
+        && !lightweight::active()
         && matches!(
             event,
             TrayIconEvent::Enter { .. } | TrayIconEvent::Move { .. }
@@ -554,30 +654,47 @@ fn handle_icon_event(app: &AppHandle, event: TrayIconEvent) {
     }
 }
 
+pub fn send_main_event(app: &AppHandle, name: &'static str, payload: serde_json::Value) {
+    if lightweight::request(app, lightweight::Request::Event(name, &payload)) {
+        return;
+    }
+    emit_to_main(app, name, payload);
+}
+
+/// 桌面环境改了音量：引擎已经生效，这里让页面的滑块和设置跟上
+pub fn volume_changed(app: &AppHandle, volume: f64) {
+    if lightweight::request(app, lightweight::Request::Volume(volume)) {
+        return;
+    }
+    let (name, payload) = volume_event(volume);
+    emit_to_main(app, name, payload);
+}
+
+fn volume_event(volume: f64) -> (&'static str, serde_json::Value) {
+    (VOLUME_EVENT, serde_json::json!({ "volume": volume }))
+}
+
+fn emit_to_main(app: &AppHandle, name: &'static str, payload: serde_json::Value) {
+    if let Err(error) = app.emit_to("main", name, payload) {
+        log::warn!(target: "tray", "could not deliver {name}: {error}");
+    }
+}
+
 /// 托盘菜单、面板共用的动作分发
 fn handle_action(app: &AppHandle, action: &str) {
+    use serde_json::Value::Null;
     match action {
-        "previous" => {
-            let _ = app.emit_to("main", "media:previous", ());
-        }
-        "toggle" => {
-            let _ = app.emit_to("main", "media:toggle", ());
-        }
-        "next" => {
-            let _ = app.emit_to("main", "media:next", ());
-        }
+        "previous" => send_main_event(app, "media:previous", Null),
+        "toggle" => send_main_event(app, "media:toggle", Null),
+        "next" => send_main_event(app, "media:next", Null),
         "now-playing" => {
             show_main_window(app);
-            let _ = app.emit_to("main", OPEN_NOW_PLAYING_EVENT, ());
+            send_main_event(app, OPEN_NOW_PLAYING_EVENT, Null);
         }
         "show-main" => show_main_window(app),
-        "desktop-lyrics" => {
-            let _ = app.emit_to("main", TOGGLE_DESKTOP_LYRICS_EVENT, ());
-        }
+        "desktop-lyrics" => send_main_event(app, TOGGLE_DESKTOP_LYRICS_EVENT, Null),
         #[cfg(target_os = "macos")]
-        "menu-bar-lyrics" => {
-            let _ = app.emit_to("main", TOGGLE_MENU_BAR_LYRICS_EVENT, ());
-        }
+        "menu-bar-lyrics" => send_main_event(app, TOGGLE_MENU_BAR_LYRICS_EVENT, Null),
         "quit" => request_quit(app),
         _ => log::warn!(target: "tray", "unknown tray action: {action}"),
     }
@@ -589,14 +706,18 @@ pub fn request_quit(app: &AppHandle) {
         return;
     }
     hide_popup(app);
-    if app.get_webview_window("main").is_none() || app.emit_to("main", QUIT_EVENT, ()).is_err() {
+    let flushing_in_rust = lightweight::quit_if_unloaded(app);
+    if !flushing_in_rust
+        && (app.get_webview_window("main").is_none()
+            || app.emit_to("main", QUIT_EVENT, ()).is_err())
+    {
         app.exit(0);
         return;
     }
     let app = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(QUIT_FLUSH_TIMEOUT);
-        log::warn!(target: "tray", "main window did not finish flushing in time, exiting anyway");
+        log::warn!(target: "tray", "playback state did not finish flushing in time, exiting anyway");
         app.exit(0);
     });
 }
@@ -615,6 +736,23 @@ fn hide_popup(app: &AppHandle) {
             runtime.popup_hidden_at = Some(Instant::now());
         }
     }
+    release_hidden_popup(app);
+}
+
+fn release_hidden_popup(app: &AppHandle) {
+    if !USE_POPUP || !lightweight::active() {
+        return;
+    }
+    let Some(window) = app.get_webview_window(POPUP_LABEL) else {
+        return;
+    };
+    let pending_open = TRAY
+        .lock()
+        .as_ref()
+        .is_some_and(|runtime| runtime.popup_anchor.is_some());
+    if !pending_open && !window.is_visible().unwrap_or(true) {
+        let _ = window.destroy();
+    }
 }
 
 fn toggle_popup(app: &AppHandle, anchor: PhysicalPosition<f64>) {
@@ -624,13 +762,17 @@ fn toggle_popup(app: &AppHandle, anchor: PhysicalPosition<f64>) {
         let Some(runtime) = guard.as_mut() else {
             return;
         };
+        let just_hidden = runtime
+            .popup_hidden_at
+            .is_some_and(|at| at.elapsed() < REOPEN_GUARD);
+        // 轻量模式下失焦隐藏会顺带销毁面板；这次点击本意是关掉它，不再新建
+        if window.is_none() && just_hidden {
+            return;
+        }
         if window.is_none() || !runtime.popup_ready {
             // 页面就绪后在最后一次右键的位置弹出
             runtime.popup_anchor = Some(anchor);
         }
-        let just_hidden = runtime
-            .popup_hidden_at
-            .is_some_and(|at| at.elapsed() < REOPEN_GUARD);
         (runtime.popup_ready, just_hidden)
     };
     let Some(window) = window.filter(|_| ready) else {
@@ -895,6 +1037,7 @@ pub fn publish_tray_snapshot(
 ) -> AppResult<()> {
     require_window(&window, "main")?;
     sanitize(&mut snapshot);
+    crate::window_title::update(&app, window_title_track(&snapshot));
     {
         let mut guard = TRAY.lock();
         let Some(runtime) = guard.as_mut() else {
@@ -904,6 +1047,14 @@ pub fn publish_tray_snapshot(
     }
     refresh(&app);
     Ok(())
+}
+
+/// 窗口标题取当前曲目而不是托盘曲目：后者只在有播放会话时才有
+fn window_title_track(snapshot: &TraySnapshot) -> Option<(&str, &str)> {
+    snapshot
+        .current_track
+        .as_ref()
+        .map(|track| (track.title.as_str(), track.artist.as_str()))
 }
 
 #[tauri::command]
@@ -943,6 +1094,8 @@ pub fn tray_popup_ready(
     });
     if let Some(anchor) = anchor {
         show_popup(&app, &window, anchor);
+    } else {
+        release_hidden_popup(&app);
     }
     Ok(())
 }
@@ -951,6 +1104,11 @@ pub fn tray_popup_ready(
 pub fn tray_popup_action(app: AppHandle, window: WebviewWindow, action: String) -> AppResult<()> {
     require_window(&window, POPUP_LABEL)?;
     match action.as_str() {
+        // request_quit 先标记正在退出，再隐藏面板，避免最后一个 WebView 销毁时抢在落盘前退出。
+        "quit" => {
+            request_quit(&app);
+            return Ok(());
+        }
         // 切歌、播放暂停后面板保持打开，方便连续操作
         "previous" | "toggle" | "next" => {}
         _ => hide_popup(&app),
@@ -968,6 +1126,12 @@ pub fn quit_app(app: AppHandle, window: WebviewWindow) -> AppResult<()> {
     QUITTING.store(true, Ordering::Release);
     app.exit(0);
     Ok(())
+}
+
+/// 前端的关闭处理拿到窗口关闭的决定权：托盘不可用时它要走退出流程，而不是只落盘等着收进托盘
+#[tauri::command]
+pub fn tray_available() -> bool {
+    is_available()
 }
 
 #[cfg(test)]
@@ -991,6 +1155,43 @@ mod tests {
             is_playing,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn appindicator_probe_stops_at_first_loadable_library() {
+        let mut attempts = Vec::new();
+        let found = find_appindicator(|name| {
+            attempts.push(name.to_string());
+            if name == "libappindicator3.so.1" {
+                Ok(())
+            } else {
+                Err("cannot open shared object file".into())
+            }
+        });
+        assert_eq!(found, Ok("libappindicator3.so.1"));
+        assert_eq!(
+            attempts,
+            ["libayatana-appindicator3.so.1", "libappindicator3.so.1"]
+        );
+    }
+
+    #[test]
+    fn appindicator_probe_reports_every_failure_instead_of_panicking() {
+        let mut attempts = 0;
+        let error = find_appindicator(|name| {
+            attempts += 1;
+            Err(if name.starts_with("libayatana") {
+                "/usr/lib/libdbusmenu-glib.so.4: undefined symbol: g_once_init_leave_pointer".into()
+            } else {
+                format!("{name}: cannot open shared object file")
+            })
+        })
+        .unwrap_err();
+        assert_eq!(attempts, APPINDICATOR_LIBRARIES.len());
+        for name in APPINDICATOR_LIBRARIES {
+            assert!(error.contains(&format!("{name}: ")), "{error}");
+        }
+        assert!(error.contains("g_once_init_leave_pointer"), "{error}");
     }
 
     #[test]
@@ -1111,6 +1312,26 @@ mod tests {
         runtime.snapshot.show_menu_bar_lyrics = false;
         assert_eq!(runtime.take_menu_bar_title_update(), Some(String::new()));
         assert_eq!(runtime.take_menu_bar_title_update(), None);
+    }
+
+    #[test]
+    fn window_title_keeps_the_track_while_the_tray_has_no_session() {
+        let mut snapshot = TraySnapshot {
+            track: None,
+            current_track: Some(TitleTrack {
+                title: "  Song ".into(),
+                artist: "Artist".into(),
+            }),
+            ..Default::default()
+        };
+        sanitize(&mut snapshot);
+        assert_eq!(window_title_track(&snapshot), Some(("Song", "Artist")));
+        snapshot.current_track = None;
+        assert_eq!(
+            window_title_track(&snapshot),
+            None,
+            "没有当前曲目时回退应用名"
+        );
     }
 
     #[test]

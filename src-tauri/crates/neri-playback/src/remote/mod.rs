@@ -1,7 +1,7 @@
 use reqwest::header::{CONTENT_RANGE, RANGE, REFERER, USER_AGENT};
 use reqwest::StatusCode;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -20,6 +20,7 @@ use symphonia::default::{get_codecs, get_probe};
 
 use crate::pcm::{PcmSeekError, PcmSource};
 use neri_common::error::{AppError, AppResult};
+use neri_platform::api::youtube::playback::redirect::{self, RedirectRoute};
 
 // 按职责拆分的子模块，通过 `use super::*` 共享本模块的类型与常量
 mod cache;
@@ -29,8 +30,8 @@ mod prefetch;
 mod probe;
 mod seek_index;
 mod source;
-pub use cache::prune_remote_audio_cache;
 use cache::*;
+pub use cache::{prune_remote_audio_cache, published_audio};
 pub use decoder::{SourceAudioInfo, SymphoniaAudioDecoder};
 use fetch::*;
 use prefetch::*;
@@ -51,14 +52,18 @@ const REMOTE_PREFETCH_BLOCK_BYTES: u64 = 512 * 1024;
 /// 预取流水线并发数：单流有效吞吐可低于码率（实机 65-430KB/s < 356KB/s），
 /// 多条并发请求掩盖单请求延迟；受 prefetch_target 窗口约束不会过量拉取
 const REMOTE_PREFETCH_CONCURRENCY: usize = 3;
+/// 单连接比码率慢时最多加到这么多条（与浏览器对同一主机的上限一致）
+const REMOTE_PREFETCH_MAX_CONCURRENCY: usize = 6;
 const REMOTE_FRAGMENTED_SEEK_BLOCK_BYTES: u64 = 8 * 1024 * 1024;
 const REMOTE_DECODER_BUFFER_BYTES: usize = 128 * 1024;
 /// virtual-body 远程 demuxer 缓冲：需覆盖单段 moof+mdat 回跳
 const REMOTE_VIRTUAL_DECODER_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 const REMOTE_MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 // 超长媒体按 bitrate 估算时 low/target 会落到 min；抬高下限保证首帧 moov+音频够解码
-const REMOTE_PREFETCH_LOW_WATER_MS: u64 = 5_000;
-const REMOTE_PREFETCH_TARGET_MS: u64 = 15_000;
+//
+// 网速常在几十秒内大起大落：低水位要留够一次掉速，快的时候多存一些
+const REMOTE_PREFETCH_LOW_WATER_MS: u64 = 20_000;
+const REMOTE_PREFETCH_TARGET_MS: u64 = 45_000;
 const REMOTE_PREFETCH_MIN_LOW_WATER_BYTES: u64 = 256 * 1024;
 const REMOTE_PREFETCH_MAX_LOW_WATER_BYTES: u64 = 8 * 1024 * 1024;
 const REMOTE_PREFETCH_MIN_TARGET_BYTES: u64 = 1024 * 1024;
@@ -84,10 +89,18 @@ const REMOTE_REQUEST_TIMEOUT_CEILING: Duration = Duration::from_secs(60);
 /// 上限 1MB 防止快网把单请求撑到超时边缘
 const REMOTE_MIN_BLOCK_BYTES: u64 = 64 * 1024;
 const REMOTE_ADAPTIVE_MAX_BLOCK_BYTES: u64 = 1024 * 1024;
+/// 416 缩块重试的下限（对齐 Android ResumableHttpRangeSupport 的 128KiB）
+const REMOTE_RANGE_SHRINK_MIN_BYTES: u64 = 128 * 1024;
 /// 自适应选块目标：按近期吞吐估计，块应能在 ~8s 内完成（远小于超时预算）
 const REMOTE_BLOCK_FILL_TARGET_SECS: u64 = 8;
+/// 马上要读到的部分用更小的块，几条 lane 交替推进，读头不用等一大块慢慢到
+const REMOTE_URGENT_FILL_TARGET_SECS: u64 = 2;
 /// 吞吐 EWMA 新样本权重（百分数）：0.3 兼顾收敛速度与抗单样本抖动
 const THROUGHPUT_EWMA_NEW_WEIGHT_PERCENT: u64 = 30;
+/// 单个请求每传这么久记一次吞吐样本：等整块下完才记，掉速要十几秒后才反应得过来
+const THROUGHPUT_SAMPLE_WINDOW: Duration = Duration::from_secs(2);
+/// 请求末尾不足一个采样窗口的零头短于此就不记，避免几毫秒的样本带偏估计
+const THROUGHPUT_MIN_TAIL_SAMPLE: Duration = Duration::from_millis(500);
 /// 失败样本至少跑满该时长才计入吞吐估计：瞬时连接错误会注入天价上界样本
 const THROUGHPUT_FAILURE_MIN_ELAPSED_MS: u64 = 3_000;
 /// 需求读连续失败上限：超时/传输中断类错误折半重试，
@@ -111,6 +124,74 @@ fn playback_user_agent(url: &str) -> &'static str {
     } else {
         PLAYBACK_USER_AGENT
     }
+}
+
+/// 每个播放代际最近起播的候选和被远端 403 拒绝的直链。断流时据此告诉前端正在放的直链被拒，
+/// 前端才会把它交回解析端作废令牌，而不只是原样重新解析。
+/// 同一代际会依次试多个候选（直链、HLS、播放缓存、本地文件）：前一条被拒，不代表后来正在放的那条也被拒
+struct GenerationMark {
+    generation: u64,
+    opened: Option<String>,
+    forbidden: Option<String>,
+}
+
+const MAX_MARKED_GENERATIONS: usize = 16;
+static REMOTE_MARKS: Mutex<VecDeque<GenerationMark>> = Mutex::new(VecDeque::new());
+
+fn update_mark(generation: u64, update: impl FnOnce(&mut GenerationMark)) {
+    if generation == 0 {
+        return;
+    }
+    let Ok(mut marks) = REMOTE_MARKS.lock() else {
+        return;
+    };
+    let index = match marks.iter().position(|mark| mark.generation == generation) {
+        Some(index) => index,
+        None => {
+            marks.push_back(GenerationMark {
+                generation,
+                opened: None,
+                forbidden: None,
+            });
+            while marks.len() > MAX_MARKED_GENERATIONS {
+                marks.pop_front();
+            }
+            marks.len() - 1
+        }
+    };
+    update(&mut marks[index]);
+}
+
+/// 每个候选起播前登记，locator 是它的直链、文件路径或缓存键。HLS、播放缓存和本地文件不经
+/// RemoteAudioSource，不登记的话前一个直链候选的 403 会被算到它们头上
+pub fn note_playback_candidate(generation: u64, locator: &str) {
+    update_mark(generation, |mark| {
+        mark.opened = Some(locator.to_owned());
+        mark.forbidden = None;
+    });
+}
+
+/// 已经换成别的候选时，旧候选迟到的拒绝不再记
+fn note_remote_forbidden(generation: u64, url: &str) {
+    update_mark(generation, |mark| {
+        if mark.opened.as_deref().is_none_or(|opened| opened == url) {
+            mark.forbidden = Some(url.to_owned());
+        }
+    });
+}
+
+/// 这次播放请求正在拉的远程直链是否被远端明确 403 过
+pub fn forbidden_in_generation(generation: u64) -> bool {
+    REMOTE_MARKS.lock().is_ok_and(|marks| {
+        marks.iter().any(|mark| {
+            mark.generation == generation
+                && mark.forbidden.as_deref().is_some_and(|forbidden| {
+                    mark.opened
+                        .as_deref()
+                        .is_none_or(|opened| opened == forbidden)
+                })
+        })
+    })
 }
 
 fn summarize_remote_error(error: &dyn std::fmt::Display) -> String {
@@ -158,7 +239,7 @@ impl Drop for CacheStaging {
 
 #[derive(Clone)]
 pub struct RemoteAudioSource {
-    inner: Arc<RemoteAudioInner>,
+    inner: Arc<RemoteAudioView>,
     pos: u64,
     access_mode: RemoteAccessMode,
     read_cancellation: Option<RemoteReadCancellation>,
@@ -267,6 +348,36 @@ impl RemoteAccessMode {
     }
 }
 
+/// 一个解码器看到的流：下载与缓存在 `shared` 里共用，逻辑↔物理地址的映射各自一份。
+///
+/// 换输出设备时旧解码器还开着，新会话没建成要由它接着读：映射若也共用，
+/// 新会话改过的落点会让它读到别处的字节。
+struct RemoteAudioView {
+    shared: Arc<RemoteAudioInner>,
+    /// demuxer 打开阶段：对 isomp4 隐藏 seekable，避免扫完整 mdat
+    demuxer_open_sequential: AtomicBool,
+    /// 虚拟 body：逻辑 header_end 对应的远端 moof 起点；0 表示关闭
+    virtual_body_origin: AtomicU64,
+}
+
+impl RemoteAudioView {
+    fn new(shared: Arc<RemoteAudioInner>, demuxer_open_sequential: bool) -> Arc<Self> {
+        Arc::new(Self {
+            shared,
+            demuxer_open_sequential: AtomicBool::new(demuxer_open_sequential),
+            virtual_body_origin: AtomicU64::new(0),
+        })
+    }
+}
+
+impl std::ops::Deref for RemoteAudioView {
+    type Target = RemoteAudioInner;
+
+    fn deref(&self) -> &RemoteAudioInner {
+        &self.shared
+    }
+}
+
 struct RemoteAudioInner {
     client: reqwest::Client,
     url: String,
@@ -290,22 +401,21 @@ struct RemoteAudioInner {
     cache_finalize_started: AtomicBool,
     /// 预取世代：seek 时 +1，旧预取任务看到后立刻停
     prefetch_epoch: AtomicU64,
+    prefetch_lanes: Mutex<PrefetchLanes>,
     /// 远端已明确拒绝访问（HTTP 403/401，直链过期/风控）：
     /// 该状态对本直链是永久的，置位后停止一切新预取，
     /// 避免每次读都重新孵化注定 403 的后台请求
     remote_forbidden: AtomicBool,
-    /// demuxer 打开阶段：对 isomp4 隐藏 seekable，避免扫完整 mdat
-    demuxer_open_sequential: AtomicBool,
-    /// 虚拟 body：逻辑 header_end 对应的远端 moof 起点；0 表示关闭
-    virtual_body_origin: AtomicU64,
     /// 粗粒度时间→字节映射（来自 sidx 或线性估算），长内容 seek 用
     seek_index: Mutex<Option<RemoteSeekIndex>>,
     /// 近期实测下行吞吐 EWMA（bytes/s）；0 表示尚无样本。
     /// 成功请求按 bytes/elapsed 混入；超时失败只允许向下修正（上界样本）
     throughput_ewma_bps: AtomicU64,
     /// 媒体码率估算（bytes/s，total_len/duration_hint）；0 表示未知。
-    /// 预取并发降级用：EWMA 低于码率说明链路喂不饱解码，带宽应让给需求读
+    /// 与单连接吞吐相比，决定要开几条预取连接
     bitrate_bps: u64,
+    /// 远端（代理）只接受的最大区间；0 表示没有限制。416 缩块成功后记下，本次播放后续的块不再先撞一次 416
+    range_block_cap: AtomicU64,
     playback_generation: Arc<AtomicU64>,
     expected_generation: u64,
 }
@@ -362,6 +472,21 @@ impl RemoteAudioInner {
             ewma_bps_after_failure(old, requested_bytes, elapsed_ms),
             Ordering::Release,
         );
+    }
+
+    fn limit_range_block(&self, accepted_len: u64) {
+        let _ = self
+            .range_block_cap
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cap| {
+                (cap == 0 || accepted_len < cap).then_some(accepted_len)
+            });
+    }
+
+    fn capped_block_bytes(&self, len: u64) -> u64 {
+        match self.range_block_cap.load(Ordering::Acquire) {
+            0 => len,
+            cap => len.min(cap),
+        }
     }
 
     fn playback_cancelled(&self) -> bool {
@@ -427,12 +552,6 @@ struct PrefetchWindow {
     target_bytes: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PrefetchPlan {
-    start: u64,
-    target_end: u64,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CacheMarker {
     Legacy {
@@ -465,5 +584,7 @@ struct ValidatedCacheStamp {
     sha256: String,
 }
 
+#[cfg(test)]
+mod streaming_tests;
 #[cfg(test)]
 mod tests;

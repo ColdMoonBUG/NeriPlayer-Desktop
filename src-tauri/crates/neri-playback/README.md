@@ -8,14 +8,15 @@
 
 | 模块 | 职责 |
 | --- | --- |
-| `player` | `PlayerEngine`：cpal 输出、控制循环、交叉淡化与无缝切换 |
+| `player` | `PlayerEngine`：cpal 输出、控制循环、交叉淡化与无缝切换；渲染线程优先级（Windows MMCSS、Linux 实时调度） |
 | `remote` | 远程拉流：分段并发预取、磁盘缓存、seek 索引、`SymphoniaAudioDecoder` |
 | `hls` | HLS 播放列表与分片（含加密分片） |
 | `decoder` / `ffmpeg` | symphonia 解码，以及运行时加载 FFmpeg 的兜底解码 |
-| `effects` / `dsp` / `dsp_settings` / `stretch` | 原生 DSP 音效链、参数与变速不变调 |
+| `effects` / `dsp` / `dsp_settings` / `stretch` | 原生 DSP 音效链、参数与变速不变调；写进设备前的输出级安全限幅 |
 | `analyzer` / `metrics` | 推给前端可视化的电平数据；输出回调与起播耗时指标 |
+| `insight` | 本地情绪分析：从音频的节奏、频谱、曲内动态、和声与歌词词义估计一首歌的情绪和速度 |
 | `queue` | 播放队列与随机/循环策略 |
-| `media_session` | 系统媒体会话（souvlaki） |
+| `media_session` | 系统媒体会话：Windows SMTC 与 macOS 正在播放经 souvlaki，Linux MPRIS 自己实现（`mpris/`） |
 | `runtime` | 宿主注入的 tokio 运行时；未注入时（单元测试）惰性创建独立运行时 |
 
 `build.rs` 用 `cc` 编译 `native/dsp`（C++17 DSP 引擎）和 `native/ffmpeg`（FFmpeg 运行时加载垫片，只依赖仓库内固定版本的头文件）。
@@ -36,14 +37,15 @@ Playback engine. Depends on `neri-common`, `neri-model`, and `neri-platform` (st
 
 | Module | Responsibility |
 | --- | --- |
-| `player` | `PlayerEngine`: cpal output, control loop, crossfade and gapless transitions |
+| `player` | `PlayerEngine`: cpal output, control loop, crossfade and gapless transitions; render thread priority (Windows MMCSS, Linux realtime scheduling) |
 | `remote` | Remote streaming: concurrent ranged prefetch, disk cache, seek index, `SymphoniaAudioDecoder` |
 | `hls` | HLS playlists and segments (including encrypted segments) |
 | `decoder` / `ffmpeg` | symphonia decoding and the runtime-loaded FFmpeg fallback |
-| `effects` / `dsp` / `dsp_settings` / `stretch` | Native DSP effect chain, parameters, and time stretching |
+| `effects` / `dsp` / `dsp_settings` / `stretch` | Native DSP effect chain, parameters, and time stretching; output-stage safety limiter before the device |
 | `analyzer` / `metrics` | Level data for frontend visualizers; output callback and startup latency metrics |
+| `insight` | On-device mood analysis: estimates moods and tempo from rhythm, spectrum, in-track dynamics, harmony, and lyric wording |
 | `queue` | Play queue with shuffle/repeat policies |
-| `media_session` | System media session (souvlaki) |
+| `media_session` | System media session: Windows SMTC and macOS Now Playing through souvlaki, Linux MPRIS implemented here (`mpris/`) |
 | `runtime` | Host-injected tokio runtime; falls back to a private runtime when none is installed (unit tests) |
 
 `build.rs` compiles `native/dsp` (C++17 DSP engine) and `native/ffmpeg` (runtime FFmpeg loader shim that only needs the pinned headers in the repository) with `cc`.

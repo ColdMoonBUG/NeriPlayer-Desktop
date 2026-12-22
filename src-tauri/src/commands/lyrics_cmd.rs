@@ -4,7 +4,7 @@ use neri_library::lyrics::manager::LyricsManager;
 use neri_library::lyrics::matcher::{LyricMatcher, MatchRequest, RankedMatch};
 use neri_library::lyrics::parser::{self, LyricLine};
 use neri_library::lyrics::sanitize;
-use neri_library::lyrics::{FetchedLyrics, LyricSource};
+use neri_library::lyrics::{FetchedLyrics, LyricSource, QqSongLyrics};
 use std::time::Instant;
 use tauri::ipc::Channel;
 use tauri::State;
@@ -24,6 +24,7 @@ pub async fn get_bili_subtitle_tracks(
     bvid: String,
     avid: Option<u64>,
     cid: Option<u64>,
+    hints: Option<super::settings_cmd::BiliSongHints>,
     state: State<'_, AppState>,
 ) -> AppResult<BiliSubtitleTracks> {
     let client = state.bilibili();
@@ -35,8 +36,9 @@ pub async fn get_bili_subtitle_tracks(
             login_required: true,
         });
     }
+    let hints = hints.unwrap_or_default();
     let (bvid, cid) =
-        super::settings_cmd::resolve_bili_playback_target(&client, bvid, avid, cid).await?;
+        super::settings_cmd::resolve_bili_subtitle_target(&client, bvid, avid, cid, &hints).await?;
     let subtitle = client.get_player_subtitles(&bvid, cid).await?;
     Ok(BiliSubtitleTracks {
         bvid,
@@ -102,6 +104,23 @@ pub async fn fetch_word_timed_lyrics(
         .fetch_word_timed_lyrics(&title, &artist, duration_ms)
         .await?;
     Ok(sanitize_fetched(fetched, &title, &artist))
+}
+
+/// 「获取歌曲信息」选中 QQ 结果后再取它的歌词：QQ 搜索只给元数据（对齐 Android），
+/// 开着逐词偏好时同时查 AMLL TTML，有逐字歌词就用它
+#[tauri::command]
+pub async fn fetch_qq_song_lyrics(
+    song_mid: String,
+    title: String,
+    artist: String,
+    duration_ms: u64,
+    prefer_word_timed: bool,
+    state: State<'_, AppState>,
+) -> AppResult<QqSongLyrics> {
+    // AMLL 歌词在后端选择前已经去掉制作信息和歌名行
+    LyricsManager::with_transport(state.transport("lyrics"), String::new())
+        .fetch_qq_song_lyrics(&song_mid, &title, &artist, duration_ms, prefer_word_timed)
+        .await
 }
 
 /// 在线取到的歌词去掉制作信息、歌名歌手标题行；用户自己的本地歌词文件原样保留
@@ -171,6 +190,8 @@ pub async fn fetch_lyrics(
     netease_id: Option<u64>,
     qq_song_mid: Option<String>,
     youtube_video_id: Option<String>,
+    album: Option<String>,
+    prefer_word_timed: Option<bool>,
     state: State<'_, AppState>,
 ) -> AppResult<FetchedLyrics> {
     let started = Instant::now();
@@ -186,6 +207,11 @@ pub async fn fetch_lyrics(
     let manager = LyricsManager::with_transport(
         state.transport("lyrics"),
         neri_platform::auth::cookie_jar::read_netease_csrf(&state.cookie_jar),
+    )
+    .with_netease(state.netease())
+    .with_match_preferences(
+        album.as_deref().unwrap_or_default(),
+        prefer_word_timed.unwrap_or(true),
     );
     let result = manager
         .fetch_lyrics(

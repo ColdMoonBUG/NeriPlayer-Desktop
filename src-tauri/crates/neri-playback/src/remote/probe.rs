@@ -175,13 +175,15 @@ pub(super) async fn probe_range_head(
     allow_early: bool,
 ) -> AppResult<ProbeHead> {
     let range_end = initial_block_bytes.max(1).saturating_sub(1);
-    let mut response = client
-        .get(url)
-        .header(REFERER, referer)
-        .header(USER_AGENT, playback_user_agent(url))
-        .header(RANGE, format!("bytes=0-{}", range_end))
-        .timeout(REMOTE_PROBE_TIMEOUT)
-        .send()
+    let mut response = redirect::shared()
+        .send(url, RedirectRoute::Reuse, |target| {
+            client
+                .get(target)
+                .header(REFERER, referer)
+                .header(USER_AGENT, playback_user_agent(url))
+                .header(RANGE, format!("bytes=0-{}", range_end))
+                .timeout(REMOTE_PROBE_TIMEOUT)
+        })
         .await
         .map_err(AppError::Network)?;
 
@@ -250,41 +252,35 @@ pub(super) fn continue_probe_in_background(
     crate::runtime::spawn(async move {
         let expected_len = (end - start).saturating_add(1) as usize;
         let mut data = Vec::with_capacity(expected_len);
-        let complete = loop {
-            if inner.playback_cancelled() {
-                break false;
-            }
+        let mut segment = None;
+        // 边收边入缓存；中途断开时已收到的前缀照样能用，读的人只补拉剩下的部分
+        while data.len() < expected_len && !inner.playback_cancelled() {
             match response.chunk().await {
                 Ok(Some(chunk)) => {
-                    data.extend_from_slice(&chunk);
-                    if data.len() >= expected_len {
-                        break data.len() == expected_len;
-                    }
+                    let chunk = &chunk[..chunk.len().min(expected_len - data.len())];
+                    let position = start + data.len() as u64;
+                    append_to_cache(&inner, &mut segment, position, chunk, expected_len);
+                    data.extend_from_slice(chunk);
+                    notify_range_available(&inner);
                 }
-                Ok(None) => break data.len() == expected_len,
+                Ok(None) => break,
                 Err(error) => {
                     log::warn!(target: "remote-range", "probe tail interrupted at {}: {}", start + data.len() as u64, error.without_url());
-                    break false;
+                    break;
                 }
             }
-        };
-        if complete {
+        }
+        if data.len() == expected_len {
             inner.record_fetch_success(end.saturating_add(1), started.elapsed().as_millis() as u64);
-            if let Ok(mut cache) = inner.cache.lock() {
-                if !cache_contains_position(&cache, start) {
-                    cache.push(CachedSegment {
-                        start,
-                        data: data.clone(),
-                    });
-                    cache.sort_by_key(|segment| segment.start);
-                    trim_cache(&inner, &mut cache, cache_center(&inner, start));
-                }
-            }
+        }
+        let kept = !inner.playback_cancelled() && !data.is_empty();
+        if kept {
             write_disk_range(&inner, start, &data);
         }
         release_prefetch_start(&inner, start, &entry);
-        if complete {
-            replenish_prefetch_window(&inner, start);
+        if kept {
+            // 这时读头可能已经被 seek 带走，按它现在的位置补
+            replenish_prefetch_window(&inner, cache_center(&inner, start));
         }
     });
 }

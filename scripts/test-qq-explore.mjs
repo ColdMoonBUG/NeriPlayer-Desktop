@@ -5,12 +5,12 @@ import { readFile } from 'node:fs/promises'
 const read = path => readFile(new URL(path, import.meta.url), 'utf8')
 
 const exploreCmd = await read('../src-tauri/src/commands/discover/explore_cmd.rs')
-const mainRs = await read('../src-tauri/src/main.rs')
+const ipcRegistryRs = await read('../src-tauri/src/ipc_registry.rs')
 const exploreView = await read('../src/views/ExploreView.vue')
 
 // 两个命令都要注册，前端才拿得到
-assert.match(mainRs, /explore_cmd::get_qq_explore,/)
-assert.match(mainRs, /explore_cmd::get_qq_explore_charts,/)
+assert.match(ipcRegistryRs, /explore_cmd::get_qq_explore,/)
+assert.match(ipcRegistryRs, /explore_cmd::get_qq_explore_charts,/)
 
 // 歌单条目必须带 platform: "qq"，ExploreView 的 collectionRoute 靠它路由到 qq-playlist
 assert.match(exploreCmd, /"playlists" =>[\s\S]*?platform: "qq"\.into\(\)/)

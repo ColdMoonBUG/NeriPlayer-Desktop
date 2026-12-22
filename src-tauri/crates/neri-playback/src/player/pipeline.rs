@@ -253,6 +253,8 @@ pub(super) fn rebuild_session_in_place(
     };
     let latest_generation = session.playback_generation;
     if ensure_generation(playback_generation, latest_generation).is_err() {
+        // 新的播放请求已经发出，不必重建；但坏掉的流不会再上报，留着它会一直空转到新歌接上
+        *current = None;
         return;
     }
     let position_ms = session.shared.clock.position_ms();
@@ -509,9 +511,12 @@ pub(super) fn prepare_session(
         );
     }
 
-    let config = &output.config;
-    let channels = usize::from(config.channels.max(1));
-    let sample_rate = config.sample_rate.0.max(1);
+    let channels = usize::from(output.config.channels.max(1));
+    // 独占输出要先按音源采样率协商好设备，会话里的一切都按协商结果建；
+    // 采样率一致时重采样器原样直通，不再把每首歌都转成系统混音格式的采样率
+    let output_plan = plan_output(output, decoder.sample_rate());
+    let sample_rate = output_plan.sample_rate.max(1);
+    let output_format = output_plan.format.clone();
     let capacity_samples = duration_to_frames(PCM_CAPACITY, sample_rate)
         .saturating_mul(channels)
         .max(channels * 2);
@@ -556,6 +561,7 @@ pub(super) fn prepare_session(
         stretch_buffered: AtomicUsize::new(0),
         effects,
         loudness,
+        gain_reset: AtomicBool::new(false),
     });
     // 越早开始，起播前等到整首估计的机会越大；音量均衡关着时不花这份 CPU
     if normalize && shared.loudness.begin_scan() {
@@ -577,7 +583,8 @@ pub(super) fn prepare_session(
         operation_guard.clone(),
     )?;
     let output_started = Instant::now();
-    let stream = match open_output_stream(
+    let mut stream = match open_output_stream(
+        output_plan,
         output,
         Arc::clone(&shared),
         loopback_tx.clone(),
@@ -617,6 +624,7 @@ pub(super) fn prepare_session(
         shared.cancelled.store(true, Ordering::Release);
         shared.wake.notify_all();
         let _ = stream.pause();
+        stream.close();
         finish_decode_worker(&source, &shared, worker);
         return Err(error);
     }
@@ -644,6 +652,8 @@ pub(super) fn prepare_session(
     Ok(PlaybackSession {
         source,
         stream,
+        output_id: next_output_id(),
+        output_format,
         shared,
         worker: Some(worker),
         duration_ms,
@@ -737,6 +747,21 @@ pub(super) fn discard_until_target(
     lead_ms
 }
 
+/// 解码线程退出时标记解码结束，解码器崩溃（panic）也不例外：
+/// 漏标的话缓冲放完后会一直等数据，界面显示播放中却没有声音，也不会切到下一首
+struct DecodeFinished(Arc<PlaybackShared>);
+
+impl Drop for DecodeFinished {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            log::error!(target: "cpal-output", "decode worker panicked, ending the stream here");
+        }
+        self.0.finished.store(true, Ordering::Release);
+        self.0.update_buffering_state();
+        self.0.wake.notify_all();
+    }
+}
+
 pub(super) fn spawn_decode_worker(
     source: Box<dyn PcmSource>,
     shared: Arc<PlaybackShared>,
@@ -748,6 +773,7 @@ pub(super) fn spawn_decode_worker(
     thread::Builder::new()
         .name("audio-decode".into())
         .spawn(move || {
+            let finished = DecodeFinished(Arc::clone(&shared));
             let mut converter = FrameResampler::new(source);
             let mut frame = vec![0.0; shared.channels];
             let mut analyzer = AudioAnalyzer::new();
@@ -812,9 +838,7 @@ pub(super) fn spawn_decode_worker(
                 frames_pushed,
                 expected_generation,
             );
-            shared.finished.store(true, Ordering::Release);
-            shared.update_buffering_state();
-            shared.wake.notify_all();
+            drop(finished);
         })
         .map_err(|error| format!("Could not start decoder worker: {error}"))
 }

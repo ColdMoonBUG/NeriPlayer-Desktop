@@ -11,6 +11,7 @@ use url::Url;
 
 use crate::state::AppState;
 use neri_common::error::{AppError, AppResult};
+use neri_platform::api::network::{self, RouteScoped};
 
 const MAX_COVER_BYTES: u64 = 8 * 1024 * 1024;
 const IMAGE_CACHE_DIRECTORY: &str = "image_cache";
@@ -71,7 +72,11 @@ pub async fn fetch_bilibili_cover(
         let cache_root = crate::settings::media_cache::media_cache_root(&app_for_setup)
             .ok_or_else(|| AppError::Other("cache directory unavailable".into()))?
             .join(IMAGE_CACHE_DIRECTORY);
-        CoverDiskCache::new(cache_root, cache_key_url.as_str(), IMAGE_CACHE_MAX_BYTES)
+        Ok::<_, AppError>(CoverDiskCache::new(
+            cache_root,
+            cache_key_url.as_str(),
+            IMAGE_CACHE_MAX_BYTES,
+        ))
     })
     .await
     .map_err(|err| AppError::Other(err.to_string()))??;
@@ -201,17 +206,17 @@ pub async fn fetch_bilibili_cover(
     Ok(data_url)
 }
 
-/// 按「是否绕过系统代理」各缓存一个客户端：每张封面都新建客户端会重复 TLS 初始化，连接也没法复用
-static COVER_CLIENTS: parking_lot::Mutex<[Option<reqwest::Client>; 2]> =
-    parking_lot::const_mutex([None, None]);
+/// 按「是否直连」各缓存一个客户端：每张封面都新建客户端会重复 TLS 初始化，连接也没法复用。
+/// 代理或 DoH 设置变化后重建
+static COVER_CLIENTS: [RouteScoped<reqwest::Client>; 2] = [RouteScoped::new(), RouteScoped::new()];
 
 fn cover_client(state: &AppState) -> AppResult<reqwest::Client> {
-    let no_proxy = state.bypasses_system_proxy();
-    let slot = usize::from(no_proxy);
-    if let Some(client) = COVER_CLIENTS.lock()[slot].clone() {
-        return Ok(client);
-    }
-    let mut builder = reqwest::Client::builder()
+    let direct = state.bypasses_system_proxy();
+    COVER_CLIENTS[usize::from(direct)].get_or_try_init(|| build_cover_client(state, direct))
+}
+
+fn build_cover_client(state: &AppState, direct: bool) -> AppResult<reqwest::Client> {
+    let builder = reqwest::Client::builder()
         .cookie_provider(state.cookie_jar.clone())
         .user_agent(COVER_USER_AGENT)
         .connect_timeout(COVER_CONNECT_TIMEOUT)
@@ -223,14 +228,9 @@ fn cover_client(state: &AppState) -> AppResult<reqwest::Client> {
                 attempt.follow()
             }
         }));
-    if no_proxy {
-        builder = builder.no_proxy();
-    }
-    let client = builder
+    network::configure(builder, direct)
         .build()
-        .map_err(|err| AppError::Other(err.to_string()))?;
-    COVER_CLIENTS.lock()[slot] = Some(client.clone());
-    Ok(client)
+        .map_err(|err| AppError::Other(err.to_string()))
 }
 
 fn normalize_cover_url(raw_url: &str) -> AppResult<Url> {
@@ -279,18 +279,17 @@ fn validate_cover_url(url: &Url) -> AppResult<()> {
 }
 
 impl CoverDiskCache {
-    fn new(root: PathBuf, cache_key: &str, max_cache_bytes: u64) -> AppResult<Self> {
+    fn new(root: PathBuf, cache_key: &str, max_cache_bytes: u64) -> Self {
         let digest = hex::encode(Sha256::digest(cache_key.as_bytes()));
         let shard = digest.get(0..2).unwrap_or("00");
         let directory = root.join(shard);
-        std::fs::create_dir_all(&directory).map_err(|err| AppError::Other(err.to_string()))?;
-        Ok(Self {
+        Self {
             root,
             ready_path: directory.join(format!("{}.ready", digest)),
             directory,
             digest,
             max_cache_bytes,
-        })
+        }
     }
 
     fn read(&self) -> Option<CachedCover> {
@@ -314,6 +313,7 @@ impl CoverDiskCache {
         }
     }
 
+    /// 图片本身有问题才算失败；磁盘满、目录只读时只是没缓存上，封面照样能显示
     fn publish(&self, bytes: &[u8], mime_type: &'static str) -> AppResult<()> {
         let detected_mime = detect_image_mime(bytes)
             .ok_or_else(|| AppError::Api("Cover cache input is not an image".into()))?;
@@ -322,7 +322,14 @@ impl CoverDiskCache {
         }
         validate_image_decode(bytes)
             .map_err(|err| AppError::Api(format!("Cover image decode failed: {}", err)))?;
+        if let Err(error) = self.store(bytes, mime_type) {
+            log::warn!(target: "cover-cache", "cover was not cached: {error}");
+        }
+        Ok(())
+    }
 
+    fn store(&self, bytes: &[u8], mime_type: &'static str) -> AppResult<()> {
+        std::fs::create_dir_all(&self.directory).map_err(|err| AppError::Other(err.to_string()))?;
         prune_cover_cache(
             &self.root,
             self.max_cache_bytes.saturating_sub(bytes.len() as u64),
@@ -758,8 +765,7 @@ mod tests {
             root.path().to_path_buf(),
             "https://i0.hdslb.com/cover.png",
             1024 * 1024,
-        )
-        .expect("cache");
+        );
         let png = valid_png();
 
         cache.publish(&png, "image/png").expect("publish image");
@@ -773,6 +779,22 @@ mod tests {
         .is_some());
     }
 
+    /// 回归：缓存目录写不进去（磁盘满、只读）时，已经下载好的封面也跟着报错不显示
+    #[test]
+    fn a_valid_cover_survives_an_unwritable_cache() {
+        let root = tempfile::tempdir().expect("image cache root");
+        let blocker = root.path().join("image_cache");
+        std::fs::write(&blocker, b"not a directory").expect("blocker");
+        let cache = CoverDiskCache::new(blocker, "https://i0.hdslb.com/cover.png", 1024 * 1024);
+
+        assert!(cache.read().is_none());
+        assert!(cache.publish(&valid_png(), "image/png").is_ok());
+        assert!(cache.read().is_none());
+        assert!(cache
+            .publish(b"\x89PNG\r\n\x1a\nnot-a-png", "image/png")
+            .is_err());
+    }
+
     #[test]
     fn malformed_image_header_never_creates_ready_marker() {
         let root = tempfile::tempdir().expect("image cache root");
@@ -780,8 +802,7 @@ mod tests {
             root.path().to_path_buf(),
             "https://i0.hdslb.com/bad.png",
             1024 * 1024,
-        )
-        .expect("cache");
+        );
 
         assert!(cache
             .publish(b"\x89PNG\r\n\x1a\nnot-a-png", "image/png")

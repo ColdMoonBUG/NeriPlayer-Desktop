@@ -3,20 +3,26 @@ import { createLogger } from '@/utils/logger'
 import { createPinia } from 'pinia'
 import { createRouter, createWebHistory } from 'vue-router'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { isTauri } from '@tauri-apps/api/core'
+import { invoke, isTauri } from '@tauri-apps/api/core'
 import i18n, { setViewTransitionSupported } from './i18n'
 import { initTheme } from './utils/theme'
 import { detectPlatform } from './utils/platform'
 import { installHostBackgroundSync } from './integrations/hostBackground'
-import { preloadUserData } from './modules/persistence/userData'
+import { preloadedUserData, preloadUserData } from './modules/persistence/userData'
+import { adoptPageReload } from './modules/persistence/pageReload'
+import { hasPageWork } from './modules/persistence/pageWork'
 import { removeLegacyCacheBuckets } from './modules/persistence/persistentCache'
 import { installNativeContextMenuPolicy } from './integrations/nativeContextMenu'
 import { installZoomGuard } from './integrations/zoomGuard'
 import { installDragClickGuard } from './integrations/dragClickGuard'
 import { installMacTrafficLightAlignment } from './integrations/macTrafficLights'
 import { installRangeFill } from './integrations/rangeFill'
+import { installRenderRecovery } from './integrations/renderRecovery'
+import { installBrokenPageRecovery } from './integrations/brokenPageRecovery'
 import { installClipboardPasteGuard } from './integrations/clipboardPaste'
+import { bootMainWindow, describeBootError, renderBootFailure } from './integrations/mainWindowBoot'
 import { useSettingsStore } from './stores/settings'
+import { restoreRoute } from './views/restoreRoute'
 import { installUiScale } from './modules/settings/uiScale'
 import '@fontsource-variable/fraunces'
 import '@fontsource-variable/fraunces/wght-italic.css'
@@ -49,11 +55,28 @@ async function mountWindow() {
     return
   }
 
+  const bootLog = createLogger('startup')
+  await bootMainWindow({
+    mount: mountMainWindow,
+    // Vue 挂载完成后显示窗口，避免闪烁；挂载失败也要显示，否则窗口一直藏着像是打不开
+    show: () => (isTauri() ? getCurrentWindow().show() : Promise.resolve()),
+    onFailure: (error) => {
+      bootLog.error('main window failed to mount:', describeBootError(error))
+      const root = document.getElementById('app')
+      if (root) renderBootFailure(root, error)
+    },
+    ready: () => (isTauri() ? invoke('startup_ready') : Promise.resolve()),
+    stayInTray: () => (isTauri() ? invoke<boolean>('startup_stays_in_tray') : Promise.resolve(false)),
+  })
+}
+
+async function mountMainWindow() {
   const { default: App } = await import('./App.vue')
   const router = createRouter({
     history: createWebHistory(),
     routes: [
       { path: '/', name: 'home', meta: { section: 'home' }, component: () => import('./views/HomeView.vue') },
+      { path: '/home/netease/:source(daily_recommend|personalized_new_songs|personalized|daily_resource|high_quality|hot_playlists|acg_playlists)', name: 'netease-home-list', meta: { section: 'home' }, component: () => import('./views/home/NeteaseHomeListView.vue') },
       { path: '/explore', name: 'explore', meta: { section: 'explore' }, component: () => import('./views/ExploreView.vue') },
       { path: '/library', name: 'library', meta: { section: 'library' }, component: () => import('./views/LibraryView.vue') },
       { path: '/settings', name: 'settings', meta: { section: 'settings' }, component: () => import('./views/SettingsView.vue') },
@@ -62,6 +85,7 @@ async function mountWindow() {
       { path: '/stats', name: 'playback-stats', meta: { section: 'library' }, component: () => import('./views/PlaybackStatsView.vue') },
       { path: '/playlist/netease/:id', name: 'netease-playlist', meta: { section: 'library' }, component: () => import('./views/NeteasePlaylistView.vue') },
       { path: '/album/netease/:id', name: 'netease-album', meta: { section: 'library' }, component: () => import('./views/NeteasePlaylistView.vue'), props: { isAlbum: true } },
+      { path: '/library/netease-cloud', name: 'netease-cloud', meta: { section: 'library' }, component: () => import('./views/NeteasePlaylistView.vue'), props: { isCloud: true } },
       { path: '/artist/netease/:id', name: 'netease-artist', meta: { section: 'library' }, component: () => import('./views/NeteaseArtistView.vue') },
       { path: '/artist/bilibili/:mid', name: 'bili-artist', meta: { section: 'library' }, component: () => import('./views/BiliArtistView.vue') },
       { path: '/artist/youtube/:browseId', name: 'youtube-artist', meta: { section: 'library' }, component: () => import('./views/YouTubeArtistView.vue') },
@@ -70,6 +94,7 @@ async function mountWindow() {
       { path: '/playlist/qq/:id', name: 'qq-playlist', meta: { section: 'library' }, component: () => import('./views/NeteasePlaylistView.vue'), props: { isQq: true } },
       { path: '/playlist/local/:id', name: 'local-playlist', meta: { section: 'library' }, component: () => import('./views/LocalPlaylistView.vue') },
       { path: '/library/local-artist/:name', name: 'local-artist', meta: { section: 'library' }, component: () => import('./views/LocalArtistView.vue') },
+      { path: '/library/hot/:period(week|month)', name: 'hot-playlist', meta: { section: 'library' }, component: () => import('./views/HotPlaylistView.vue') },
       { path: '/library/favorite/:id', name: 'favorite-playlist', meta: { section: 'library' }, component: () => import('./views/FavoritePlaylistView.vue') },
       { path: '/debug', name: 'debug', meta: { section: 'debug' }, component: () => import('./views/DebugView.vue') },
     ],
@@ -91,24 +116,33 @@ async function mountWindow() {
   })
 
   // 播放队列、历史与歌词偏移在 store 创建前取回，恢复仍是同步的，不会与首个操作竞争
-  if (await preloadUserData()) removeLegacyCacheBuckets()
+  if (await preloadUserData()) {
+    removeLegacyCacheBuckets()
+    await adoptPageReload()
+  }
 
   const app = createApp(App)
+  installBrokenPageRecovery(app, { isBusy: hasPageWork, log: message => crashLog.error(message) })
   const pinia = createPinia()
   app.use(pinia)
   app.use(router)
   app.use(i18n)
   const settings = useSettingsStore(pinia)
   await settings.hydrate()
+  const previousRoute = preloadedUserData()?.trayRestore?.snapshot.route
+  if (previousRoute) await restoreRoute(router, previousRoute)
   app.onUnmount(await installUiScale(settings))
   app.mount('#app')
   installClipboardPasteGuard()
   installHostBackgroundSync()
   installMacTrafficLightAlignment()
   installRangeFill()
-
-  // Vue 挂载完成后显示窗口，避免闪烁
-  if (isTauri()) void getCurrentWindow().show().catch(() => {})
+  if (isTauri()) {
+    installRenderRecovery({
+      recover: () => invoke('recover_page_rendering'),
+      warn: message => createLogger('window').warn(message),
+    })
+  }
 }
 
 void mountWindow()

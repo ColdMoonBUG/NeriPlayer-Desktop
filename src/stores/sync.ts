@@ -5,6 +5,7 @@ import { useToastStore } from './toast'
 import { useHistoryStore, type HistorySyncPayload } from './history'
 import { useLyricOffsetStore } from './lyricOffset'
 import { useBiliVideoSkipStore } from './biliVideoSkip'
+import { useDislikedArtistsStore } from './heartbeat/dislikedArtists'
 import type { BiliVideoSkipRule } from '@/modules/playback/biliVideoSkip'
 import { useSettingsStore } from './settings'
 import { useAuthStore } from './auth'
@@ -12,6 +13,7 @@ import i18n from '@/i18n'
 import { setLocale } from '@/i18n'
 import { asString, dig } from '@/utils/json'
 import { createLogger } from '@/utils/logger'
+import { runPageWork } from '@/modules/persistence/pageWork'
 
 const log = createLogger('sync')
 
@@ -202,8 +204,8 @@ export interface SyncProtocolUpgrade {
   backend: SyncBackend
   target: string
   fingerprint: string
-  sourceProtocol: 0 | 3
-  targetProtocol: 4
+  sourceProtocol: 0 | 3 | 4
+  targetProtocol: 5
 }
 
 export function parseSyncProtocolUpgrade(error: unknown): SyncProtocolUpgrade | null {
@@ -216,8 +218,8 @@ export function parseSyncProtocolUpgrade(error: unknown): SyncProtocolUpgrade | 
     if ((value.backend !== 'github' && value.backend !== 'webdav')
       || typeof value.target !== 'string' || !value.target
       || !/^[0-9a-f]{64}$/.test(value.fingerprint)
-      || (value.sourceProtocol !== 0 && value.sourceProtocol !== 3)
-      || value.targetProtocol !== 4) return null
+      || ![0, 3, 4].includes(value.sourceProtocol)
+      || value.targetProtocol !== 5) return null
     return value as SyncProtocolUpgrade
   } catch {
     return null
@@ -297,19 +299,28 @@ export const useSyncStore = defineStore('sync', () => {
   const lastResult = ref<SyncResult | null>(null)
   // 仅弹窗内部配置流程的错误（token 验证、仓库创建等）
   const dialogError = ref<string | null>(null)
-  const protocolUpgrades = ref<SyncProtocolUpgrade[]>([])
-  const pendingProtocolUpgrade = computed(() => protocolUpgrades.value[0] ?? null)
-  // 升级失败留在确认对话框里显示；换成另一份确认时清掉
-  const upgradeError = ref<string | null>(null)
-  watch(pendingProtocolUpgrade, () => { upgradeError.value = null })
+  // 每个同步位置一份待确认的升级；点了“稍后”的不再弹出，但确认之前自动同步一直暂停
+  const protocolUpgrades = ref<{ challenge: SyncProtocolUpgrade, error: string | null, postponed: boolean }[]>([])
+  const shownUpgrade = computed(() => protocolUpgrades.value.find(item => !item.postponed) ?? null)
+  const pendingProtocolUpgrade = computed(() => shownUpgrade.value?.challenge ?? null)
+  const upgradeError = computed(() => shownUpgrade.value?.error ?? null)
 
-  function rememberProtocolUpgrade(challenge: SyncProtocolUpgrade) {
-    protocolUpgrades.value = protocolUpgrades.value.filter(item => item.backend !== challenge.backend)
-    protocolUpgrades.value.push(challenge)
+  function isWaitingForUpgrade(backend: SyncProtocolUpgrade['backend']) {
+    return protocolUpgrades.value.some(item => item.challenge.backend === backend)
   }
 
-  function clearProtocolUpgrade(backend: 'github' | 'webdav') {
-    protocolUpgrades.value = protocolUpgrades.value.filter(item => item.backend !== backend)
+  function rememberProtocolUpgrade(challenge: SyncProtocolUpgrade, error: string | null = null) {
+    const others = protocolUpgrades.value.filter(item => item.challenge.backend !== challenge.backend)
+    protocolUpgrades.value = [...others, { challenge, error, postponed: false }]
+  }
+
+  function clearProtocolUpgrade(backend: SyncProtocolUpgrade['backend']) {
+    protocolUpgrades.value = protocolUpgrades.value.filter(item => item.challenge.backend !== backend)
+  }
+
+  /** 稍后再确认；手动同步时会重新询问 */
+  function postponeProtocolUpgrade() {
+    if (shownUpgrade.value && !isSyncing.value) shownUpgrade.value.postponed = true
   }
 
   const configurationGeneration = { github: 0, webdav: 0 }
@@ -586,7 +597,7 @@ export const useSyncStore = defineStore('sync', () => {
   /** 执行 GitHub 同步。silent=true 时成功不弹 toast（自动同步场景） */
   async function syncGitHub(silent = false) {
     if (isSyncing.value) return
-    if (silent && protocolUpgrades.value.some(item => item.backend === 'github')) return
+    if (silent && isWaitingForUpgrade('github')) return
     const generation = configurationGeneration.github
     const toast = useToastStore()
     const history = useHistoryStore()
@@ -706,7 +717,7 @@ export const useSyncStore = defineStore('sync', () => {
   /** 执行 WebDAV 同步。silent=true 时成功不弹 toast（自动同步场景） */
   async function syncWebDav(silent = false) {
     if (isSyncing.value) return
-    if (silent && protocolUpgrades.value.some(item => item.backend === 'webdav')) return
+    if (silent && isWaitingForUpgrade('webdav')) return
     if (silent && webdavBlockedBy) return
     const generation = configurationGeneration.webdav
     const toast = useToastStore()
@@ -824,6 +835,7 @@ export const useSyncStore = defineStore('sync', () => {
   function applySyncedLyricOffsets(result: { lyricOffsets?: Record<string, number>; biliVideoSkipRules?: BiliVideoSkipRule[] } | null | undefined) {
     if (result?.lyricOffsets) useLyricOffsetStore().replaceFromSync(result.lyricOffsets)
     if (result?.biliVideoSkipRules) useBiliVideoSkipStore().replaceFromSync(result.biliVideoSkipRules)
+    if (result) void useDislikedArtistsStore().reload()
   }
 
   /** 记下需要补同步的提供商，不传时取所有已开启自动同步的提供商 */
@@ -853,10 +865,11 @@ export const useSyncStore = defineStore('sync', () => {
 
   /** 旧客户端读不懂升级后的归档，必须先确认所有设备都已更新（对齐 Android SyncProtocolUpgradeDialog） */
   async function approveProtocolUpgrade(allDevicesUpdated: boolean) {
-    const challenge = pendingProtocolUpgrade.value
-    if (!challenge || isSyncing.value || !allDevicesUpdated) return
+    const request = shownUpgrade.value
+    if (!request || isSyncing.value || !allDevicesUpdated) return
+    const { challenge } = request
     const generation = configurationGeneration[challenge.backend]
-    upgradeError.value = null
+    request.error = null
     isSyncing.value = true
     try {
       await invoke('approve_sync_protocol_upgrade', { challenge, allDevicesUpdated })
@@ -867,7 +880,10 @@ export const useSyncStore = defineStore('sync', () => {
       else await syncWebDav()
     } catch (error) {
       if (!isCurrentConfiguration(challenge.backend, generation)) return
-      upgradeError.value = describeUpgradeFailure(error)
+      // 确认的这段时间里云端又变了，多半还有旧版设备在同步，要重新确认
+      const changed = parseSyncProtocolUpgrade(error)
+      if (changed) rememberProtocolUpgrade(changed, t('settings.sync_upgrade_remote_changed'))
+      else request.error = describeUpgradeFailure(error)
     } finally {
       isSyncing.value = false
       scheduleFollowUpSync()
@@ -921,7 +937,12 @@ export const useSyncStore = defineStore('sync', () => {
     }
   }
 
-  async function importConfig(options: ConfigImportOptions = {}): Promise<ConfigImportResult> {
+  /** 导入后页面还要套用新设置、刷新登录态，期间不能被轻量模式释放 */
+  function importConfig(options: ConfigImportOptions = {}): Promise<ConfigImportResult> {
+    return runPageWork(() => importConfigFile(options))
+  }
+
+  async function importConfigFile(options: ConfigImportOptions): Promise<ConfigImportResult> {
     const generations = { ...configurationGeneration }
     const toast = useToastStore()
     const settings = useSettingsStore()
@@ -944,7 +965,10 @@ export const useSyncStore = defineStore('sync', () => {
       const locale = asString(dig(result.settings, 'locale'))
       if (locale) setLocale(locale, false)
       await auth.checkStatus({ invalidatePending: result.changedAuthPlatforms ?? [] })
-      for (const platform of ['netease', 'bilibili', 'youtube']) auth.notifyAuthChanged(platform)
+      const replacedAccounts = new Set(result.changedAuthPlatforms ?? [])
+      for (const platform of ['netease', 'bilibili', 'youtube']) {
+        auth.notifyAuthChanged(platform, { accountChanged: replacedAccounts.has(platform) })
+      }
       await loadConfigs(generations)
       toast.success(t('settings.import_config_success'))
       return result
@@ -957,7 +981,7 @@ export const useSyncStore = defineStore('sync', () => {
 
   return {
     github, webdav, syncFrequency, isSyncing, lastResult, dialogError,
-    pendingProtocolUpgrade, upgradeError, approveProtocolUpgrade,
+    pendingProtocolUpgrade, upgradeError, approveProtocolUpgrade, postponeProtocolUpgrade,
     loadConfigs,
     validateGitHubToken, createGitHubRepo, useExistingGitHubRepo,
     configureGitHub, syncGitHub, syncAuto, requestFollowUpSync, disconnectGitHub,

@@ -3,6 +3,7 @@ import { ref, computed, watch, onBeforeUnmount, onMounted, onUnmounted } from 'v
 import { usePlayerStore } from '@/stores/player'
 import type { LyricLine, TrackInfo } from '@/types/track'
 import { displayAlbum } from '@/modules/library/albumDisplay'
+import { snapshotCover, type CoverSnapshot } from '@/modules/layout/coverFlight'
 import { useLikedSongsStore } from '@/stores/likedSongs'
 import { useBiliVideoPartsStore } from '@/stores/biliVideoParts'
 import { COVER_BLUR_PX_PER_UNIT, useSettingsStore } from '@/stores/settings'
@@ -43,22 +44,28 @@ import { getTrackCoverUrl } from '@/utils/trackCover'
 import AudioEffectsPanel from './AudioEffectsPanel.vue'
 import ContextMenu from './ui/ContextMenu.vue'
 import NowPlayingMoreSheet from './now-playing/NowPlayingMoreSheet.vue'
+import LyricsAutoMatchPrompt from './now-playing/LyricsAutoMatchPrompt.vue'
 import { wheelAdjustedVolume } from '@/utils/volume'
+import { useHoverPopover } from '@/composables/useHoverPopover'
 import { writeClipboardText } from '@/utils/clipboard'
 import { playbackSessionTrackKey } from '@/modules/playback/playbackRequest'
 import { accentBackdropColor, buildDynamicColorVars, type DynamicColorVars } from './now-playing/dynamicColors'
 import { formatSleepRemaining, playbackSourceIconFor, playbackSourceLabelFor } from './now-playing/nowPlayingHelpers'
 import { provideNowPlayingSheetContext } from './now-playing/sheetContext'
+import { useTrackNavigation } from './now-playing/useTrackNavigation'
 import { useAudioInfoRow } from './now-playing/useAudioInfoRow'
 import { useAudioQuality } from './now-playing/useAudioQuality'
 import { useNowPlayingContextMenu } from './now-playing/useNowPlayingContextMenu'
 import { useNowPlayingCover } from './now-playing/useNowPlayingCover'
+import { useShuffleModeButton } from '@/composables/useShuffleModeButton'
+import ShuffleModeIcon from './player/ShuffleModeIcon.vue'
 import type {
   EditableLyrics,
   InfoSearchResult,
   MoreSheetView,
   NeteaseSongDetail,
   NowPlayingIpc,
+  NowPlayingSheetContext,
   YoutubeCreator,
 } from './now-playing/types'
 
@@ -79,7 +86,7 @@ const { t } = useI18n()
 // 组件层的 invoke 计入质量基线：播放页用到的后端命令集中在这里，子模块经参数或面板上下文调用
 const nowPlayingIpc: NowPlayingIpc = {
   parseLrc: content => invoke<unknown[]>('parse_lrc_content', { content }),
-  search: (query, platform, includeLyrics) => invoke<InfoSearchResult[]>('search', { query, platform, includeLyrics }),
+  search: (query, platform) => invoke<InfoSearchResult[]>('search', { query, platform }),
   getNeteaseSongDetail: songId => invoke<NeteaseSongDetail | null>('get_netease_song_detail', { songId }),
   resolveYoutubeCreators: artist => invoke<YoutubeCreator[]>('resolve_youtube_creators', { artist }),
 }
@@ -97,6 +104,14 @@ const showAudioFxPanel = ref(false)
 const showComments = ref(false)
 const commentTarget = computed(() => resolveCommentTarget(player.currentTrack))
 const showSleepMenu = ref(false)
+const volumeWrapRef = ref<HTMLDivElement>()
+const volumeHover = useHoverPopover(volumeWrapRef, {
+  isOpen: () => showVolumeSlider.value,
+  // 队列、睡眠定时、音效面板开着时不靠悬停把它们挤掉，仍可点按钮切换
+  canOpen: () => !showQueue.value && !showSleepMenu.value && !showAudioFxPanel.value && !showAddToPlaylist.value,
+  open: () => { closeToolbarPopovers('volume'); showVolumeSlider.value = true },
+  close: () => { showVolumeSlider.value = false },
+})
 const showMoreSheet = ref(false)
 const showLtPanel = ref(false)
 const isTrackSwitchAnimating = ref(false)
@@ -353,9 +368,11 @@ function handleTogglePlayPause() {
   player.togglePlayPause()
 }
 
+const shuffleMode = useShuffleModeButton()
+
 function handleToggleShuffle() {
   triggerControlFeedbackPulse('misc')
-  player.toggleShuffle()
+  shuffleMode.cycle()
 }
 
 function handleToggleRepeatMode() {
@@ -369,31 +386,12 @@ function handleOpenQueue() {
   showQueue.value = true
 }
 
-type CoverSnapshot = {
-  rect: { left: number; top: number; width: number; height: number }
-  borderRadius: string
-  src: string
-}
+/** 唱片在转，取它的包围盒会比圆盘大一圈；取不转的外层 */
+const coverElement = () => (settings.coverStyle === 'card' ? cardCoverRef.value : coverWrapRef.value) ?? null
 
 function getCoverSnapshot(): CoverSnapshot | null {
-  const src = coverUrl.value
-  if (!src) return null
-  // 唱片在转，取它的包围盒会比圆盘大一圈；取不转的外层
-  const targetEl = settings.coverStyle === 'card'
-    ? cardCoverRef.value
-    : coverWrapRef.value
-  if (!targetEl) return null
-  const rect = targetEl.getBoundingClientRect()
-  return {
-    rect: {
-      left: rect.left,
-      top: rect.top,
-      width: rect.width,
-      height: rect.height,
-    },
-    borderRadius: getComputedStyle(targetEl).borderRadius,
-    src,
-  }
+  const snapshot = snapshotCover(coverElement())
+  return snapshot && coverUrl.value ? { ...snapshot, src: coverUrl.value } : null
 }
 
 // 封面加载错误时重置
@@ -468,6 +466,7 @@ defineExpose({
   toggleMore() {
     if (player.hasPlaybackSession) showMoreSheet.value = !showMoreSheet.value
   },
+  coverElement,
   getCoverSnapshot,
 })
 
@@ -500,6 +499,13 @@ watch(() => player.hasPlaybackSession, (hasSession) => {
 })
 
 const displayLyrics = computed(() => currentLyrics.lines)
+const moreSheetRef = ref<InstanceType<typeof NowPlayingMoreSheet> | null>(null)
+
+function openTrackLyricMatch() {
+  closeToolbarPopovers()
+  showMoreSheet.value = true
+  moreSheetRef.value?.openLyricsFill()
+}
 
 // 更多选项面板子视图
 const moreSheetView = ref<MoreSheetView>('main')
@@ -620,7 +626,7 @@ const dynamicColorVars = computed<DynamicColorVars>(() => {
 // 进度条与按钮共用强调色，避免再次压暗后在深色背景上看不清
 const sliderActiveColor = computed(() => dynamicColorVars.value['--np-primary'] || '#fff')
 
-provideNowPlayingSheetContext({
+const sheetContext: NowPlayingSheetContext = {
   ipc: nowPlayingIpc,
   emit,
   showMoreSheet,
@@ -651,7 +657,10 @@ provideNowPlayingSheetContext({
     showComments.value = true
   },
   openAudioEffectsSettings,
-})
+}
+provideNowPlayingSheetContext(sheetContext)
+// 网易云曲目有精确的专辑 ID 时歌名可点，直接打开所属专辑（#118）
+const { canViewAlbum, albumLinkLabel, openCurrentAlbum } = useTrackNavigation(sheetContext)
 </script>
 
 <template>
@@ -810,7 +819,16 @@ provideNowPlayingSheetContext({
         <div class="np-info">
           <transition :name="metaTransitionName">
             <div :key="nowPlayingTrackKey" class="np-meta">
-              <h2 class="np-title" @contextmenu="openContextMenu($event, 'title')">{{ player.currentTrack?.title || t('player.not_playing') }}</h2>
+              <h2 class="np-title" @contextmenu="openContextMenu($event, 'title')">
+                <button
+                  v-if="canViewAlbum"
+                  type="button"
+                  class="np-title-link"
+                  :title="albumLinkLabel"
+                  @click="openCurrentAlbum"
+                >{{ player.currentTrack?.title }}</button>
+                <template v-else>{{ player.currentTrack?.title || t('player.not_playing') }}</template>
+              </h2>
               <button type="button" class="np-artist" :disabled="artistLinksLoading || !player.currentTrack?.artist.trim()" :aria-label="t('player.open_artist')" @click="openArtistPage" @contextmenu="openContextMenu($event, 'artist')">{{ player.currentTrack?.artist || '' }}</button>
             </div>
           </transition>
@@ -872,13 +890,18 @@ provideNowPlayingSheetContext({
         >
           <button
             class="ctrl-btn"
-            :class="{ active: player.shuffleEnabled }"
-            :title="t('shortcuts.shuffle')"
-            :aria-label="t('shortcuts.shuffle')"
-            :aria-pressed="player.shuffleEnabled"
+            :class="{ active: shuffleMode.mode.value !== 'off' }"
+            :title="shuffleMode.label.value"
+            :aria-label="shuffleMode.label.value"
+            :aria-pressed="shuffleMode.mode.value !== 'off'"
             @click="handleToggleShuffle()"
           >
-            <span class="material-symbols-rounded">shuffle</span>
+            <ShuffleModeIcon
+              :mode="shuffleMode.mode.value"
+              :badge="shuffleMode.badge.value"
+              :searching="shuffleMode.searching.value"
+              :playing="player.isPlaying"
+            />
           </button>
 
           <button
@@ -1029,14 +1052,18 @@ provideNowPlayingSheetContext({
             </div>
             </Transition>
           </div>
-          <div class="volume-wrap">
+          <div
+            ref="volumeWrapRef"
+            class="volume-wrap"
+            @pointerenter="volumeHover.pointerEnter"
+            @pointerleave="volumeHover.pointerLeave"
+          >
             <button
               class="tool-btn tool-btn--feedback"
               :class="{ active: showVolumeSlider }"
-              :title="t('player.volume')"
               :aria-label="t('player.volume')"
               :aria-expanded="showVolumeSlider"
-              @click="triggerControlFeedbackPulse(); toggleToolbarPanel('volume')"
+              @click="triggerControlFeedbackPulse(); volumeHover.click(() => toggleToolbarPanel('volume'))"
               @wheel.prevent="onVolumeWheel"
             >
               <span class="material-symbols-rounded">{{ player.volume === 0 ? 'volume_off' : player.volume < 0.5 ? 'volume_down' : 'volume_up' }}</span>
@@ -1143,6 +1170,7 @@ provideNowPlayingSheetContext({
           <span class="material-symbols-rounded" style="font-size: 36px">lyrics</span>
           <p>{{ t('player.no_lyrics') }}</p>
         </div>
+        <LyricsAutoMatchPrompt @rematch="openTrackLyricMatch" />
       </section>
     </div>
 
@@ -1157,7 +1185,7 @@ provideNowPlayingSheetContext({
     <CommentsPanel v-model:open="showComments" :track="player.currentTrack" />
     <ListenTogetherPanel v-if="player.hasPlaybackSession" v-model:open="showLtPanel" />
 
-    <NowPlayingMoreSheet />
+    <NowPlayingMoreSheet ref="moreSheetRef" />
 
     <CoverPreview
       :open="coverPreviewOpen"

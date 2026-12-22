@@ -4,7 +4,7 @@
 
 Thank you for contributing to NeriPlayer Desktop.
 This guide describes **the current desktop implementation**. Keep it aligned with source code and runtime behavior.
-The project is in preview; use recoverable copies of your data for development and testing.
+Use recoverable copies of your data for development and testing.
 
 ---
 
@@ -74,6 +74,9 @@ Follow the [official Tauri prerequisites](https://v2.tauri.app/start/prerequisit
 
 - Windows requires an MSVC Rust toolchain, Microsoft C++ Build Tools with desktop C++ development,
   and WebView2.
+  The repository's `.cargo/config.toml` links the C/C++ runtime statically for MSVC builds, so users do not
+  need the VC++ redistributable. A `RUSTFLAGS` environment variable overrides that file; include
+  `-C target-feature=+crt-static` in it, or the `neri-playback` build stops with an error.
 - macOS desktop development requires Xcode Command Line Tools.
 - Linux requires WebKitGTK 4.1, GTK, OpenSSL, tray, and ALSA development libraries.
   For Ubuntu 22.04, use the example below; map package names using the official guide on other distributions:
@@ -81,14 +84,13 @@ Follow the [official Tauri prerequisites](https://v2.tauri.app/start/prerequisit
   ```bash
   sudo apt-get update
   sudo apt-get install -y build-essential pkg-config curl wget file libssl-dev \
-    libxdo-dev libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev \
+    libxdo-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
     patchelf libasound2-dev
   ```
 
   The full list used by CI is `scripts/linux/install-build-deps.sh`, which runs as-is on Ubuntu 22.04.
 
 RPM packaging also needs `rpm`. See the FFmpeg guide for its additional tools and target restrictions.
-Windows MSI packaging also requires the VBScript optional feature; see the Tauri guide above for troubleshooting.
 Install optional Clippy / rustfmt components, which are not included in the `minimal` profile, as needed:
 
 ```bash
@@ -205,7 +207,7 @@ it does not add files to installers. See the FFmpeg guide for full Linux / macOS
 
 | Platform | Rust target | FFmpeg target | Release assets |
 | --- | --- | --- | --- |
-| Windows x64 | `x86_64-pc-windows-msvc` | `windows-x86_64` | NSIS `.exe`, `.msi` |
+| Windows x64 | `x86_64-pc-windows-msvc` | `windows-x86_64` | NSIS `.exe` |
 | macOS Apple Silicon | `aarch64-apple-darwin` | `macos-aarch64` | `.dmg`, minimum system setting 11.0 |
 | macOS Intel | `x86_64-apple-darwin` | `macos-x86_64` | `.dmg`, minimum system setting 10.15 |
 | Linux x64 | `x86_64-unknown-linux-gnu` | `linux-x86_64` | `.deb`, `.rpm`, `.AppImage.tar.gz` |
@@ -216,7 +218,7 @@ Linux builds `.AppImage` locally; workflows compress it as `.tar.gz` for upload.
 
 Linux binaries pin glibc symbol versions to the build machine: a package built on a rolling distribution fails on
 Debian / Ubuntu LTS with `GLIBC_2.xx not found`. The Release and Artifacts workflows build inside an `ubuntu:22.04`
-container, fixing the floor at glibc 2.35, and `scripts/linux/check-glibc.sh` verifies the main binary and bundled FFmpeg.
+container, fixing the floor at glibc 2.35, `scripts/linux/check-glibc.sh` verifies the main binary and bundled FFmpeg, and `scripts/linux/check-appimage-tray.sh` confirms the AppImage loads its tray library and that library's dependencies from inside the package.
 To share a local test build, run `scripts/linux/build-in-container.sh` with Docker or Podman; output goes to
 `src-tauri/target/linux-glibc-2.35/`, and the script prints the highest GLIBC version required.
 
@@ -234,7 +236,7 @@ Settings shows the build number `<7-characterGitHash>.<MMddHHmm>` followed by th
 Manual releases use `YY.M.minutes` for both the public version and the MSI product version. The minute count starts at zero at midnight on the first day of each month. For example, November 21, 2026 at 13:40 gives `26.11.29620`.
 `scripts/run-tauri.mjs` supplies `NERI_BUILD_EPOCH`; CI shares Git SHA, epoch, and UUID to correlate
 platform packages. This does not establish byte-for-byte reproducible binaries.
-The `1.0.0` in package / Cargo metadata does not mean the project has left preview.
+The `1.0.0` in package / Cargo metadata is packaging metadata, unrelated to the public version number.
 
 ---
 
@@ -252,8 +254,11 @@ The `1.0.0` in package / Cargo metadata does not mean the project has left previ
   - Player, AMLL lyrics, menus, shared interactions, and helpers; translations live in `src/i18n/`.
   - Layers only depend downwards: `types → utils → modules → composables / stores / integrations → components → views`.
 - `src-tauri/src/` (app shell `neri-player-desktop`)
-  - `main.rs`, `lib.rs`, `state.rs`: Tauri application and shared runtime state, command registration, windows,
-    tray, plugins, and native events.
+  - `main.rs`: composition root that wires plugins, managed state, startup steps, command registration, and
+    run events in order.
+  - `lib.rs`, `state.rs`: module entry and shared runtime state. `ipc_registry.rs` holds the command registry
+    and the per-window IPC guard, `playback_ticker.rs` pushes playback position, syncs media sessions, and
+    detects track ends, and `app_lifecycle.rs` handles window and exit events.
   - `commands/`: domain IPC entry points (playback, accounts, downloads, local files, storage, sync, discovery,
     diagnostics); large command modules are split into directories such as `player_cmd/`, `sync_cmd/`,
     `download_cmd/`, and `discover/`.
@@ -274,7 +279,7 @@ The `1.0.0` in package / Cargo metadata does not mean the project has left previ
   - Frontend regressions, development startup, FFmpeg builds, interoperability helpers, quality gates, CI, and releases.
 
 Adding IPC requires an implementation in `commands/` (with business logic in the matching crate), registration in
-`main.rs` through `generate_handler!`, and aligned frontend command names, arguments, and return types.
+`ipc_registry.rs` through `generate_handler!`, and aligned frontend command names, arguments, and return types.
 New `invoke()` calls belong in stores / modules, not in components or views.
 Keep JavaScript arguments consistent with Rust / serde naming. Reuse existing stores / modules for shared state
 and dispose event listeners with their component or scope.
@@ -309,8 +314,9 @@ reuse `neri_common::fsutil` and existing atomic replacement procedures for file 
   that Release includes libraries. macOS Intel also has different CI decoder coverage from other targets.
 - **Sync covers metadata**: a local path does not make media accessible on another device.
   Cloud sync is not an audio backup, and full configuration export is not a complete database / media backup.
-- **V4 has a client upgrade boundary**: current archives use V4 while retaining the publication filename
-  `neriplayer-sync-v3.manifest`. Preserve legacy reads, migration approval, and complete object validation;
+- **V5 is a client upgrade boundary**: archives are always written as V5, and the publication filename is still
+  `neriplayer-sync-v3.manifest`. While the remote is below V5, sync stops until the user confirms
+  that every device has been updated. Preserve legacy reads, migration approval, and complete object validation;
   do not infer the protocol version from the filename. Compare Android implementations when changing
   ProtoBuf, record kinds, deletion, or ordering semantics.
 - **Listen Together spans repositories**: this repository covers the desktop client;
@@ -349,7 +355,7 @@ reuse `neri_common::fsutil` and existing atomic replacement procedures for file 
 #### 3. Modify downloads, local music, or tags
 
 1. Inspect `src/modules/download/`, `src/stores/download.ts`, `commands/download_cmd/` (`mod.rs`, `catalog.rs`,
-   `recovery.rs`, `artwork.rs`), and `download_metadata.rs` / `downloads.rs` in `neri-library`.
+   `recovery.rs`, `validation.rs`, `artwork.rs`), and `download_metadata.rs` / `downloads.rs` in `neri-library`.
 2. For scans and tags, inspect `commands/local_files_cmd.rs` plus `library/local_index.rs`
    and `library/local_file_tags.rs` in `neri-library`. Distinguish indexes, playlist entries, and actual files.
 3. Preserve cancellation, recovery, sidecars, and catalog consistency.
@@ -386,10 +392,10 @@ authenticated video requests and desktop window rendering still require native v
 
 1. Read `sync/models.rs` and `sync/proto_models.rs` in `neri-model`; `sync/serializer.rs`, `sync/archive/`,
    `sync/merge/`, and `sync/manager.rs` in `neri-library`; and `commands/sync_cmd/`. Record the Android reference commit.
-2. Preserve ProtoBuf field numbers and V4 record kinds. New fields need default reads;
+2. Preserve ProtoBuf field numbers and the record kinds shared by V4 and V5. New fields need default reads;
    old field numbers must not be reassigned. Preserve three-way merge, causal tokens,
    deletion records, and membership restoration semantics.
-3. Bilibili per-part skip rules bind to `bvid + cid`, using `biliVideoSkipRules` and V4 kind 14.
+3. Bilibili per-part skip rules bind to `bvid + cid`, using `biliVideoSkipRules` and record kind 14.
    Clearing retains a tombstone so older clients cannot restore the rule.
 4. Migration approval must match the current backend, destination, credentials, and remote contents.
    Preserve conditional HEAD updates for GitHub. WebDAV supports both finite exclusive collection leases
@@ -398,6 +404,10 @@ authenticated video requests and desktop window rendering still require native v
    a lease. Without one, every object and the new manifest use create-only `If-None-Match: *`;
    before publication, the legacy source is read again and checked against the approved upgrade fingerprint.
    Do not bypass these concurrency and migration protections.
+   V4 is read-only; the writer in `sync/archive/v4.rs` exists only so tests can create old archives.
+   The legacy lyric source inside a V5 archive is never rewritten:
+   later publications carry it over byte for byte. Records are published as a patch against the remote base,
+   so both clients must encode a record to identical bytes; otherwise unchanged data is uploaded again.
 5. Exercise Desktop write → Android read → Android write → Desktop read, covering edits, deletion,
    restoration, and conflicts. Fixed codec fixtures do not replace provider or cross-platform runtime testing.
 
@@ -415,7 +425,7 @@ authenticated video requests and desktop window rendering still require native v
 #### 8. Modify windows, shortcuts, or system integration
 
 1. Trace lifecycles from `src/main.ts`, `src/components/TitleBar.vue`, `src/modules/shortcuts/`,
-   `src/integrations/tray.ts`, and corresponding Rust commands / `main.rs`.
+   `src/integrations/tray.ts`, and corresponding Rust commands / `main.rs` and `app_lifecycle.rs`.
 2. Preserve single-instance behavior, window state, event cleanup, IME input, and global shortcut boundaries.
    Avoid unnecessary expansion of Tauri permissions.
 3. Check the main window, tray popup, desktop lyrics, media keys, and exit paths in the actual WebView runtime.
@@ -453,6 +463,22 @@ flicker caused by the 2.54 Skia compositor (upstream WebKit bugs 327524 / 326841
 GPU acceleration stays on. Set the variable explicitly (for example `=1`) or set `NERI_WEBKIT_KEEP_SKIA_COMPOSITOR=1`
 to keep Skia; the detected version and decision are logged under `linux-graphics`.
 
+WebKitGTK as packaged by Debian / Ubuntu (including the Ubuntu 22.04 build bundled in the AppImage) carries
+`disable-nvidia-dmabuf.patch`, which skips the DMA-BUF renderer on NVIDIA. Since 2.50 that is the only accelerated
+compositing path, so `webkit://gpu` reports `Policy: never` and the whole page is painted on the CPU, making scrolling
+and the lyrics page visibly janky. The compatibility layer therefore sets `WEBKIT_FORCE_DMABUF_RENDERER=1` by default;
+unpatched WebKit ignores it. Separately, nvidia-drm does not support `drmWaitVBlank`, so WebKit falls back to a 60Hz
+timer and the WebView tops out at 60fps on NVIDIA-driven displays.
+
+Settings → Motion Settings → High refresh rate (`src-tauri/src/linux_high_refresh.rs`, off by default, applied on restart)
+lifts that cap: when the driver refuses, a `drmWaitVBlank` exported by the executable emulates vblank at the CRTC's
+refresh period, WebKit's `PreferPageRenderingUpdatesNear60FPS` is turned off before the page loads, and the GTK3
+frame clock is given the monitor's refresh interval. While it is on and `WEBKIT_FORCE_VBLANK_TIMER` is not set
+explicitly, it is set to `0`, so the compatibility layer no longer forces timer-based vblank. The toggle is an empty
+file named `linux-high-refresh-rate` in the config directory (e.g. `~/.config/moe.ouom.neriplayer.desktop/`); delete
+it to turn the feature off if the UI cannot be reached. Look for `PreferPageRenderingUpdatesNear60FPS disabled` and
+`emulating vblank` in the `webview` log to confirm it is active.
+
 Explicitly set NVIDIA / WebKit environment variables take priority; the compatibility layer does not overwrite them.
 For example, an explicit `WEBKIT_DISABLE_DMABUF_RENDERER` prevents additional forced SHM.
 Compare one option at a time and verify changes in a new process:
@@ -467,6 +493,7 @@ Compare one option at a time and verify changes in a new process:
 | `NERI_WEBKIT_DMABUF_NO_GBM=1` | Request bypassing NVIDIA GBM allocation; off by default |
 | `NERI_WEBKIT_FORCE_VBLANK_TIMER=1` | Request timer-based vblank; off by default |
 | `NERI_WEBKIT_SOFTWARE_COMPOSITING=1` | Disable accelerated compositing as a troubleshooting fallback, potentially reducing performance substantially |
+| `NERI_WEBKIT_NO_FORCE_DMABUF=1` | Leave `WEBKIT_FORCE_DMABUF_RENDERER` unset; patched WebKit then falls back to CPU painting on NVIDIA. Troubleshooting only |
 
 In a Linux shell, set an option only for this development launch, for example:
 
@@ -477,6 +504,12 @@ NERI_WEBKIT_KEEP_DMABUF=1 pnpm tauri dev
 Troubleshooting does not require global system configuration changes. Record the driver, desktop session,
 WebKitGTK version, actual environment variables, and `linux-graphics` logs.
 These compatibility strategies do not replace runtime UI validation on the target system.
+
+`src-tauri/src/startup/webkit_watch.rs` listens for `web-process-terminated` on the main and desktop lyrics windows.
+When a web process crashes or exceeds its memory limit, the page is reloaded in place under the rules shared with Windows
+in `startup/webview_failure.rs` (at most 3 times per window within 10 minutes). Losing the main page pauses playback first,
+so the reloaded interface matches the engine. Once the budget is used up, the page reloads the next time the user opens
+the window from the tray or launcher instead of staying blank. Decisions are logged under `webview`.
 
 ---
 
@@ -579,7 +612,6 @@ Current workflow boundaries:
 
 Gate rules and baselines are described in [tools/quality/README_EN.md](tools/quality/README_EN.md); the maintainability metrics can be reproduced with `python3 -B tools/quality/maintainability.py --run`.
 CI and Artifacts ignore documentation-only, license, and template changes; missing runs do not mean checks passed.
-GitHub's prerelease flag is separate from the project's preview status.
 Workflow package inspection does not replace native acceptance after installation.
 
 ---

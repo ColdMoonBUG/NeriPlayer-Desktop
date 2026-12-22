@@ -29,8 +29,22 @@ fn main() {
     println!("cargo:rustc-env=BUILD_UUID={}", uuid);
     println!("cargo:rustc-env=BUILD_TIMESTAMP={}", timestamp);
     println!("cargo:rustc-env=BUILD_VERSION={}", build_version);
+    // 应用内更新按构建时间判断新旧：版本号有语义化与时间戳两种格式，不能直接比较
+    let build_epoch = build_time
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default();
+    println!("cargo:rustc-env=BUILD_EPOCH={build_epoch}");
     // 方便 CI 从编译日志回收本次构建 UUID
     println!("cargo:warning=NeriPlayer build metadata: uuid={uuid} version={build_version}");
+
+    // Linux 高刷新率（src/linux_high_refresh.rs）：libwebkit2gtk 动态调用 drmWaitVBlank，可执行文件要把
+    // 自己的同名函数导出到动态符号表才能盖过 libdrm；-u 保证两个接管符号所在的目标文件一定被链接进来，
+    // wry 对 webkit_web_view_get_settings 的调用才会落到我们的实现上
+    if env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "linux") {
+        println!("cargo:rustc-link-arg-bins=-Wl,-u,drmWaitVBlank,-u,webkit_web_view_get_settings");
+        println!("cargo:rustc-link-arg-bins=-Wl,--export-dynamic-symbol=drmWaitVBlank");
+    }
 
     tauri_build::try_build(tauri_attributes()).expect("tauri-build failed");
 }

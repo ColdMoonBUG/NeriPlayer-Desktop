@@ -1,9 +1,12 @@
 use serde::{Deserialize, Serialize};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use tauri::AppHandle;
-use tauri_plugin_store::StoreExt;
 
+use super::home_layout::{lenient_home_layout, HomeLayout};
 use neri_common::error::{AppError, AppResult};
+use neri_common::fsutil::JsonStore;
+use neri_platform::api::network::{parse_doh_endpoint, ProxyEndpoint};
+use neri_platform::api::youtube::content;
 use neri_playback::dsp_settings::{AudioEffectsSettings, ParametricEqBand};
 
 pub const SETTINGS_FORMAT_VERSION: u32 = 1;
@@ -28,6 +31,15 @@ const TEXT_SCALE_MAX: i32 = 150;
 const TEXT_SCALE_STEP: i32 = 5;
 const BACKGROUND_TINT_DEFAULT: &str = "accent";
 const BACKGROUND_TINT_STRENGTH_DEFAULT: i32 = 12;
+/// 媒体库标签的持久化标识，与前端 src/modules/library/libraryTabOrder.ts 的 LIBRARY_TAB_KEYS 一致
+const LIBRARY_TAB_KEYS: [&str; 6] = [
+    "local",
+    "favorite",
+    "downloads",
+    "netease",
+    "bilibili",
+    "youtube_music",
+];
 
 #[cfg(test)]
 mod bili_subtitle_settings_tests {
@@ -86,8 +98,20 @@ pub struct AppSettings {
     pub lyric_font_family: String,
     pub locale: String,
     pub default_screen: String,
+    /// 应用图标，见 app_icon
+    pub app_icon: String,
+    /// 媒体库顶部标签的自定义顺序，空数组表示跟随默认顺序（对齐 Android library_tab_order）
+    #[serde(deserialize_with = "lenient_string_vec")]
+    pub library_tab_order: Vec<String>,
+    /// 首页栏目的顺序与隐藏；栏目有哪些由前端定，这里只负责原样存取
+    #[serde(deserialize_with = "lenient_home_layout")]
+    pub home_layout: HomeLayout,
     /// 关闭主窗口时收进托盘继续播放；关掉后关闭即退出
     pub close_to_tray: bool,
+    /// 收进托盘后释放主窗口的 WebView
+    pub lightweight_mode: bool,
+    /// 开机自启拉起时不弹出主窗口，留在托盘；手动打开照常显示
+    pub autostart_to_tray: bool,
     pub show_cover_badge: bool,
     pub show_now_playing_title: bool,
     pub show_toolbar_dock: bool,
@@ -122,6 +146,13 @@ pub struct AppSettings {
     pub keep_progress: bool,
     /// 15 分钟以上内容记住播放位置并随同步续播（对齐 Android remember_long_form_playback_progress）
     pub remember_long_form_progress: bool,
+    /// 音乐情绪识别（对齐 Android track_mood_enabled）；关闭后不再识别，已有结论保留
+    pub track_mood_enabled: bool,
+    /// 情绪以谁为准：netease（平台标签，本地分析补充）/ local（只用本地分析，不联网）
+    pub track_insight_source: String,
+    /// 查询 BilibiliSponsorBlock 社区片段并自动跳过（对齐 Android bili_sponsor_block_enabled）；
+    /// 会把 BV 号哈希前缀发给第三方，默认关
+    pub bili_sponsor_block_enabled: bool,
     pub keep_playback_mode: bool,
     /// 播放超过 3 秒时「上一首」先回到本曲开头；旧配置没有该字段时保持这一行为
     pub prev_restarts_track: bool,
@@ -175,10 +206,26 @@ pub struct AppSettings {
     pub youtube_quality: String,
     pub bili_quality: String,
     pub youtube_playback_source: String,
+    /// YouTube 内容语言，空串为按界面语言推导（对齐 Android youtube_content_language）
+    pub youtube_content_language: String,
+    /// YouTube 内容地区，空串为按界面语言推导（对齐 Android youtube_content_country）
+    pub youtube_content_country: String,
+    /// 目录里隐藏带露骨标记的内容（对齐 Android youtube_hide_explicit）
+    pub youtube_hide_explicit: bool,
+    /// 目录里隐藏 MV，视频搜索不再返回结果（对齐 Android youtube_hide_music_videos）
+    pub youtube_hide_music_videos: bool,
     pub netease_auto_source_switch: bool,
     pub qq_auto_source_switch: bool,
     pub netease_local_source_fallback: bool,
+    /// 收听计入网易云听歌记录（对齐 Android netease_play_history_sync_enabled）；会把收听发给平台，默认关
+    pub netease_play_history_sync_enabled: bool,
+    /// 播放进度计入 B 站观看历史（对齐 Android bili_play_history_sync_enabled），默认关
+    pub bili_play_history_sync_enabled: bool,
     pub bypass_proxy: bool,
+    /// 自定义代理（`http://` 或 `socks5://` 加主机和端口），空串为关闭（Android network_proxy_endpoint）
+    pub network_proxy_endpoint: String,
+    /// DNS over HTTPS 地址，空串为系统 DNS（Android network_doh_endpoint）
+    pub network_doh_endpoint: String,
     pub internationalization_enabled: bool,
     /// 探索页显示并记录搜索关键词（对齐 Android explore_search_history_enabled）
     pub explore_search_history_enabled: bool,
@@ -351,6 +398,24 @@ where
         .collect()
 }
 
+/// 类型不对时当作没设置，不能因为这一项让整份设置回退默认值
+fn lenient_string_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let serde_json::Value::Array(items) = value else {
+        return Ok(Vec::new());
+    };
+    Ok(items
+        .into_iter()
+        .filter_map(|item| match item {
+            serde_json::Value::String(text) => Some(text),
+            _ => None,
+        })
+        .collect())
+}
+
 fn round_to_i32(value: f64) -> Option<i32> {
     value
         .is_finite()
@@ -371,7 +436,12 @@ impl Default for AppSettings {
             lyric_font_family: String::new(),
             locale: "zh-CN".into(),
             default_screen: "home".into(),
+            app_icon: crate::app_icon::CLASSIC.into(),
+            library_tab_order: Vec::new(),
+            home_layout: HomeLayout::default(),
             close_to_tray: true,
+            lightweight_mode: false,
+            autostart_to_tray: true,
             show_cover_badge: true,
             show_now_playing_title: true,
             show_toolbar_dock: true,
@@ -397,6 +467,9 @@ impl Default for AppSettings {
             crossfade_out_duration: 500,
             keep_progress: true,
             remember_long_form_progress: true,
+            track_mood_enabled: true,
+            track_insight_source: "netease".into(),
+            bili_sponsor_block_enabled: false,
             keep_playback_mode: true,
             prev_restarts_track: true,
             double_click_play: false,
@@ -433,10 +506,18 @@ impl Default for AppSettings {
             youtube_quality: "very_high".into(),
             bili_quality: "high".into(),
             youtube_playback_source: "automatic".into(),
+            youtube_content_language: String::new(),
+            youtube_content_country: String::new(),
+            youtube_hide_explicit: false,
+            youtube_hide_music_videos: false,
             netease_auto_source_switch: false,
             qq_auto_source_switch: false,
             netease_local_source_fallback: false,
+            netease_play_history_sync_enabled: false,
+            bili_play_history_sync_enabled: false,
             bypass_proxy: true,
+            network_proxy_endpoint: String::new(),
+            network_doh_endpoint: String::new(),
             internationalization_enabled: false,
             explore_search_history_enabled: true,
             background_image_uri: String::new(),
@@ -502,6 +583,10 @@ impl AppSettings {
             &["home", "explore", "library"],
             "home",
         );
+        self.app_icon = crate::app_icon::known(&self.app_icon).into();
+        self.library_tab_order = normalize_library_tab_order(&self.library_tab_order);
+        self.track_insight_source =
+            normalize_choice(&self.track_insight_source, &["netease", "local"], "netease");
         self.cover_style = normalize_choice(&self.cover_style, &["disc", "card"], "card");
         self.local_library_sort_by = normalize_choice(
             &self.local_library_sort_by,
@@ -619,6 +704,8 @@ impl AppSettings {
         );
         self.youtube_playback_source =
             normalize_youtube_playback_source(&self.youtube_playback_source);
+        self.youtube_content_language = content::normalize_language(&self.youtube_content_language);
+        self.youtube_content_country = content::normalize_country(&self.youtube_content_country);
         if self.download_netease_quality.trim() == "high" {
             self.download_netease_quality = "higher".into();
         }
@@ -667,6 +754,12 @@ impl AppSettings {
         self.media_cache_dir = self.media_cache_dir.trim().into();
         self.audio_output_device = self.audio_output_device.trim().into();
         self.lt_server_url = self.lt_server_url.trim().trim_end_matches('/').into();
+        self.network_proxy_endpoint = ProxyEndpoint::parse(&self.network_proxy_endpoint)
+            .map(|endpoint| endpoint.uri())
+            .unwrap_or_default();
+        self.network_doh_endpoint = parse_doh_endpoint(&self.network_doh_endpoint)
+            .map(String::from)
+            .unwrap_or_default();
         self.lt_nickname = self.lt_nickname.trim().into();
 
         self.equalizer_bands = self
@@ -736,11 +829,20 @@ where
     serde_json::from_value(value).map_err(serde::de::Error::custom)
 }
 
-pub fn load_settings(app: &AppHandle) -> AppResult<SettingsLoadResult> {
-    let store = app
-        .store(SETTINGS_STORE_FILE)
+/// 应用数据目录下的键值文件，路径与 tauri-plugin-store 相同。
+/// 同一个文件不要再经插件打开：插件退出时会用自己的内存副本覆盖一遍
+pub(crate) fn json_store(app: &AppHandle, file: &str) -> AppResult<Arc<JsonStore>> {
+    let path = tauri_plugin_store::resolve_store_path(app, file)
         .map_err(|error| AppError::Other(error.to_string()))?;
-    let Some(mut value) = store.get(SETTINGS_STORE_KEY) else {
+    Ok(JsonStore::open(path))
+}
+
+pub fn load_settings(app: &AppHandle) -> AppResult<SettingsLoadResult> {
+    load_settings_from(json_store(app, SETTINGS_STORE_FILE)?.as_ref())
+}
+
+fn load_settings_from(store: &JsonStore) -> AppResult<SettingsLoadResult> {
+    let Some(mut value) = store.get(SETTINGS_STORE_KEY)? else {
         return Ok(SettingsLoadResult {
             settings: AppSettings::default(),
             persisted: false,
@@ -761,7 +863,7 @@ pub fn load_settings(app: &AppHandle) -> AppResult<SettingsLoadResult> {
     let before_normalize = settings.clone();
     settings.normalize();
     if migrated || settings != before_normalize {
-        persist_settings(&store, &settings)?;
+        persist_settings(store, &settings)?;
     }
     Ok(SettingsLoadResult {
         settings,
@@ -771,24 +873,23 @@ pub fn load_settings(app: &AppHandle) -> AppResult<SettingsLoadResult> {
 
 pub fn save_settings(app: &AppHandle, settings: AppSettings) -> AppResult<AppSettings> {
     let normalized = settings.normalized();
-    let store = app
-        .store(SETTINGS_STORE_FILE)
-        .map_err(|error| AppError::Other(error.to_string()))?;
-    persist_settings(&store, &normalized)?;
+    persist_settings(json_store(app, SETTINGS_STORE_FILE)?.as_ref(), &normalized)?;
     // 日志级别可运行时即时调整；文件开关受插件限制需重启生效
     crate::logging::set_runtime_level(crate::logging::parse_level(&normalized.log_level));
     Ok(normalized)
 }
 
-fn persist_settings<R: tauri::Runtime>(
-    store: &tauri_plugin_store::Store<R>,
-    settings: &AppSettings,
-) -> AppResult<()> {
-    let value = serde_json::to_value(settings)?;
-    store.set(SETTINGS_STORE_KEY, value);
-    store
-        .save()
-        .map_err(|error| AppError::Other(error.to_string()))?;
+/// 页面不在时只改音量这一项
+pub fn save_volume(app: &AppHandle, volume: f32) -> AppResult<()> {
+    let settings = AppSettings {
+        volume,
+        ..load_settings(app)?.settings
+    };
+    save_settings(app, settings).map(drop)
+}
+
+fn persist_settings(store: &JsonStore, settings: &AppSettings) -> AppResult<()> {
+    store.set(SETTINGS_STORE_KEY, serde_json::to_value(settings)?)?;
     Ok(())
 }
 
@@ -823,6 +924,17 @@ fn normalize_font_family(value: &str) -> String {
         .chars()
         .take(MAX_FONT_FAMILY_CHARS)
         .collect()
+}
+
+/// 只留认得的标签并去重；不认得的（如 Android 的 my_music）丢掉，前端按默认顺序补齐其余标签
+fn normalize_library_tab_order(order: &[String]) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for key in order.iter().map(|key| key.trim()) {
+        if LIBRARY_TAB_KEYS.contains(&key) && !keys.iter().any(|known| known == key) {
+            keys.push(key.into());
+        }
+    }
+    keys
 }
 
 fn normalize_choice(value: &str, allowed: &[&str], fallback: &str) -> String {
@@ -912,6 +1024,49 @@ fn non_empty_or_default(value: &str, fallback: &str) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn library_tab_order_round_trips_and_drops_unknown_tabs() {
+        let defaults: super::AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(defaults.library_tab_order.is_empty());
+
+        let mut settings: super::AppSettings = serde_json::from_value(serde_json::json!({
+            "libraryTabOrder": [" favorite ", "my_music", "bilibili", "favorite", 7, null],
+            "defaultScreen": "library"
+        }))
+        .unwrap();
+        settings.normalize();
+        assert_eq!(settings.library_tab_order, vec!["favorite", "bilibili"]);
+
+        let serialized = serde_json::to_value(&settings).unwrap();
+        assert_eq!(
+            serialized["libraryTabOrder"],
+            serde_json::json!(["favorite", "bilibili"])
+        );
+        let reloaded: super::AppSettings = serde_json::from_value(serialized).unwrap();
+        assert_eq!(reloaded, settings);
+    }
+
+    #[test]
+    fn malformed_library_tab_order_keeps_other_settings() {
+        // 这一项类型不对时只当没设置，不能让整份设置读失败、回退默认值
+        for malformed in [
+            serde_json::json!("favorite,local"),
+            serde_json::json!({ "0": "favorite" }),
+            serde_json::json!(42),
+        ] {
+            let mut settings: super::AppSettings = serde_json::from_value(serde_json::json!({
+                "libraryTabOrder": malformed,
+                "defaultScreen": "library",
+                "closeToTray": false
+            }))
+            .unwrap();
+            settings.normalize();
+            assert!(settings.library_tab_order.is_empty());
+            assert_eq!(settings.default_screen, "library");
+            assert!(!settings.close_to_tray);
+        }
+    }
+
+    #[test]
     fn every_frontend_theme_preset_survives_normalization() {
         // 回归：前端新增的 graphite 预设曾被后端规范化成 purple，保存后重启又变回紫色
         for key in [
@@ -920,6 +1075,48 @@ mod tests {
             assert_eq!(super::normalize_theme_color(key), key);
         }
         assert_eq!(super::normalize_theme_color("unknown"), "purple");
+    }
+
+    #[test]
+    fn network_endpoints_are_canonicalized_and_invalid_values_turn_them_off() {
+        let defaults: super::AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(defaults.network_proxy_endpoint, "");
+        assert_eq!(defaults.network_doh_endpoint, "");
+
+        let settings: super::AppSettings = serde_json::from_value(serde_json::json!({
+            "networkProxyEndpoint": " SOCKS5://[2001:0db8::1]:1080 ",
+            "networkDohEndpoint": " https://dns.google/dns-query ",
+        }))
+        .unwrap();
+        let normalized = settings.normalized();
+        assert_eq!(
+            normalized.network_proxy_endpoint,
+            "socks5://[2001:db8::1]:1080"
+        );
+        assert_eq!(
+            normalized.network_doh_endpoint,
+            "https://dns.google/dns-query"
+        );
+
+        let settings: super::AppSettings = serde_json::from_value(serde_json::json!({
+            "networkProxyEndpoint": "http://user@proxy.example:8080",
+            "networkDohEndpoint": "http://resolver.example/dns-query",
+        }))
+        .unwrap();
+        let normalized = settings.normalized();
+        assert_eq!(normalized.network_proxy_endpoint, "");
+        assert_eq!(normalized.network_doh_endpoint, "");
+    }
+
+    #[test]
+    fn lightweight_mode_is_opt_in_and_survives_settings_round_trip() {
+        let mut settings: AppSettings = serde_json::from_str(r#"{"closeToTray":true}"#).unwrap();
+        assert!(!settings.lightweight_mode);
+        settings.lightweight_mode = true;
+        let saved = serde_json::to_value(settings).unwrap();
+        assert_eq!(saved["lightweightMode"], true);
+        let loaded: AppSettings = serde_json::from_value(saved).unwrap();
+        assert!(loaded.lightweight_mode);
     }
 
     #[test]
@@ -1201,7 +1398,10 @@ mod tests {
         assert_eq!(json["audioExclusiveMode"], false);
     }
 
-    use super::{AppSettings, MAX_MEDIA_CACHE_SIZE_MB, MIN_MEDIA_CACHE_SIZE_MB};
+    use super::{
+        load_settings_from, persist_settings, AppSettings, JsonStore, MAX_MEDIA_CACHE_SIZE_MB,
+        MIN_MEDIA_CACHE_SIZE_MB, SETTINGS_STORE_FILE, SETTINGS_STORE_KEY,
+    };
 
     #[test]
     fn lyric_translation_scale_defaults_and_normalizes_independently() {
@@ -1526,6 +1726,37 @@ mod tests {
     }
 
     #[test]
+    fn mood_recognition_is_on_by_default_and_unknown_sources_fall_back() {
+        let old: AppSettings = serde_json::from_str("{}").expect("old settings");
+        assert!(old.track_mood_enabled);
+        for (value, expected) in [
+            ("local", "local"),
+            ("netease", "netease"),
+            ("qq", "netease"),
+        ] {
+            let settings: AppSettings = serde_json::from_value(serde_json::json!({
+                "trackMoodEnabled": false, "trackInsightSource": value
+            }))
+            .expect("mood settings");
+            let json = serde_json::to_value(settings.normalized()).expect("settings");
+            assert_eq!(json["trackMoodEnabled"], false);
+            assert_eq!(json["trackInsightSource"], expected);
+        }
+    }
+
+    #[test]
+    fn bili_sponsor_block_is_opt_in_and_survives_a_round_trip() {
+        let old: AppSettings = serde_json::from_str("{}").expect("old settings");
+        assert!(!old.bili_sponsor_block_enabled);
+
+        let settings: AppSettings =
+            serde_json::from_value(serde_json::json!({ "biliSponsorBlockEnabled": true }))
+                .expect("sponsor block settings");
+        let json = serde_json::to_value(settings.normalized()).expect("settings");
+        assert_eq!(json["biliSponsorBlockEnabled"], true);
+    }
+
+    #[test]
     fn playback_source_settings_are_backward_compatible() {
         let old: AppSettings = serde_json::from_str("{}").expect("old settings");
         assert_eq!(old.youtube_playback_source, "automatic");
@@ -1545,6 +1776,54 @@ mod tests {
         assert_eq!(json["neteaseAutoSourceSwitch"], true);
         assert_eq!(json["qqAutoSourceSwitch"], true);
         assert_eq!(json["neteaseLocalSourceFallback"], true);
+    }
+
+    #[test]
+    fn play_history_sync_is_off_until_the_user_turns_it_on() {
+        let old: AppSettings = serde_json::from_str("{}").expect("old settings");
+        assert!(!old.netease_play_history_sync_enabled);
+        assert!(!old.bili_play_history_sync_enabled);
+
+        let settings: AppSettings = serde_json::from_value(serde_json::json!({
+            "neteasePlayHistorySyncEnabled": true,
+            "biliPlayHistorySyncEnabled": true,
+        }))
+        .expect("play history settings");
+        let json = serde_json::to_value(settings.normalized()).expect("settings");
+        assert_eq!(json["neteasePlayHistorySyncEnabled"], true);
+        assert_eq!(json["biliPlayHistorySyncEnabled"], true);
+    }
+
+    #[test]
+    fn youtube_content_preferences_keep_android_choices_and_drop_unknown_ones() {
+        let old: AppSettings = serde_json::from_str("{}").expect("old settings");
+        assert_eq!(old.youtube_content_language, "");
+        assert_eq!(old.youtube_content_country, "");
+        assert!(!old.youtube_hide_explicit);
+        assert!(!old.youtube_hide_music_videos);
+
+        let settings: AppSettings = serde_json::from_value(serde_json::json!({
+            "youtubeContentLanguage": " pt-BR ",
+            "youtubeContentCountry": "CA",
+            "youtubeHideExplicit": true,
+            "youtubeHideMusicVideos": true,
+        }))
+        .expect("content settings");
+        let json = serde_json::to_value(settings.normalized()).expect("settings");
+        assert_eq!(json["youtubeContentLanguage"], "pt-BR");
+        assert_eq!(json["youtubeContentCountry"], "CA");
+        assert_eq!(json["youtubeHideExplicit"], true);
+        assert_eq!(json["youtubeHideMusicVideos"], true);
+
+        // gl=CN 只会拿到空目录，导入的 CN 回到自动推导
+        let settings: AppSettings = serde_json::from_value(serde_json::json!({
+            "youtubeContentLanguage": "tlh",
+            "youtubeContentCountry": "CN",
+        }))
+        .expect("content settings");
+        let settings = settings.normalized();
+        assert_eq!(settings.youtube_content_language, "");
+        assert_eq!(settings.youtube_content_country, "");
     }
 
     #[test]
@@ -1809,5 +2088,27 @@ mod tests {
         };
         oversized.normalize();
         assert_eq!(oversized.max_cache_size, MAX_MEDIA_CACHE_SIZE_MB);
+    }
+
+    #[test]
+    fn settings_file_keeps_the_plugin_layout_and_a_damaged_one_is_set_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_STORE_FILE);
+        std::fs::write(&path, r#"{ "appSettings": { "volume": 0.25 } }"#).unwrap();
+        let store = JsonStore::open(path.clone());
+        let loaded = load_settings_from(&store).unwrap();
+        assert!(loaded.persisted);
+        assert_eq!(loaded.settings.volume, 0.25);
+        persist_settings(&store, &loaded.settings).unwrap();
+        // 日志与 WebView 参数在建应用之前直接读这个文件
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(written[SETTINGS_STORE_KEY]["volume"], 0.25);
+
+        let damaged = dir.path().join("damaged.json");
+        std::fs::write(&damaged, r#"{ "appSettings": { "volume": 0."#).unwrap();
+        let store = JsonStore::open(damaged.clone());
+        assert!(!load_settings_from(&store).unwrap().persisted);
+        assert!(!damaged.exists());
     }
 }

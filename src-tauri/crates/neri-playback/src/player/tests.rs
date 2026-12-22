@@ -137,8 +137,14 @@ fn output_device_watch_polls_on_playback_start_after_idle_updates() {
     sender.send(false).unwrap();
     sender.send(true).unwrap();
     let mut active = false;
-    assert!(super::wait_for_output_device_poll(&receiver, &mut active));
+    let mut went_inactive = false;
+    assert!(super::wait_for_output_device_poll(
+        &receiver,
+        &mut active,
+        &mut went_inactive
+    ));
     assert!(active);
+    assert!(went_inactive);
 }
 
 #[test]
@@ -148,8 +154,14 @@ fn output_device_watch_does_not_poll_on_pause_or_duplicate_updates() {
     sender.send(false).unwrap();
     drop(sender);
     let mut active = true;
-    assert!(!super::wait_for_output_device_poll(&receiver, &mut active));
+    let mut went_inactive = false;
+    assert!(!super::wait_for_output_device_poll(
+        &receiver,
+        &mut active,
+        &mut went_inactive
+    ));
     assert!(!active);
+    assert!(went_inactive);
 }
 
 #[test]
@@ -157,7 +169,13 @@ fn output_device_watch_exits_when_the_controller_disconnects() {
     let (sender, receiver) = std::sync::mpsc::channel();
     drop(sender);
     let mut active = false;
-    assert!(!super::wait_for_output_device_poll(&receiver, &mut active));
+    let mut went_inactive = false;
+    assert!(!super::wait_for_output_device_poll(
+        &receiver,
+        &mut active,
+        &mut went_inactive
+    ));
+    assert!(!went_inactive);
 }
 
 #[test]
@@ -252,6 +270,7 @@ fn local_file_release_waits_for_decoder_before_file_operations() {
         stretch_buffered: std::sync::atomic::AtomicUsize::new(0),
         effects: crate::effects::EffectsControl::new_shared(),
         loudness: crate::effects::TrackLoudness::new_shared(),
+        gain_reset: std::sync::atomic::AtomicBool::new(false),
     });
     let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let worker_shared = Arc::clone(&shared);
@@ -352,6 +371,7 @@ fn local_file_release_does_not_wait_for_a_remote_worker() {
         stretch_buffered: std::sync::atomic::AtomicUsize::new(0),
         effects: crate::effects::EffectsControl::new_shared(),
         loudness: crate::effects::TrackLoudness::new_shared(),
+        gain_reset: std::sync::atomic::AtomicBool::new(false),
     });
     let (resume, blocked) = mpsc::channel();
     let (exited, done) = mpsc::channel();
@@ -387,6 +407,11 @@ fn player_without_output(generation: u64) -> (super::PlayerEngine, mpsc::Receive
             ended_transition: None,
             clock: Some(Arc::new(PlaybackClock::new(42))),
             audio_info: None,
+            output_removed: super::OutputRemovedSignal::default(),
+            output_removed_transition: None,
+            fade_resume_transition: None,
+            fade_pause_transition: None,
+            output_session_lost: super::OutputSessionLostSignal::default(),
         },
         receiver,
     )
@@ -612,6 +637,7 @@ fn android_alignment_committed_decode_worker_survives_the_next_seek_generation()
         stretch_buffered: std::sync::atomic::AtomicUsize::new(0),
         effects: crate::effects::EffectsControl::new_shared(),
         loudness: crate::effects::TrackLoudness::new_shared(),
+        gain_reset: std::sync::atomic::AtomicBool::new(false),
     });
     let decoder = crate::remote::SymphoniaAudioDecoder::new(
         Box::new(std::io::Cursor::new(
@@ -943,6 +969,7 @@ fn render_test_shared(channels: usize, capacity_samples: usize) -> Arc<super::Pl
         stretch_buffered: std::sync::atomic::AtomicUsize::new(0),
         effects: crate::effects::EffectsControl::new_shared(),
         loudness: crate::effects::TrackLoudness::new_shared(),
+        gain_reset: std::sync::atomic::AtomicBool::new(false),
     })
 }
 
@@ -1136,6 +1163,35 @@ fn render_output_stays_silent_and_uncounted_while_paused() {
     assert_eq!(shared.ring.readable_samples(), 2, "暂停时不消费 ring");
     assert_eq!(counters.snapshot().underruns, 0);
     assert_eq!(shared.first_frame_ns.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn fade_in_after_a_pause_starts_from_silence_not_the_volume_before_it() {
+    let shared = render_test_shared(1, 64);
+    for _ in 0..16 {
+        assert!(shared.ring.try_push_frame(&[0.5]));
+    }
+    let counters = crate::metrics::OutputMetrics::new();
+    let mut callback = CallbackState::new(&shared);
+    let mut output = [0.0f32; 4];
+    callback.render(&shared, &mut output, &counters);
+    assert!((output[3] - 0.5).abs() < 1e-6, "暂停前以满音量播放");
+
+    // 暂停会停掉设备流，暂停期间一次回调都没有；恢复淡入先把淡入增益归零
+    shared.paused.store(true, Ordering::Release);
+    shared.fade_gain.store(0.0);
+    shared.resume();
+    callback.render(&shared, &mut output, &counters);
+    assert!(
+        output.iter().all(|sample| sample.abs() < 1e-6),
+        "恢复后第一段应从静音起步：{output:?}"
+    );
+
+    // 之后的音量变化照常在回调内渐变
+    shared.fade_gain.store(1.0);
+    callback.render(&shared, &mut output, &counters);
+    assert!(output[0] > 0.0 && output[0] < output[3]);
+    assert!((output[3] - 0.5).abs() < 1e-6);
 }
 
 #[test]
@@ -1974,4 +2030,907 @@ fn remote_cache_entry_follows_the_committed_session() {
     assert_eq!(player.current_cache_entry.as_deref(), Some("ab12"));
     player.stop();
     assert!(player.current_cache_entry.is_none());
+}
+
+#[test]
+fn removed_output_device_is_detected_only_when_the_current_one_disappears() {
+    let speaker_only = vec!["speaker".to_string()];
+    assert!(super::output_device_removed(
+        Some("headphones"),
+        &speaker_only
+    ));
+    assert!(!super::output_device_removed(
+        Some("speaker"),
+        &speaker_only
+    ));
+    // 插上新设备（默认设备变了但旧设备还在）不算拔出，照常切换继续播
+    let both = vec!["speaker".to_string(), "headphones".to_string()];
+    assert!(!super::output_device_removed(Some("speaker"), &both));
+    assert!(!super::output_device_removed(None, &speaker_only));
+}
+
+fn signal_output_removed(player: &super::PlayerEngine, playback_generation: u64) {
+    *player.output_removed.lock().unwrap() = Some(super::OutputRemovedPause {
+        playback_generation,
+        transition_generation: player.transition_generation(),
+    });
+}
+
+#[test]
+fn output_removal_pauses_the_engine_once() {
+    let (mut player, commands) = player_without_output(8);
+    signal_output_removed(&player, 8);
+    let before = player.transition_generation();
+    assert!(player.take_output_removed_pause());
+    assert!(!player.is_playing);
+    // 旧的继续/暂停命令按代际作废，后续用户操作要能正常生效
+    assert!(player.transition_generation() > before);
+    // 音频线程已自行暂停，不需要再发命令
+    assert!(commands.try_recv().is_err());
+    assert!(!player.take_output_removed_pause());
+}
+
+#[test]
+fn output_removal_signal_is_dropped_after_a_newer_user_action_or_track() {
+    let (mut player, _commands) = player_without_output(8);
+    signal_output_removed(&player, 8);
+    player.pause();
+    player.resume();
+    assert!(!player.take_output_removed_pause());
+    assert!(player.is_playing);
+
+    let (mut player, _commands) = player_without_output(9);
+    signal_output_removed(&player, 8);
+    assert!(!player.take_output_removed_pause());
+    assert!(player.is_playing);
+}
+
+#[test]
+fn resume_right_after_output_removal_is_not_swallowed() {
+    let (mut player, commands) = player_without_output(8);
+    signal_output_removed(&player, 8);
+    // ticker 还没来得及对齐时用户就点了继续
+    player.resume();
+    assert!(matches!(commands.try_recv(), Ok(AudioCmd::Resume)));
+    assert!(player.is_playing);
+}
+
+#[test]
+fn output_removal_signal_survives_a_seek_before_the_ticker_reconciles() {
+    let (mut player, _commands) = player_without_output(8);
+    signal_output_removed(&player, 8);
+    // seek 保留会话的暂停态，信号不能因代际推进被当作用户操作而作废
+    let _seek = player.request_seek(60, 8).unwrap();
+    assert!(player.take_output_removed_pause());
+    assert!(!player.is_playing);
+}
+
+#[test]
+fn removal_notice_applies_only_while_the_same_playback_stays_paused() {
+    let (mut player, _commands) = player_without_output(8);
+    signal_output_removed(&player, 8);
+    assert!(player.take_output_removed_pause());
+    assert!(player.output_removed_pause_applies(8));
+    assert!(!player.output_removed_pause_applies(9));
+    // 通知发出后用户已继续播放：前端不能再把它暂停
+    player.resume();
+    assert!(!player.output_removed_pause_applies(8));
+}
+
+#[test]
+fn stale_removal_signal_does_not_cancel_a_queued_play_request() {
+    let (mut player, _commands) = player_without_output(8);
+    // 新请求已推进共享播放代际，旧会话 8 仍装载着，它的拔出信号迟到
+    player.playback_generation.store(9, Ordering::Release);
+    signal_output_removed(&player, 8);
+    let before = player.transition_generation();
+    assert!(!player.take_output_removed_pause());
+    assert_eq!(player.transition_generation(), before);
+    assert!(player.is_playing);
+}
+
+#[test]
+fn removal_signal_waits_for_the_startup_commit_of_its_session() {
+    let (mut player, _commands) = player_without_output(8);
+    // 音频线程已开始会话 9 并因拔出暂停了它，但 complete_start 还没提交
+    player.playback_generation.store(9, Ordering::Release);
+    signal_output_removed(&player, 9);
+    assert!(!player.take_output_removed_pause());
+    assert!(player.output_removed.lock().unwrap().is_some());
+
+    player.loaded_generation = Some(9);
+    assert!(player.take_output_removed_pause());
+    assert!(!player.is_playing);
+}
+
+#[test]
+fn removal_notice_still_applies_after_a_seek() {
+    let (mut player, _commands) = player_without_output(8);
+    signal_output_removed(&player, 8);
+    assert!(player.take_output_removed_pause());
+    let _seek = player.request_seek(60, 8).unwrap();
+    assert!(player.output_removed_pause_applies(8));
+}
+
+#[test]
+fn removal_notice_does_not_apply_during_a_fade_in_resume() {
+    let (mut player, _commands) = player_without_output(8);
+    signal_output_removed(&player, 8);
+    assert!(player.take_output_removed_pause());
+    // 淡入完成前 is_playing 仍为 false，但用户已经继续播放
+    let _fade = player.request_resume_with_fade(300).unwrap();
+    assert!(!player.is_playing);
+    assert!(!player.output_removed_pause_applies(8));
+}
+
+#[test]
+fn removal_signal_waits_for_the_fade_in_resume_commit() {
+    let (mut player, _commands) = player_without_output(8);
+    player.is_playing = false;
+    let _fade = player.request_resume_with_fade(300).unwrap();
+    // 淡入已在音频线程完成并随即因拔出暂停，finish_fade_resume 还没执行
+    signal_output_removed(&player, 8);
+    assert!(!player.take_output_removed_pause());
+    assert!(player.output_removed.lock().unwrap().is_some());
+
+    player.finish_fade_resume(Ok(())).unwrap();
+    assert!(player.take_output_removed_pause());
+    assert!(!player.is_playing);
+}
+
+fn sinks(names: &[&str]) -> Option<Vec<String>> {
+    Some(names.iter().map(|name| name.to_string()).collect())
+}
+
+#[test]
+fn sound_server_sink_removal_is_reported_when_the_used_sink_disappears() {
+    let mut watch = super::SoundServerSinkWatch::default();
+    // 第一次只建立基线
+    assert!(!watch.observe(true, || Some("bluez".into()), || unreachable!()));
+    // 蓝牙断开：默认 sink 换成外放，原来的 bluez 不在列表里
+    assert!(watch.observe(true, || Some("speaker".into()), || sinks(&["speaker"])));
+    // 之后默认 sink 不变就不再报告
+    assert!(!watch.observe(true, || Some("speaker".into()), || unreachable!()));
+}
+
+#[test]
+fn sound_server_default_switch_without_removal_keeps_playing() {
+    let mut watch = super::SoundServerSinkWatch::default();
+    assert!(!watch.observe(true, || Some("speaker".into()), || unreachable!()));
+    // 插上蓝牙耳机或手动切换：原来的 speaker 还在
+    assert!(!watch.observe(
+        true,
+        || Some("bluez".into()),
+        || sinks(&["speaker", "bluez"])
+    ));
+    // 列不出 sink 时不确定，不暂停
+    assert!(!watch.observe(true, || Some("hdmi".into()), || None));
+}
+
+#[test]
+fn sound_server_sink_removal_is_retried_after_a_failed_sink_listing() {
+    let mut watch = super::SoundServerSinkWatch::default();
+    assert!(!watch.observe(true, || Some("bluez".into()), || unreachable!()));
+    // 蓝牙断开那一轮列 sink 失败：不能把外放当成新基线
+    assert!(!watch.observe(true, || Some("speaker".into()), || None));
+    // 下一轮默认 sink 仍是外放，要重新核实并报告移除
+    assert!(watch.observe(true, || Some("speaker".into()), || sinks(&["speaker"])));
+    assert!(!watch.observe(true, || Some("speaker".into()), || unreachable!()));
+}
+
+#[test]
+fn sound_server_sink_watch_resets_its_baseline_while_idle() {
+    let mut watch = super::SoundServerSinkWatch::default();
+    assert!(!watch.observe(true, || Some("bluez".into()), || unreachable!()));
+    // 暂停期间不查询，基线清空；恢复播放时的默认 sink 是新基线，不算刚拔出
+    assert!(!watch.observe(false, || unreachable!(), || unreachable!()));
+    assert!(!watch.observe(true, || Some("speaker".into()), || unreachable!()));
+    // 查询失败时保留原基线
+    assert!(!watch.observe(true, || None, || unreachable!()));
+    assert!(watch.observe(true, || Some("hdmi".into()), || sinks(&["hdmi"])));
+}
+
+#[test]
+fn only_sound_server_pcms_follow_sink_removal() {
+    assert!(super::routes_through_sound_server("default"));
+    assert!(super::routes_through_sound_server("pipewire"));
+    assert!(super::routes_through_sound_server("pulse"));
+    assert!(!super::routes_through_sound_server("front:CARD=USB0,DEV=0"));
+    assert!(!super::routes_through_sound_server("hw:CARD=PCH,DEV=0"));
+}
+
+/// 设备监视每轮不再打开声音服务器的 PCM：先认出哪些 PCM 由声音服务器提供
+#[cfg(target_os = "linux")]
+#[test]
+fn sound_server_pcms_are_recognised_from_their_name_and_hint() {
+    use super::SoundServer::{PipeWire, PulseAudio};
+    assert_eq!(
+        super::sound_server_behind("pipewire", Some("PipeWire Sound Server")),
+        Some(PipeWire)
+    );
+    assert_eq!(super::sound_server_behind("pulse", None), Some(PulseAudio));
+    assert_eq!(
+        super::sound_server_behind(
+            "default",
+            Some("Default ALSA Output (currently PipeWire Media Server)")
+        ),
+        Some(PipeWire)
+    );
+    assert_eq!(
+        super::sound_server_behind(
+            "default",
+            Some("Default ALSA Output (currently PulseAudio Sound Server)")
+        ),
+        Some(PulseAudio)
+    );
+    // 纯 ALSA 的 default 是声卡本身，拔掉 USB 声卡后它会打不开，仍要每轮真正打开确认
+    assert_eq!(
+        super::sound_server_behind("default", Some("Default Audio Device")),
+        None
+    );
+    assert_eq!(super::sound_server_behind("default", None), None);
+    assert_eq!(
+        super::sound_server_behind("hw:CARD=PCH,DEV=0", Some("PipeWire")),
+        None
+    );
+}
+
+/// 经声音服务器的共享流要 200 ms 缓冲；Windows 一律 50 ms；其余用 cpal 默认
+#[test]
+fn shared_buffer_follows_the_platform_and_output_path() {
+    let base = cpal::StreamConfig {
+        channels: 2,
+        sample_rate: cpal::SampleRate(44_100),
+        buffer_size: cpal::BufferSize::Default,
+    };
+    let direct = super::shared_stream_config(&base, 48_000, false);
+    let served = super::shared_stream_config(&base, 48_000, true);
+    assert_eq!(served.sample_rate.0, 48_000);
+    assert_eq!(served.channels, 2);
+    if cfg!(target_os = "windows") {
+        assert_eq!(direct.buffer_size, cpal::BufferSize::Fixed(2_400));
+        assert_eq!(served.buffer_size, cpal::BufferSize::Fixed(2_400));
+    } else if cfg!(target_os = "linux") {
+        assert_eq!(direct.buffer_size, cpal::BufferSize::Default);
+        assert_eq!(served.buffer_size, cpal::BufferSize::Fixed(9_600));
+        assert_eq!(
+            super::shared_stream_config(&base, 44_100, true).buffer_size,
+            cpal::BufferSize::Fixed(8_820)
+        );
+    } else {
+        assert_eq!(direct.buffer_size, cpal::BufferSize::Default);
+        assert_eq!(served.buffer_size, cpal::BufferSize::Default);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn running_sound_servers_are_found_by_their_sockets() {
+    let runtime = std::env::temp_dir().join(format!("neri-sound-servers-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&runtime);
+    std::fs::create_dir_all(runtime.join("pulse")).unwrap();
+    let detect = |remote: Option<&str>, pulse: Option<&str>| {
+        super::RunningSoundServers::from_environment(Some(&runtime), remote, pulse)
+    };
+    assert_eq!(detect(None, None), super::RunningSoundServers::default());
+
+    std::fs::write(runtime.join("pipewire-0"), b"").unwrap();
+    std::fs::write(runtime.join("pulse").join("native"), b"").unwrap();
+    let both = detect(None, None);
+    assert!(both.is_running(super::SoundServer::PipeWire));
+    assert!(both.is_running(super::SoundServer::PulseAudio));
+
+    // PIPEWIRE_REMOTE 换了套接字名，或者给了绝对路径
+    assert!(!detect(Some("pipewire-1"), None).pipewire);
+    std::fs::write(runtime.join("pipewire-1"), b"").unwrap();
+    assert!(detect(Some("pipewire-1"), None).pipewire);
+    let absolute = runtime.join("pipewire-0");
+    assert!(detect(absolute.to_str(), None).pipewire);
+
+    // 没有运行时目录时只认 PULSE_SERVER（可能是远程服务器）
+    let without_runtime =
+        super::RunningSoundServers::from_environment(None, None, Some("tcp:host"));
+    assert_eq!(
+        without_runtime,
+        super::RunningSoundServers {
+            pipewire: false,
+            pulse: true
+        }
+    );
+    std::fs::remove_dir_all(&runtime).unwrap();
+}
+
+/// #111：经声音服务器输出时按音源采样率开流，重采样交给服务器；服务器不接受时才用默认采样率
+#[test]
+fn shared_output_uses_the_source_rate_when_the_sound_server_accepts_it() {
+    let pipewire = [(1, 384_000)];
+    assert_eq!(super::shared_output_rate(&pipewire, 48_000, 44_100), 48_000);
+    assert_eq!(super::shared_output_rate(&pipewire, 96_000, 44_100), 96_000);
+    // 只接受固定采样率的 dmix
+    let dmix = [(48_000, 48_000)];
+    assert_eq!(super::shared_output_rate(&dmix, 44_100, 48_000), 48_000);
+    assert_eq!(super::shared_output_rate(&dmix, 48_000, 48_000), 48_000);
+    // 不经服务器的设备、其他平台没有记录，一律用默认采样率
+    assert_eq!(super::shared_output_rate(&[], 48_000, 44_100), 44_100);
+    assert_eq!(super::shared_output_rate(&pipewire, 0, 44_100), 44_100);
+}
+
+#[test]
+fn removal_pause_records_the_generation_from_before_a_concurrent_resume() {
+    let signal = super::OutputRemovedSignal::default();
+    let transition = AtomicU64::new(4);
+    // 原生 pause 进行中，引擎那边发起了淡入继续并推进了代际
+    super::record_output_removed_pause(&signal, &transition, 8, || {
+        transition.fetch_add(1, Ordering::AcqRel);
+    });
+    let recorded = signal.lock().unwrap().unwrap();
+    assert_eq!(recorded.playback_generation, 8);
+    assert_eq!(recorded.transition_generation, 4);
+
+    // 引擎据此会作废信号，不把继续当成拔出暂停
+    let (mut player, _commands) = player_without_output(8);
+    player.transition_generation.store(5, Ordering::Release);
+    *player.output_removed.lock().unwrap() = Some(recorded);
+    assert!(!player.take_output_removed_pause());
+    assert!(player.is_playing);
+}
+
+#[test]
+fn removal_signal_waits_for_the_fade_in_commit_across_a_seek() {
+    let (mut player, _commands) = player_without_output(8);
+    player.is_playing = false;
+    let _fade = player.request_resume_with_fade(300).unwrap();
+    signal_output_removed(&player, 8);
+    // 提交淡入前用户 seek 了一下：信号和淡入标记都要带到新代际
+    let _seek = player.request_seek(60, 8).unwrap();
+    assert!(!player.take_output_removed_pause());
+    assert!(player.output_removed.lock().unwrap().is_some());
+
+    player.finish_fade_resume(Ok(())).unwrap();
+    assert!(player.take_output_removed_pause());
+    assert!(!player.is_playing);
+}
+
+#[test]
+fn quick_pause_and_resume_is_reported_so_the_sink_baseline_resets() {
+    // 播放中暂停又在空闲轮询前恢复：等待函数只在恢复时返回，但要告诉调用方暂停过
+    let (sender, receiver) = std::sync::mpsc::channel();
+    sender.send(false).unwrap();
+    sender.send(true).unwrap();
+    let mut active = true;
+    let mut went_inactive = false;
+    assert!(super::wait_for_output_device_poll(
+        &receiver,
+        &mut active,
+        &mut went_inactive
+    ));
+    assert!(active && went_inactive);
+
+    let mut watch = super::SoundServerSinkWatch::default();
+    assert!(!watch.observe(true, || Some("bluez".into()), || unreachable!()));
+    watch.reset();
+    // 暂停期间拔掉了耳机，恢复后的默认 sink 是新基线，不是刚拔出
+    assert!(!watch.observe(true, || Some("speaker".into()), || unreachable!()));
+}
+
+#[test]
+fn sink_removal_applies_only_to_the_observed_playback() {
+    assert!(super::sound_server_sink_removal_applies(
+        true,
+        8,
+        Some(8),
+        Some("default")
+    ));
+    assert!(super::sound_server_sink_removal_applies(
+        true,
+        8,
+        Some(8),
+        None
+    ));
+    // 观察之后又发起了新的播放请求：不能暂停新曲目
+    assert!(!super::sound_server_sink_removal_applies(
+        true,
+        8,
+        Some(9),
+        Some("default")
+    ));
+    assert!(!super::sound_server_sink_removal_applies(
+        true, 8, None, None
+    ));
+    // 明确选了 ALSA 硬件设备时不受声音服务器 sink 影响
+    assert!(!super::sound_server_sink_removal_applies(
+        true,
+        8,
+        Some(8),
+        Some("hw:CARD=PCH,DEV=0")
+    ));
+    assert!(!super::sound_server_sink_removal_applies(
+        false,
+        8,
+        Some(8),
+        Some("default")
+    ));
+}
+
+#[test]
+fn lost_output_session_is_reported_once_the_engine_is_paused() {
+    let (mut player, _commands) = player_without_output(8);
+    *player.output_session_lost.lock().unwrap() = Some(8);
+    // 播放中交给 ticker 的卡死恢复，标记保留
+    assert_eq!(player.take_lost_output_session(), None);
+    assert!(player.output_session_lost.lock().unwrap().is_some());
+
+    player.is_playing = false;
+    assert_eq!(player.take_lost_output_session(), Some(8));
+    assert_eq!(player.take_lost_output_session(), None);
+}
+
+#[test]
+fn lost_output_session_of_an_older_track_is_dropped() {
+    let (mut player, _commands) = player_without_output(9);
+    player.is_playing = false;
+    *player.output_session_lost.lock().unwrap() = Some(8);
+    assert_eq!(player.take_lost_output_session(), None);
+    assert!(player.output_session_lost.lock().unwrap().is_none());
+}
+
+#[test]
+fn lost_output_session_waits_for_the_startup_commit_of_its_session() {
+    let (mut player, _commands) = player_without_output(8);
+    player.is_playing = false;
+    // 会话 9 已在音频线程开始，重建失败被丢弃，但 complete_start 还没提交
+    player.playback_generation.store(9, Ordering::Release);
+    *player.output_session_lost.lock().unwrap() = Some(9);
+    assert_eq!(player.take_lost_output_session(), None);
+    assert!(player.output_session_lost.lock().unwrap().is_some());
+
+    player.loaded_generation = Some(9);
+    assert_eq!(player.take_lost_output_session(), Some(9));
+}
+
+fn gated_shared(frames: usize) -> Arc<super::PlaybackShared> {
+    let shared = render_test_shared(1, frames.max(1) * 2);
+    for index in 0..frames {
+        assert!(shared
+            .ring
+            .try_push_frame(&[(index + 1) as f32 / 100_000.0]));
+    }
+    shared
+}
+
+fn first_music_frame(output: &[f32]) -> Option<usize> {
+    output.iter().position(|sample| *sample != 0.0)
+}
+
+#[test]
+fn start_gate_hold_keeps_the_output_silent_and_the_clock_still() {
+    super::start_gate::reset_for_test();
+    let shared = gated_shared(64);
+    let counters = crate::metrics::OutputMetrics::new();
+    let mut callback = CallbackState::new(&shared);
+    let mut output = [1.0f32; 32];
+    super::start_gate::hold();
+
+    callback.render(&shared, &mut output, &counters);
+
+    assert!(output.iter().all(|sample| *sample == 0.0));
+    assert_eq!(shared.ring.readable_samples(), 64, "闸门关着时不消费 ring");
+    assert_eq!(shared.clock.position_us.load(Ordering::Acquire), 0);
+    assert_eq!(counters.snapshot().underruns, 0);
+    super::start_gate::reset_for_test();
+}
+
+#[test]
+fn start_gate_releases_on_the_planned_frame_inside_a_callback() {
+    super::start_gate::reset_for_test();
+    let shared = gated_shared(4_800);
+    let counters = crate::metrics::OutputMetrics::new();
+    let mut callback = CallbackState::new(&shared);
+    let mut output = vec![0.5f32; 2_400];
+    super::start_gate::hold();
+    // 设备延迟 1ms：计划在 3ms 后出声，本次回调里应留出约 2ms（96 帧）静音
+    super::start_gate::set_latency_for_test(1_000_000);
+    super::start_gate::release_at(crate::metrics::monotonic_ns() + 3_000_000);
+
+    callback.render(&shared, &mut output, &counters);
+
+    let first = first_music_frame(&output).expect("闸门应在本次回调内放行");
+    assert!((80..=96).contains(&first), "静音前缀 {first} 帧");
+    assert!(
+        (output[first] - 1.0 / 100_000.0).abs() < 1e-9,
+        "从第一个样本开始，不丢帧"
+    );
+    assert!(!super::start_gate::is_engaged());
+    assert_ne!(super::start_gate::started_ns(), 0);
+    super::start_gate::reset_for_test();
+}
+
+#[test]
+fn start_gate_stays_silent_until_a_distant_deadline() {
+    super::start_gate::reset_for_test();
+    let shared = gated_shared(64);
+    let counters = crate::metrics::OutputMetrics::new();
+    let mut callback = CallbackState::new(&shared);
+    let mut output = [1.0f32; 32];
+    super::start_gate::release_at(crate::metrics::monotonic_ns() + 5_000_000_000);
+
+    callback.render(&shared, &mut output, &counters);
+
+    assert!(output.iter().all(|sample| *sample == 0.0));
+    assert!(super::start_gate::is_engaged());
+    assert_eq!(super::start_gate::started_ns(), 0);
+    super::start_gate::reset_for_test();
+}
+
+#[test]
+fn start_gate_advance_skips_samples_and_moves_the_clock() {
+    super::start_gate::reset_for_test();
+    let shared = gated_shared(480);
+    let counters = crate::metrics::OutputMetrics::new();
+    let mut callback = CallbackState::new(&shared);
+    let mut output = [0.0f32; 16];
+    // 提前 1ms：48kHz 下跳过 48 帧
+    super::start_gate::shift_ms(1);
+
+    callback.render(&shared, &mut output, &counters);
+
+    assert!((output[0] - 49.0 / 100_000.0).abs() < 1e-9);
+    assert_eq!(
+        shared.clock.position_us.load(Ordering::Acquire),
+        1_000 + 333
+    );
+    super::start_gate::reset_for_test();
+}
+
+#[test]
+fn start_gate_delay_inserts_silence_before_the_next_sample() {
+    super::start_gate::reset_for_test();
+    let shared = gated_shared(480);
+    let counters = crate::metrics::OutputMetrics::new();
+    let mut callback = CallbackState::new(&shared);
+    let mut output = [1.0f32; 64];
+    super::start_gate::shift_ms(-1);
+
+    callback.render(&shared, &mut output, &counters);
+
+    assert!(output[..48].iter().all(|sample| *sample == 0.0));
+    assert!((output[48] - 1.0 / 100_000.0).abs() < 1e-9);
+    super::start_gate::reset_for_test();
+}
+
+/// LAN re-prepares the same resource: releasing the replaced source must not abort the buffer the new one reads
+#[test]
+fn replacing_a_growing_source_keeps_the_shared_buffer_alive() {
+    use crate::growing::GrowingAudioBuffer;
+
+    let buffer = GrowingAudioBuffer::new();
+    buffer.append(&[1, 2, 3]);
+    let old = super::AudioSource::growing(buffer.reader(), 0);
+    let new = super::AudioSource::growing(buffer.reader(), 0);
+    drop(old);
+    assert!(!buffer.is_aborted());
+    drop(new);
+    assert!(buffer.is_aborted());
+}
+
+#[test]
+fn start_gate_counts_underruns_only_after_a_scheduled_start() {
+    super::start_gate::reset_for_test();
+    let shared = gated_shared(96);
+    let counters = crate::metrics::OutputMetrics::new();
+    let mut callback = CallbackState::new(&shared);
+    let mut output = vec![0.5f32; 2_400];
+    // 普通本地播放的欠载不归房间管
+    callback.render(&shared, &mut output, &counters);
+    assert_eq!(super::start_gate::take_underruns(), 0);
+
+    let shared = gated_shared(96);
+    let mut callback = CallbackState::new(&shared);
+    super::start_gate::hold();
+    super::start_gate::release_at(crate::metrics::monotonic_ns());
+    callback.render(&shared, &mut output, &counters);
+    assert_ne!(super::start_gate::started_ns(), 0);
+    assert!(
+        super::start_gate::take_underruns() > 0,
+        "按计划起播后的欠载要报告给房间"
+    );
+    assert_eq!(super::start_gate::take_underruns(), 0);
+    super::start_gate::reset_for_test();
+}
+
+#[test]
+fn gain_ramp_ends_exactly_on_the_target() {
+    let ramp = super::output::GainRamp::new(1.0, 0.5, 4);
+    let gains: Vec<f32> = (0..4).map(|frame| ramp.at(frame)).collect();
+    assert_eq!(gains, vec![0.875, 0.75, 0.625, 0.5]);
+    let steady = super::output::GainRamp::new(0.8, 0.8, 4);
+    assert!((0..4).all(|frame| steady.at(frame) == 0.8));
+    let empty = super::output::GainRamp::new(1.0, 0.25, 0);
+    assert_eq!(empty.at(0), 0.25, "空回调直接落到目标");
+}
+
+#[test]
+fn render_output_glides_volume_changes_across_the_callback() {
+    let shared = render_test_shared(1, 64);
+    for _ in 0..8 {
+        assert!(shared.ring.try_push_frame(&[0.5]));
+    }
+    let counters = crate::metrics::OutputMetrics::new();
+    let mut callback = CallbackState::new(&shared);
+    let mut output = [0.0f32; 4];
+
+    callback.render(&shared, &mut output, &counters);
+    assert_eq!(output, [0.5; 4], "第一次回调直接用当前音量");
+
+    shared.volume.store(0.5);
+    callback.render(&shared, &mut output, &counters);
+    assert_eq!(
+        output,
+        [0.4375, 0.375, 0.3125, 0.25],
+        "音量变化在回调内逐帧过渡，不在边界上跳变"
+    );
+}
+
+fn superseded_fade() -> neri_common::error::AppResult<()> {
+    Err(neri_common::error::AppError::Audio(
+        super::PLAYBACK_SUPERSEDED.into(),
+    ))
+}
+
+#[test]
+fn a_seek_during_a_fade_in_resume_still_commits_playing() {
+    let (mut player, _commands) = player_without_output(8);
+    player.is_playing = false;
+    let _fade = player.request_resume_with_fade(300).unwrap();
+    let _seek = player.request_seek(60, 8).unwrap();
+    // seek 打断了淡入，但会话已经在出声：不提交的话曲终检测不再工作，队列会停在这首
+    player.finish_fade_resume(superseded_fade()).unwrap();
+    assert!(player.is_playing);
+    assert!(player.begin_finished_query().is_some());
+}
+
+#[test]
+fn a_seek_during_a_fade_out_pause_still_pauses() {
+    let (mut player, commands) = player_without_output(8);
+    let _fade = player.request_pause_with_fade(300).unwrap();
+    let _seek = player.request_seek(60, 8).unwrap();
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(AudioCmd::FadeOutPause { .. })
+    ));
+    // 暂停要排在 seek 前面，重建出的会话才会沿用暂停态
+    assert!(matches!(commands.try_recv(), Ok(AudioCmd::Pause)));
+    assert!(matches!(commands.try_recv(), Ok(AudioCmd::Seek { .. })));
+    player.finish_fade_pause(superseded_fade()).unwrap();
+    assert!(!player.is_playing);
+}
+
+#[test]
+fn a_fade_replaced_by_another_action_does_not_commit() {
+    let (mut player, commands) = player_without_output(8);
+    let _fade = player.request_pause_with_fade(300).unwrap();
+    player.resume();
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(AudioCmd::FadeOutPause { .. })
+    ));
+    assert!(matches!(commands.try_recv(), Ok(AudioCmd::Resume)));
+    // 淡出可能刚好在继续之前走完
+    player.finish_fade_pause(Ok(())).unwrap();
+    assert!(player.is_playing);
+
+    let (mut player, commands) = player_without_output(8);
+    player.is_playing = false;
+    let _fade = player.request_resume_with_fade(300).unwrap();
+    player.pause();
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(AudioCmd::FadeInResume { .. })
+    ));
+    assert!(matches!(commands.try_recv(), Ok(AudioCmd::Pause)));
+    assert!(player.finish_fade_resume(superseded_fade()).is_err());
+    assert!(!player.is_playing);
+
+    // 淡入途中换歌：旧会话的结果不能把状态改成播放
+    let _fade = player.request_resume_with_fade(300).unwrap();
+    player.playback_generation.store(9, Ordering::Release);
+    assert!(player.finish_fade_resume(superseded_fade()).is_err());
+    assert!(!player.is_playing);
+}
+
+#[test]
+fn a_track_shorter_than_half_a_second_can_finish() {
+    let (player, commands) = player_without_output(8);
+    assert!(player.position_ms() < 500);
+    let finished = player
+        .begin_finished_query()
+        .expect("the query must be sent");
+    let Ok(AudioCmd::QueryEmpty { reply }) = commands.try_recv() else {
+        panic!("expected a finish query");
+    };
+    reply.send(true).unwrap();
+    assert!(finished.recv().unwrap());
+}
+
+#[test]
+fn a_plain_resume_after_a_fade_out_pause_is_audible() {
+    let shared = render_test_shared(1, 4_096);
+    let mut state = CallbackState::new(&shared);
+    while shared.ring.try_push_frame(&[0.5]) {}
+    shared.fade_gain.store(0.0);
+    shared.paused.store(true, Ordering::Release);
+
+    shared.resume_at_full_gain();
+    let mut output = [0.0f32; 256];
+    state.render(&shared, &mut output, &crate::metrics::OutputMetrics::new());
+    assert!(output.iter().any(|sample| sample.abs() > 0.1));
+}
+
+struct PanickingSource {
+    remaining: usize,
+}
+
+impl Iterator for PanickingSource {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        if self.remaining == 0 {
+            // 不经 panic hook，测试输出里不留一段像是失败的回溯
+            std::panic::resume_unwind(Box::new("malformed stream"));
+        }
+        self.remaining -= 1;
+        Some(0.25)
+    }
+}
+
+impl crate::pcm::PcmSource for PanickingSource {
+    fn channels(&self) -> u16 {
+        1
+    }
+
+    fn sample_rate(&self) -> u32 {
+        48_000
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        None
+    }
+
+    fn try_seek(&mut self, _: Duration) -> Result<(), crate::pcm::PcmSeekError> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn a_panicking_decoder_ends_the_stream_instead_of_buffering_forever() {
+    let shared = render_test_shared(1, 4_096);
+    shared.buffer_target_frames.store(4_096, Ordering::Release);
+    shared.buffering.store(true, Ordering::Release);
+    let worker = super::spawn_decode_worker(
+        Box::new(PanickingSource { remaining: 64 }),
+        Arc::clone(&shared),
+        crate::analyzer::SharedAudioLevel::new(),
+        Arc::new(AtomicU64::new(7)),
+        7,
+        crate::remote::RemoteReadCancellation::new(Arc::clone(&shared.cancelled), None),
+    )
+    .unwrap();
+    assert!(worker.join().is_err());
+    assert!(shared.finished.load(Ordering::Acquire));
+    assert!(!shared.buffering.load(Ordering::Acquire));
+}
+
+#[test]
+fn repeated_stream_errors_report_once_and_back_off_every_time() {
+    let shared = render_test_shared(1, 8);
+    let (loopback, commands) = mpsc::channel();
+    let error = cpal::StreamError::BackendSpecific {
+        err: cpal::BackendSpecificError {
+            description: "`alsa::poll()` returned POLLERR".into(),
+        },
+    };
+    let started = std::time::Instant::now();
+    for _ in 0..3 {
+        super::handle_stream_error(&shared, &loopback, 7, &error);
+    }
+    assert!(started.elapsed() >= super::STREAM_ERROR_BACKOFF * 3);
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(AudioCmd::DeviceLost {
+            playback_generation: 7,
+            device_removed: false,
+            ..
+        })
+    ));
+    assert!(commands.try_recv().is_err());
+}
+
+#[test]
+fn a_stuck_stream_does_not_block_the_caller_that_drops_it() {
+    struct StuckStream(mpsc::Receiver<()>);
+    impl Drop for StuckStream {
+        fn drop(&mut self) {
+            let _ = self.0.recv();
+        }
+    }
+
+    let (release, stuck) = mpsc::channel();
+    let started = std::time::Instant::now();
+    assert!(!super::drop_within(
+        StuckStream(stuck),
+        Duration::from_millis(50)
+    ));
+    assert!(started.elapsed() < Duration::from_secs(10));
+    drop(release);
+
+    let (release, closing) = mpsc::channel::<()>();
+    drop(release);
+    assert!(super::drop_within(
+        StuckStream(closing),
+        Duration::from_secs(10)
+    ));
+}
+
+#[test]
+fn an_output_held_by_this_app_stays_listed() {
+    let listed = || vec!["default".to_string()];
+    let kept = super::keep_held_output(listed(), Some("hw:CARD=USB0,DEV=0"), |_| true);
+    assert!(!super::output_device_removed(
+        Some("hw:CARD=USB0,DEV=0"),
+        &kept
+    ));
+    // 真的拔掉时打开会报设备不存在，而不是被占用
+    let removed = super::keep_held_output(listed(), Some("hw:CARD=USB0,DEV=0"), |_| false);
+    assert_eq!(removed, listed());
+    let unchanged = super::keep_held_output(listed(), Some("default"), |_| {
+        panic!("a listed device needs no probe")
+    });
+    assert_eq!(unchanged, listed());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn only_a_missing_alsa_device_counts_as_unplugged() {
+    for errno in [libc::ENODEV, libc::ENOENT, libc::ENXIO] {
+        assert!(super::pcm_error_means_missing(errno));
+    }
+    for errno in [libc::EBUSY, libc::EPIPE, libc::EACCES, libc::ESTRPIPE] {
+        assert!(!super::pcm_error_means_missing(errno));
+    }
+}
+
+/// 输出流已坏、新的播放请求又已发出：会话要立刻丢掉，不能留着坏流等新歌
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[test]
+fn a_lost_output_of_a_superseded_track_is_dropped() {
+    let shared = render_test_shared(1, 8);
+    let mut current = Some(super::PlaybackSession {
+        source: AudioSource::Bytes(Arc::from(Vec::new()), 0),
+        stream: super::OutputStream::Released,
+        output_id: super::next_output_id(),
+        output_format: super::OutputFormatInfo::shared(48_000, 1, cpal::SampleFormat::F32, false),
+        shared: Arc::clone(&shared),
+        worker: None,
+        duration_ms: 1_000,
+        audio_info: Default::default(),
+        playback_generation: 7,
+    });
+    let mut output = super::OutputDeviceState {
+        preferred_name: None,
+        profile: None,
+        dsp_output_name: None,
+    };
+    let (loopback, _commands) = mpsc::channel();
+    super::rebuild_session_in_place(
+        &mut current,
+        1.0,
+        1.0,
+        &crate::analyzer::SharedAudioLevel::new(),
+        &crate::effects::EffectsControl::new_shared(),
+        &Arc::new(AtomicU64::new(8)),
+        &mut output,
+        &loopback,
+    );
+    assert!(current.is_none());
+    assert!(shared.cancelled.load(Ordering::Acquire));
 }

@@ -1,7 +1,7 @@
-import { computed, nextTick, ref } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { SETTINGS_SEARCH_INDEX } from '@/modules/settings/searchIndex'
-import { isMacPlatform, isWindowsPlatform } from '@/modules/shortcuts/platform'
+import { isLinuxPlatform, isMacPlatform, isWindowsPlatform } from '@/modules/shortcuts/platform'
 import { filterAndRank, searchValue } from '@/modules/search/textMatcher'
 import { SETTINGS_SECTION_IDS, type SettingsSectionId, type SettingsSections } from './useSettingsSections'
 
@@ -14,26 +14,15 @@ export interface SettingsSearchResult {
   desc: string
   keywords: string[]
   isSection: boolean
-}
-
-/** 每个分区里需要展开的折叠分组，跳转到具体设置项前先全部展开 */
-const SECTION_COLLAPSE_KEYS: Partial<Record<SettingsSectionId, string[]>> = {
-  playback: ['playback'],
-  quality: ['quality'],
-  motion: ['effects'],
-  lyrics: ['lyrics'],
-  desktop_lyrics: ['desktop_lyrics'],
-  storage: ['storage'],
-  backup: ['backup'],
-  listen_together: ['listen_together'],
-  about: ['about'],
+  /** 打开结果时要定位的设置卡片标题；缺省时就是 title */
+  focusTitle?: string
 }
 
 export function useSettingsSearch(sections: SettingsSections) {
   const { t } = useI18n()
   const {
     expandedSections, activeSettingsSection, settingsContentRef, settingsNavGroups,
-    persistSettingsUiState, restoreSettingsScrollPosition, selectSettingsSection,
+    persistSettingsUiState, restoreSettingsScrollPosition, selectSettingsSection, requestedSettingsItem,
   } = sections
 
   const settingsQuery = ref('')
@@ -49,7 +38,7 @@ export function useSettingsSearch(sections: SettingsSections) {
         key: `section:${item.id}`, section: item.id, title: item.label, desc: item.description, keywords: [], isSection: true,
       })),
       ...SETTINGS_SEARCH_INDEX
-        .filter(entry => SETTINGS_SECTION_IDS.includes(entry.section as SettingsSectionId) && (isMacPlatform || !entry.macOnly) && (isWindowsPlatform || !entry.windowsOnly))
+        .filter(entry => SETTINGS_SECTION_IDS.includes(entry.section as SettingsSectionId) && (isMacPlatform ? !entry.notOnMac : !entry.macOnly) && (isWindowsPlatform || !entry.windowsOnly) && (isLinuxPlatform || !entry.linuxOnly))
         .map(entry => ({
           key: `${entry.section}:${entry.title}`,
           section: entry.section as SettingsSectionId,
@@ -57,6 +46,7 @@ export function useSettingsSearch(sections: SettingsSections) {
           desc: entry.desc ? t(entry.desc) : '',
           keywords: entry.keywords ?? [],
           isSection: false,
+          focusTitle: entry.focus ? t(entry.focus) : undefined,
         })),
     ]
     return filterAndRank(query, entries, entry => [
@@ -70,22 +60,37 @@ export function useSettingsSearch(sections: SettingsSections) {
   function openSettingsSearchResult(result: SettingsSearchResult | undefined) {
     if (!result) return
     settingsQuery.value = ''
-    const collapseKeys = SECTION_COLLAPSE_KEYS[result.section] ?? []
-    if (collapseKeys.length) {
-      expandedSections.value = new Set([...expandedSections.value, ...collapseKeys])
-      persistSettingsUiState()
-    }
     if (result.isSection) {
+      expandCollapsedGroups(result.section)
       selectSettingsSection(result.section)
       return
     }
-    if (result.section === activeSettingsSection.value) {
-      void nextTick(() => focusSettingsItem(result.section, result.title))
+    revealSettingsItem(result.section, result.focusTitle ?? result.title)
+  }
+
+  /** 「关于」里的构建信息平时收着，跳过去之前先展开 */
+  function expandCollapsedGroups(section: SettingsSectionId) {
+    if (section !== 'about') return
+    expandedSections.value = new Set([...expandedSections.value, section])
+    persistSettingsUiState()
+  }
+
+  /** 打开分区并定位到标题为 `title` 的设置项；换分区时等新面板进场后再定位 */
+  function revealSettingsItem(section: SettingsSectionId, title: string) {
+    expandCollapsedGroups(section)
+    if (section === activeSettingsSection.value) {
+      void nextTick(() => focusSettingsItem(section, title))
       return
     }
-    pendingSearchFocus = { section: result.section, title: result.title }
-    selectSettingsSection(result.section)
+    pendingSearchFocus = { section, title }
+    selectSettingsSection(section)
   }
+
+  watch(requestedSettingsItem, (request) => {
+    if (!request) return
+    requestedSettingsItem.value = null
+    revealSettingsItem(request.section, t(request.titleKey))
+  })
 
   /// 找到标题文字一致的设置卡片，滚到可视区中间并闪一下
   const audioEffectsSettingsRef = ref<{ revealSetting: (title: string) => Promise<void> } | null>(null)
@@ -93,9 +98,11 @@ export function useSettingsSearch(sections: SettingsSections) {
     if (section === 'audio_effects' && title === t('player.eq_preset')) title = t('dsp.preset_section')
     if (section === 'audio_effects') await audioEffectsSettingsRef.value?.revealSetting(title)
     const panel = settingsContentRef.value?.querySelector(`.settings-section-panel[data-section="${section}"]`)
-    const titleEl = [...(panel?.querySelectorAll<HTMLElement>('.setting-title') ?? [])]
+    // 多数设置项是一张 .setting-card；音效和快捷键里还有别的行
+    const titleEl = [...(panel?.querySelectorAll<HTMLElement>(section === 'shortcuts' ? '.setting-title, .shortcut-name' : '.setting-title') ?? [])]
       .find(element => element.textContent?.trim() === title)
-    const card = titleEl?.closest<HTMLElement>(section === 'audio_effects' ? '.setting-card, .effects-import, .effects-section' : '.setting-card')
+    const card = titleEl?.closest<HTMLElement>(section === 'audio_effects' ? '.setting-card, .effects-import, .effects-section'
+      : section === 'shortcuts' ? '.setting-card, .shortcut-row' : '.setting-card')
     if (!card) {
       // 折叠分组的展开动画还没把内容插进来时稍后再找
       if (attempt < 6) setTimeout(() => focusSettingsItem(section, title, attempt + 1), 80)

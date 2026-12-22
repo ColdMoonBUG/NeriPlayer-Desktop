@@ -157,6 +157,16 @@ jobs:
         shell: bash
         run: bash scripts/linux/install-build-deps.sh
 
+      # 裸 ubuntu:22.04 容器里没有 npm，pnpm/action-setup 要用 npm 安装引导版 pnpm，
+      # 所以先装 Node；package.json 声明了 packageManager，这里关掉缓存，免得它先去找 pnpm。
+      # 后面的 Setup Node.js 再开 pnpm 缓存
+      - name: Setup Node.js for pnpm bootstrap
+        if: runner.os == 'Linux'
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version: 20
+          package-manager-cache: false
+
       - name: Setup pnpm
         uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271
         with:
@@ -180,6 +190,11 @@ jobs:
 
       - name: Prepare FFmpeg bundle config
         run: node scripts/ffmpeg/bundle-config.mjs ${{ matrix.ffmpeg_target }}
+
+      # 托盘库连同依赖打进 AppImage，与包里自带的 GLib 配套，新版 GLib 的发行版上托盘才打得开（#129）
+      - name: Prepare AppImage config
+        if: runner.os == 'Linux'
+        run: node scripts/linux/appimage-config.mjs ${{ matrix.target }}
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@eac0f66a48bc4b70a10b9acd4c4e930f835d95ff
@@ -217,7 +232,25 @@ jobs:
           NERI_BUILD_GIT_SHA: ${{ env.NERI_BUILD_GIT_SHA }}
           NERI_BUILD_UUID: ${{ env.NERI_BUILD_UUID }}
         with:
-          args: --target ${{ matrix.target }} --config .cache/ffmpeg-build/${{ matrix.ffmpeg_target }}/tauri.bundle.json
+          args: >-
+            --target ${{ matrix.target }}
+            --config .cache/ffmpeg-build/${{ matrix.ffmpeg_target }}/tauri.bundle.json
+            ${{ runner.os == 'Linux' && '--config .cache/linux/tauri.appimage.json' || '' }}
+
+      # Tauri 在 CI 上打的 DMG 没有背景与图标位置，用与发布相同的脚本重新生成
+      - name: Build macOS DMG with installer layout
+        if: runner.os == 'macOS'
+        shell: bash
+        run: bash scripts/macos/build-dmg.sh ${{ matrix.target }}
+
+      # 发布的 exe 与 FFmpeg 动态库只能依赖系统自带的 DLL，不能要求用户另装 VC++ 运行库
+      - name: Check Windows runtime dependencies
+        if: runner.os == 'Windows'
+        shell: bash
+        run: >-
+          node scripts/windows/check-runtime-deps.mjs
+          src-tauri/target/${{ matrix.target }}/release/neri-player-desktop.exe
+          .cache/ffmpeg-build/${{ matrix.ffmpeg_target }}
 
       - name: Check Linux glibc floor
         if: runner.os == 'Linux'
@@ -226,6 +259,16 @@ jobs:
           bash scripts/linux/check-glibc.sh --max 2.35
           src-tauri/target/${{ matrix.target }}/release/neri-player-desktop
           .cache/ffmpeg-build/${{ matrix.ffmpeg_target }}
+
+      # 托盘库及其依赖必须从包内解析，否则新版 GLib 的发行版上托盘仍打不开（#129）
+      - name: Check AppImage tray libraries
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for app_image in src-tauri/target/${{ matrix.target }}/release/bundle/appimage/*.AppImage; do
+            bash scripts/linux/check-appimage-tray.sh "$app_image"
+          done
 
       - name: Stage artifacts
         shell: bash
@@ -245,7 +288,6 @@ jobs:
               cp src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg artifacts/ 2>/dev/null || true
               ;;
             Windows-*)
-              cp src-tauri/target/${{ matrix.target }}/release/bundle/msi/*.msi artifacts/ 2>/dev/null || true
               cp src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe artifacts/ 2>/dev/null || true
               ;;
             Linux-*)

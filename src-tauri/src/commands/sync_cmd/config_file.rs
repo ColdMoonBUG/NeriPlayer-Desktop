@@ -192,6 +192,12 @@ impl AndroidTypedSettings {
                 "dev_mode_enabled" => settings.dev_mode_enabled = *value,
                 "internationalization_enabled" => settings.internationalization_enabled = *value,
                 "bypass_proxy" => settings.bypass_proxy = *value,
+                "netease_play_history_sync_enabled" => {
+                    settings.netease_play_history_sync_enabled = *value
+                }
+                "bili_play_history_sync_enabled" => {
+                    settings.bili_play_history_sync_enabled = *value
+                }
                 // Android 的 dynamic_color = Material You 跟随系统取色，
                 // 语义与桌面旧 dynamic_color（跟随封面）不同，直接映射 color_mode
                 "dynamic_color" => {
@@ -201,6 +207,8 @@ impl AndroidTypedSettings {
                 "nowplaying_dynamic_background_enabled" => settings.dynamic_background = *value,
                 "nowplaying_cover_blur_background_enabled" => settings.cover_blur_bg = *value,
                 "nowplaying_toolbar_dock_enabled" => settings.show_toolbar_dock = *value,
+                "bili_sponsor_block_enabled" => settings.bili_sponsor_block_enabled = *value,
+                "track_mood_enabled" => settings.track_mood_enabled = *value,
                 _ => {}
             }
         }
@@ -227,9 +235,34 @@ impl AndroidTypedSettings {
                 "audio_quality" => settings.netease_quality = value.clone(),
                 "youtube_audio_quality" => settings.youtube_quality = value.clone(),
                 "bili_audio_quality" => settings.bili_quality = value.clone(),
+                "track_insight_source" => settings.track_insight_source = value.clone(),
+                "network_proxy_endpoint" => settings.network_proxy_endpoint = value.clone(),
+                "network_doh_endpoint" => settings.network_doh_endpoint = value.clone(),
                 _ => {}
             }
         }
+        self.apply_youtube_content_preferences(settings);
+        settings
+            .home_layout
+            .apply_android(&self.booleans, &self.strings);
+    }
+
+    /// Android 选「自动」、关掉过滤时直接删键，导入自身备份也是整份替换、缺键回到默认；
+    /// 两端默认值一致，所以快照里有设置时这几个键缺失也按默认处理，不保留本机旧值
+    fn apply_youtube_content_preferences(&self, settings: &mut AppSettings) {
+        if self.booleans.is_empty()
+            && self.floats.is_empty()
+            && self.longs.is_empty()
+            && self.strings.is_empty()
+        {
+            return;
+        }
+        let text = |key: &str| self.strings.get(key).cloned().unwrap_or_default();
+        let flag = |key: &str| self.booleans.get(key).copied().unwrap_or(false);
+        settings.youtube_content_language = text("youtube_content_language");
+        settings.youtube_content_country = text("youtube_content_country");
+        settings.youtube_hide_explicit = flag("youtube_hide_explicit");
+        settings.youtube_hide_music_videos = flag("youtube_hide_music_videos");
     }
 }
 
@@ -539,9 +572,52 @@ pub(super) fn map_android_sync_preferences(
         })
 }
 
+/// 备份里的偏好怎么落到这台机器上
+pub(super) enum ImportedSettings {
+    /// 桌面端备份带着全部设置，整份换掉
+    Full(Box<AppSettings>),
+    /// Android 备份只有两端含义相同的几项，其余保留桌面现有的
+    Android(AndroidTypedSettings),
+}
+
+/// 算出导入后的设置。`current` 必须在设置写锁内读出：从选文件到输完密码、确认要等很久，
+/// 提前读的那份会把这期间保存的设置（例如首页布局）盖回去
+pub(super) fn apply_imported_settings(
+    current: AppSettings,
+    imported: ImportedSettings,
+    language: Option<&ConfigLanguage>,
+    listen_together: Option<&ConfigListenTogether>,
+) -> AppSettings {
+    let mut settings = match imported {
+        // 缓存目录是本机路径，导入别处的配置不应把缓存指到这台机器上可能不存在的位置
+        ImportedSettings::Full(full) => AppSettings {
+            media_cache_dir: current.media_cache_dir,
+            ..*full
+        },
+        ImportedSettings::Android(android) => {
+            let mut settings = current;
+            android.apply_to(&mut settings);
+            settings
+        }
+    };
+    if let Some(language) = language.filter(|language| !language.code.is_empty()) {
+        settings.locale = language.code.clone();
+    }
+    if let Some(listen_together) = listen_together {
+        if !listen_together.server_url.is_empty() {
+            settings.lt_server_url = listen_together.server_url.clone();
+        }
+        settings.lt_nickname = listen_together.nickname.clone();
+        settings.lt_allow_member_control = listen_together.allow_member_control;
+        settings.lt_auto_pause_on_member_change = listen_together.auto_pause_on_member_change;
+        settings.lt_share_audio_links = listen_together.share_audio_links;
+    }
+    settings
+}
+
 /// 归一化后的待导入配置（PC 与 Android 两种来源共用）
 struct ImportedConfig {
-    settings: AppSettings,
+    settings: ImportedSettings,
     listen_together: Option<ConfigListenTogether>,
     language: Option<ConfigLanguage>,
     auth: Option<ImportedAuth>,
@@ -553,6 +629,32 @@ struct ImportedConfig {
 pub(super) struct ImportedAuth {
     pub(super) state: AuthState,
     pub(super) replace: [bool; 3],
+}
+
+/// 被替换的平台各开一代新会话；替换了 YouTube 时交回它的操作，供换号收尾使用
+pub(super) fn begin_imported_auth_operations(
+    operations: &mut neri_platform::auth::coordination::AuthOperations,
+    replace: [bool; 3],
+) -> Option<neri_platform::auth::coordination::AuthOperation> {
+    use neri_platform::auth::coordination::AuthPlatform;
+    let mut youtube = None;
+    for (platform, replace) in [
+        AuthPlatform::Netease,
+        AuthPlatform::Bilibili,
+        AuthPlatform::Youtube,
+    ]
+    .into_iter()
+    .zip(replace)
+    {
+        if !replace {
+            continue;
+        }
+        let operation = operations.begin(platform);
+        if platform == AuthPlatform::Youtube {
+            youtube = Some(operation);
+        }
+    }
+    youtube
 }
 
 pub(super) fn merge_imported_auth(previous: &AuthState, imported: ImportedAuth) -> AuthState {
@@ -588,7 +690,7 @@ fn parse_pc_config(root: Value) -> AppResult<ImportedConfig> {
         return Err(AppError::Other("CONFIG_FILE_UNSUPPORTED".into()));
     }
     Ok(ImportedConfig {
-        settings: payload.settings,
+        settings: ImportedSettings::Full(Box::new(payload.settings)),
         listen_together: payload.listen_together,
         language: payload.language,
         auth: payload.auth.map(|state| ImportedAuth {
@@ -612,21 +714,18 @@ fn deserialize_android_config(root: Value) -> AppResult<AndroidConfigFile> {
     Ok(payload)
 }
 
-/// 解析 Android 端导出的配置备份，偏好叠加到桌面当前设置上
-fn parse_android_config(app: &AppHandle, payload: AndroidConfigFile) -> AppResult<ImportedConfig> {
-    let mut settings = store::load_settings(app)?.settings;
-    payload.settings.apply_to(&mut settings);
-
+/// 解析 Android 端导出的配置备份
+fn parse_android_config(payload: AndroidConfigFile) -> ImportedConfig {
     let auth = map_android_auth(&payload);
-    Ok(ImportedConfig {
-        settings,
+    ImportedConfig {
+        settings: ImportedSettings::Android(payload.settings),
         listen_together: map_android_listen_together(payload.listen_together),
         language: map_android_language(payload.language),
         auth,
         github_sync: map_android_github(payload.git_hub_sync),
         webdav_sync: map_android_webdav(payload.web_dav_sync),
         sync_preferences: map_android_sync_preferences(payload.sync_preferences),
-    })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -670,13 +769,18 @@ pub async fn export_config(
 ) -> AppResult<Value> {
     let include_login_state = include_login_state.unwrap_or(false);
     let auth = include_login_state.then(|| state.auth.lock().clone());
-    let preferences = load_sync_preferences(&app);
-    let github = include_login_state.then(|| {
-        let mut github = load_github_config(&app);
+    let preferences = load_sync_preferences(&app)?;
+    // 凭据读不出来时直接报错，不能导出一份悄悄少了凭据的备份
+    let (github, webdav) = if include_login_state {
+        let mut github = load_github_config(&app)?;
         github.history_update_mode = preferences.history_update_mode.clone();
-        ConfigGitHubSync::from(&github)
-    });
-    let webdav = include_login_state.then(|| ConfigWebDavSync::from(&load_webdav_config(&app)));
+        (
+            Some(ConfigGitHubSync::from(&github)),
+            Some(ConfigWebDavSync::from(&load_webdav_config(&app)?)),
+        )
+    } else {
+        (None, None)
+    };
     let config = DesktopConfigFile {
         kind: CONFIG_FILE_KIND.into(),
         format_version: CONFIG_FILE_VERSION,
@@ -779,7 +883,7 @@ pub async fn import_config(
                 "platform": "android",
             }));
         }
-        parse_android_config(&app, payload)?
+        parse_android_config(payload)
     } else {
         parse_pc_config(root)?
     };
@@ -801,47 +905,24 @@ pub async fn import_config(
         ))
     })?;
     let imported_listen_together = imported.listen_together;
-    let imported_language = imported.language;
-    let mut settings = imported.settings;
-    if let Some(language) = imported_language
-        .as_ref()
-        .filter(|language| !language.code.is_empty())
-    {
-        settings.locale = language.code.clone();
-    }
-    if let Some(listen_together) = imported_listen_together.as_ref() {
-        if !listen_together.server_url.is_empty() {
-            settings.lt_server_url = listen_together.server_url.clone();
-        }
-        settings.lt_nickname = listen_together.nickname.clone();
-        settings.lt_allow_member_control = listen_together.allow_member_control;
-        settings.lt_auto_pause_on_member_change = listen_together.auto_pause_on_member_change;
-        settings.lt_share_audio_links = listen_together.share_audio_links;
-    }
     let settings = {
         let _write = crate::settings::media_cache::settings_write_lock();
-        // 缓存目录是本机路径，导入别处的配置不应把缓存指到这台机器上可能不存在的位置
-        settings.media_cache_dir = store::load_settings(&app)?.settings.media_cache_dir;
-        store::save_settings(&app, settings)?
+        let merged = apply_imported_settings(
+            store::load_settings(&app)?.settings,
+            imported.settings,
+            imported.language.as_ref(),
+            imported_listen_together.as_ref(),
+        );
+        store::save_settings(&app, merged)?
     };
-    state.rebuild_http(settings.bypass_proxy);
+    state.apply_network_route(crate::commands::settings_cmd::network_route(&settings));
 
     let mut changed_auth_platforms = Vec::new();
+    let mut replaced_youtube = None;
     if let Some(imported_auth) = imported.auth {
-        use neri_platform::auth::coordination::AuthPlatform;
         let mut auth_operations = state.auth_operations.lock();
-        for (platform, replace) in [
-            AuthPlatform::Netease,
-            AuthPlatform::Bilibili,
-            AuthPlatform::Youtube,
-        ]
-        .into_iter()
-        .zip(imported_auth.replace)
-        {
-            if replace {
-                auth_operations.begin(platform);
-            }
-        }
+        replaced_youtube =
+            begin_imported_auth_operations(&mut auth_operations, imported_auth.replace);
         let mut auth = state.auth.lock();
         let previous_auth = auth.clone();
         for (platform, replace) in ["netease", "bilibili", "youtube"]
@@ -879,7 +960,14 @@ pub async fn import_config(
             }
         }
         *auth = merge_imported_auth(&previous_auth, imported_auth);
+        if replaced_youtube.is_some() {
+            crate::commands::auth_cmd::reset_youtube_session_gates(&state);
+        }
         crate::auth::cookies::save_auth(&app, &auth);
+    }
+    // 导入换掉 YouTube 账号与登录、登出走同一套收尾，WebView 里旧账号的会话也要清掉（对齐 Android changeYouTubeAuth）
+    if let Some(operation) = replaced_youtube {
+        crate::commands::auth_cmd::release_youtube_webview_session(&app, operation);
     }
     let legacy_history_mode = imported
         .github_sync
@@ -900,7 +988,7 @@ pub async fn import_config(
         }
         if generations.is_current(github_request) {
             if let Some(github) = imported.github_sync {
-                let current = load_github_config_unlocked(&app);
+                let current = load_github_settings_unlocked(&app).unwrap_or_default();
                 let github = github_connection_preferences(
                     github_preferences,
                     generations.github_preferences,
@@ -912,7 +1000,7 @@ pub async fn import_config(
         }
         if generations.is_current(webdav_request) {
             if let Some(webdav) = imported.webdav_sync {
-                let current = load_webdav_config_unlocked(&app);
+                let current = load_webdav_settings_unlocked(&app).unwrap_or_default();
                 let webdav = webdav_connection_preferences(
                     webdav_preferences,
                     generations.webdav_preferences,

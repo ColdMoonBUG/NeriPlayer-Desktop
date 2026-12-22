@@ -30,8 +30,11 @@ pub use control::*;
 pub use crossfade::*;
 pub use play::*;
 pub use queue::*;
-pub(crate) use stream::playback_referer;
 use stream::*;
+pub(crate) use stream::{media_client, playback_referer};
+// AppState 的测试要核对直链标签与各平台通道的 target 一致
+#[cfg(test)]
+pub(crate) use stream::media_route;
 
 const STREAM_START_BUFFER_BYTES: usize = 64 * 1024;
 const STREAM_START_TIMEOUT: Duration = Duration::from_secs(12);
@@ -124,7 +127,7 @@ async fn lookup_ready_playback_cache(
 }
 
 /// 两阶段播放：短锁发命令 -> 锁外等待 -> 短锁更新状态。不阻塞其他命令。
-async fn run_player_play(
+pub(crate) async fn run_player_play(
     player: Arc<Mutex<PlayerEngine>>,
     action: impl FnOnce(&mut PlayerEngine) -> AppResult<PlayRequest> + Send + 'static,
 ) -> AppResult<u64> {
@@ -238,6 +241,14 @@ pub fn trace_playback_ui(request: PlaybackUiTraceRequest) {
     }
 }
 
+/// 局域网一起听的主控中继上游音源时沿用本机播放的请求头
+pub(crate) fn upstream_headers(url: &str) -> [(&'static str, &'static str); 2] {
+    [
+        ("Referer", stream::playback_referer(url)),
+        ("User-Agent", stream::playback_user_agent(url)),
+    ]
+}
+
 fn claim_generation(generation: &AtomicU64, request_generation: u64) -> bool {
     generation.fetch_max(request_generation, Ordering::AcqRel) <= request_generation
 }
@@ -248,6 +259,28 @@ fn is_generation_current(generation: &AtomicU64, request_generation: u64) -> boo
 
 fn claim_playback_request(state: &State<'_, AppState>, request_generation: u64) -> AppResult<()> {
     if claim_generation(&state.playback_generation, request_generation) {
+        Ok(())
+    } else {
+        Err(AppError::Audio(PLAYBACK_SUPERSEDED_ERROR.into()))
+    }
+}
+
+/// 同一代际会依次试多个候选，起播哪条都要登记：HLS、播放缓存和本地文件不登记的话，
+/// 前一个直链候选的 403 会被断流恢复当成正在放的这条被拒
+fn claim_candidate(generation: &AtomicU64, request_generation: u64, locator: &str) -> bool {
+    let claimed = claim_generation(generation, request_generation);
+    if claimed {
+        neri_playback::remote::note_playback_candidate(request_generation, locator);
+    }
+    claimed
+}
+
+fn claim_playback_candidate(
+    state: &State<'_, AppState>,
+    request_generation: u64,
+    locator: &str,
+) -> AppResult<()> {
+    if claim_candidate(&state.playback_generation, request_generation, locator) {
         Ok(())
     } else {
         Err(AppError::Audio(PLAYBACK_SUPERSEDED_ERROR.into()))
@@ -303,6 +336,23 @@ pub async fn begin_playback_request(
     Ok(())
 }
 
+/// 重新加载的页面接不回旧页面的播放：作废它的请求并停声
+///
+/// 在引擎锁内核对代际：用户已经开始新的播放时什么都不做，不会把新歌暂停掉
+#[tauri::command]
+pub async fn abandon_previous_playback(
+    request_generation: u64,
+    state: State<'_, AppState>,
+) -> AppResult<()> {
+    claim_playback_request(&state, request_generation)?;
+    let mut player = state.player.lock();
+    if is_generation_current(&state.playback_generation, request_generation) {
+        player.silence_stale_sessions(request_generation);
+        player.pause();
+    }
+    Ok(())
+}
+
 #[derive(Serialize)]
 pub struct PlayerStateDto {
     pub is_playing: bool,
@@ -312,6 +362,12 @@ pub struct PlayerStateDto {
     pub current_track: Option<crate::state::TrackInfo>,
     pub repeat_mode: crate::state::RepeatMode,
     pub shuffle: bool,
+    /// 引擎装载的播放请求，已被更新的请求取代时为空；刷新后的页面据此认回正在播放的歌
+    pub loaded_generation: Option<u64>,
+    /// 已播完、曲终还没有被页面处理
+    pub ended: bool,
+    /// 实际生效的倍速，页面据此把进度换算回收听时长
+    pub speed: f32,
 }
 
 #[cfg(test)]

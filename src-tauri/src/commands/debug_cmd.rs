@@ -34,6 +34,15 @@ pub fn export_debug_report(app: tauri::AppHandle) -> AppResult<String> {
         std::env::consts::ARCH,
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
     ));
+    let graphics = crate::startup::guard::status();
+    body.push_str(&format!(
+        "== system ==\n{}\ngraphics: {:?} ({:?}), saved {:?}\nlast start failure: {:?}\n\n",
+        crate::startup::system_info::summary(),
+        graphics.active_mode,
+        graphics.active_origin,
+        graphics.saved_mode,
+        graphics.last_failure,
+    ));
     body.push_str("== crash reports ==\n");
     for report in list_crash_reports().unwrap_or_default() {
         body.push_str(&format!(
@@ -81,10 +90,16 @@ pub fn audio_engine_stats() -> AudioEngineStats {
 }
 
 /// 在系统文件管理器中定位文件（macOS Finder / Windows 资源管理器 / Linux 文件管理器）
+///
+/// Linux 上要等 D-Bus 拉起文件管理器才返回，放在主线程会卡住整个窗口
 #[tauri::command]
-pub fn reveal_in_file_manager(path: String) -> AppResult<()> {
-    tauri_plugin_opener::reveal_item_in_dir(std::path::PathBuf::from(path))
-        .map_err(|error| AppError::Other(format!("reveal failed: {error}")))
+pub async fn reveal_in_file_manager(path: String) -> AppResult<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        tauri_plugin_opener::reveal_item_in_dir(std::path::PathBuf::from(path))
+    })
+    .await
+    .map_err(|error| AppError::Other(error.to_string()))?
+    .map_err(|error| AppError::Other(format!("reveal failed: {error}")))
 }
 
 #[derive(Serialize)]
