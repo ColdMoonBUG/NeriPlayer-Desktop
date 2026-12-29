@@ -6,10 +6,10 @@ import { useLanStore } from '@/stores/lan'
 import { useI18n } from 'vue-i18n'
 import BilibiliCoverImage from './BilibiliCoverImage.vue'
 import EditableRangeValue from './ui/EditableRangeValue.vue'
-import { muteToggledVolume, wheelAdjustedVolume } from '@/utils/volume'
+import { blurAfterDrag, muteToggledVolume, wheelAdjustedVolume } from '@/utils/volume'
 import { useProgressBarFill } from '@/composables/useProgressBarFill'
 import { getTrackCoverUrl } from '@/utils/trackCover'
-import { formatTimeMs as formatTime } from '@/utils/timeFormat'
+import { formatTimeMs as formatTime, nextSecondMs } from '@/utils/timeFormat'
 import { useShuffleModeButton } from '@/composables/useShuffleModeButton'
 import { snapshotCover, type CoverSnapshot } from '@/modules/layout/coverFlight'
 import { useLikedSongsStore } from '@/stores/likedSongs'
@@ -63,12 +63,17 @@ const progressThumbRef = ref<HTMLDivElement>()
 
 // 进度逐帧变化，直接写样式：放进模板绑定会让整个迷你播放器每帧重渲染；
 // 只在移动满一个物理像素时才写，见 useProgressBarFill
-useProgressBarFill({
+const progressBar = useProgressBarFill({
   track: progressTrackRef,
   fill: progressFillRef,
   thumb: progressThumbRef,
   progress: () => displayProgress.value,
 })
+// 本组件只有进度条和时间随播放变化，播放时钟可以睡到其中一个该变的时刻
+onBeforeUnmount(player.addPositionView(positionMs => Math.min(
+  progressBar.nextChangeMs(positionMs, player.durationMs),
+  nextSecondMs(positionMs),
+)))
 
 /** 悬浮位置对应的时间（ms） */
 const hoverTimeMs = computed(() => {
@@ -329,6 +334,7 @@ defineExpose({
               class="mp-volume-slider"
               :aria-label="t('player.volume')"
               :style="{ '--volume': `${volumePercent}%` }"
+              @pointerdown="blurAfterDrag"
               @input="player.setVolume(parseFloat(($event.target as HTMLInputElement).value))"
             />
           </span>
@@ -378,7 +384,6 @@ defineExpose({
   background: var(--md-surface-container-lowest);
   box-shadow: 0 -1px 0 var(--hairline);
   container-type: inline-size;
-  transition: left 260ms var(--ease-emphasized);
 }
 
 /* ---------- 进度 ---------- */
@@ -619,8 +624,12 @@ defineExpose({
   white-space: nowrap;
   color: var(--md-on-surface-variant);
   transition: opacity 140ms ease-out;
-  /* 音量条往左抽出时盖过这里，先让开 */
-  .mp-right:has(.mp-volume:is(:hover, :focus-within)) & { opacity: 0; }
+  /* 音量条往左抽出时盖过这里，先让开。条件必须和下面音量条展开的一致：
+     换成 :focus-within 的话，鼠标拖过滑块后焦点还在滑块上，指针移开后时间就再也不出来 */
+  .mp-right:has(.mp-volume:hover, .mp-volume :focus-visible, .mp-volume :active) & { opacity: 0; }
+  @supports not selector(:has(a)) {
+    .mp-right:hover & { opacity: 0; }
+  }
 }
 
 /* 音量条平时收在图标里，指针移上来往左抽出，右边的按钮不会被挤动。
@@ -650,7 +659,7 @@ defineExpose({
   transition: width 320ms var(--spring-soft), opacity 160ms ease-out;
 }
 
-.mp-volume:is(:hover, :has(:focus-visible), :has(:active)) {
+.mp-volume:hover, .mp-volume:has(:focus-visible), .mp-volume:has(:active) {
   background: color-mix(in srgb, var(--md-on-surface) 6%, transparent);
   .mp-volume-drawer {
     width: calc(var(--volume-inset) + var(--volume-label) + var(--volume-gap) + var(--volume-track) + 6px);

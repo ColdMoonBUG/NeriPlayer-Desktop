@@ -5,7 +5,7 @@ import { useListenTogetherStore } from '@/stores/listenTogether'
 import { useI18n } from 'vue-i18n'
 import { useIncrementalList } from '@/composables/useIncrementalList'
 import BilibiliCoverImage from './BilibiliCoverImage.vue'
-import ContextMenu from '@/components/ui/ContextMenu.vue'
+import ModContextMenu from '@/components/mods/app/ModContextMenu.vue'
 import { useTrackDownloadMenu } from '@/composables/useTrackDownloadMenu'
 import { useHeartbeatDislike } from '@/composables/useHeartbeatDislike'
 import { resolveQueueEntryIndex } from '@/modules/playback/playbackQueue'
@@ -425,11 +425,12 @@ function handleQueueContextMenuClick(item: ContextMenuActionItem) {
       </div>
     </div>
 
-    <ContextMenu
+    <ModContextMenu
       v-model:open="queueContextMenuOpen"
       :x="queueContextMenuPosition.x"
       :y="queueContextMenuPosition.y"
       :items="queueContextMenuItems"
+      :track="queueContextMenuTrack"
       @click="handleQueueContextMenuClick"
       @close="closeQueueContextMenu"
     />
@@ -437,6 +438,8 @@ function handleQueueContextMenuClick(item: ContextMenuActionItem) {
 </template>
 
 <style scoped lang="scss">
+@use '@/styles/equalizer-bars' as *;
+
 .queue-overlay {
   position: fixed;
   inset: 0;
@@ -620,31 +623,7 @@ function handleQueueContextMenuClick(item: ContextMenuActionItem) {
   color: var(--md-primary);
 }
 
-.equalizer-bars {
-  display: flex;
-  align-items: flex-end;
-  justify-content: center;
-  gap: 2px;
-  width: 16px;
-  height: 16px;
-
-  .bar {
-    width: 3px;
-    border-radius: 1.5px;
-    background: var(--md-primary);
-    animation: eq-bounce 0.8s ease-in-out infinite alternate;
-
-    &:nth-child(1) { height: 30%; animation-delay: 0s; }
-    &:nth-child(2) { height: 60%; animation-delay: 0.2s; }
-    &:nth-child(3) { height: 45%; animation-delay: 0.4s; }
-  }
-}
-
-@keyframes eq-bounce {
-  0%   { height: 20%; }
-  50%  { height: 90%; }
-  100% { height: 30%; }
-}
+.equalizer-bars { @include equalizer-bars(16px); }
 
 .qi-cover {
   width: 38px;

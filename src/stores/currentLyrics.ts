@@ -33,6 +33,9 @@ import { lyricSourceOf, rememberLyricSource } from '@/modules/lyrics/lyricSource
 import { kugouSecondaryLyricNeeds, mergeKugouSecondaryLyrics, supplementKugouLyrics } from '@/modules/lyrics/lyricsSupplement'
 import { getPlaybackSourceKind } from '@/modules/playback/playbackSource'
 import { playbackSessionTrackKey } from '@/modules/playback/playbackRequest'
+import { SERVER_SOURCE, isServerTrack } from '@/modules/server/serverSong'
+import { modLyrics } from '@/modules/lyrics/modLyrics'
+import { MOD_SOURCE } from '@/modules/mods/songRef'
 import { createLogger } from '@/utils/logger'
 import { summarizeLogError } from '@/utils/logSanitizer'
 
@@ -48,10 +51,17 @@ export const useCurrentLyricsStore = defineStore('currentLyrics', () => {
   const settings = useSettingsStore()
   const lines = shallowRef<LyricLine[]>([])
   const loading = ref(false)
+  /** 正在取词，比 `loading` 早：查缓存的时候界面还不用显示在加载 */
+  const pending = ref(false)
   const subtitle = shallowRef<BiliSubtitleLyrics | null>(null)
   /** 当前歌词是按歌名自动搜来的（含缓存的自动结果），而不是同步、本地、编辑或字幕；界面据此请用户核对 */
   const autoMatched = ref(false)
+  /** 按歌声算出的逐字时间，叠在 source 这份歌词上；歌词一换就不再适用，也不写进歌词缓存 */
+  const wordTimed = shallowRef<{ source: LyricLine[], lines: LyricLine[] } | null>(null)
+  /** 模组改过的歌词，叠在 source 这份上，同样不写进缓存 */
+  const modded = shallowRef<{ source: LyricLine[], lines: LyricLine[] } | null>(null)
   let consumers = 0
+  const inUse = ref(false)
   let request = 0
   /** 已经按哪首歌、哪套歌词设置取过；没有界面时换歌只清空，下次 acquire 再取 */
   let loadedKey: string | null = null
@@ -62,9 +72,9 @@ export const useCurrentLyricsStore = defineStore('currentLyrics', () => {
     void saveCachedLyrics(track, value).catch(error => log.warn('lyrics not cached:', summarizeLogError(error)))
   }
 
-  /** Use playback's matching download before the queue URL when looking for Bilibili sidecars. */
+  /** Use playback's matching download before the queue URL when looking for Bilibili and server sidecars. */
   function localAudioPath(track: TrackInfo | null | undefined): string | null {
-    if (!track || !biliSubtitleTarget(track)) return null
+    if (!track || !(biliSubtitleTarget(track) || isServerTrack(track))) return null
     const path = player.downloadedTrackForPlayback(track)?.filePath || track.audioUrl
     return path && !/^https?:\/\//i.test(path) ? path : null
   }
@@ -99,9 +109,15 @@ export const useCurrentLyricsStore = defineStore('currentLyrics', () => {
     }
   }
 
+  /** 字幕、服务器和模组自带的歌词原样显示，不拿在线匹配的结果改写（对齐 Android） */
+  function keepsOwnLyrics(track: TrackInfo): boolean {
+    const source = lyricSourceOf(track)
+    return source === 'bilibili_cc' || source === SERVER_SOURCE || source === MOD_SOURCE
+  }
+
   /** 缺逐字时间轴时后台换上 AMLL TTML / 酷狗的逐字版本；期间歌词被编辑或换歌就作废 */
   function upgradeWordTimed(track: TrackInfo, id: number) {
-    if (lyricSourceOf(track) === 'bilibili_cc') return
+    if (keepsOwnLyrics(track)) return
     const baseline = lines.value
     if (!settings.preferWordTimedLyrics || !getPlaybackSourceKind(track) || hasWordTimedLyrics(baseline)) return
     if (resolveStoredLyricStateFromPayload(track.syncPayload).kind !== 'absent') return
@@ -135,7 +151,7 @@ export const useCurrentLyricsStore = defineStore('currentLyrics', () => {
   function backfillSecondaryLyrics(requestedTrack: TrackInfo, id: number) {
     const track = player.currentTrack
     if (!track || id !== request || !sameSong(track, requestedTrack)) return
-    if (lyricSourceOf(track) === 'bilibili_cc') return
+    if (keepsOwnLyrics(track)) return
     if (normalizeLyricSource(lyricSourceOf(track)) === 'kugou') {
       const needs = kugouSecondaryLyricNeeds(lines.value, track.syncPayload, lyricSourceOf(track))
       if (!needs.translation && !needs.romanization) return
@@ -172,6 +188,15 @@ export const useCurrentLyricsStore = defineStore('currentLyrics', () => {
   /** Replace old lyrics immediately, then apply saved/local, preferred, CC and music fallbacks in order. */
   async function load() {
     const id = ++request
+    pending.value = true
+    try {
+      await loadLines(id)
+    } finally {
+      if (id === request) pending.value = false
+    }
+  }
+
+  async function loadLines(id: number) {
     loadedKey = loadKey()
     const track = player.hasPlaybackSession ? player.currentTrack : null
     // 换曲瞬间立即撤下旧词：旧词挂着时歌词视图会把归零的进度当成大幅回跳
@@ -205,6 +230,7 @@ export const useCurrentLyricsStore = defineStore('currentLyrics', () => {
       if (cachedSource === 'localedit') return
 
       // Downloaded Bilibili tracks can have edited sidecars; read them before online subtitles.
+      // Downloaded server tracks must keep their lyrics while the server is unreachable.
       const audioPath = localAudioPath(track)
       if (audioPath) {
         const local = mapBackendLyrics(await invoke<unknown>('load_local_lyrics', { audioPath }).catch(() => []))
@@ -215,7 +241,8 @@ export const useCurrentLyricsStore = defineStore('currentLyrics', () => {
           return
         }
       }
-      if (cachedSource === 'local') return
+      // 服务器歌曲的下载删掉后，记着的 local 不再有文件可读，下面照常向服务器核对
+      if (cachedSource === 'local' && !isServerTrack(track)) return
 
       // 设了默认歌词源时先按它匹配（Android tryGetPreferredLyricSourceResult），缓存已是该来源就直接用
       const preferredSource = preferredLyricMatchSource(getPlaybackSourceKind(track), settings.defaultLyricSource)
@@ -248,18 +275,27 @@ export const useCurrentLyricsStore = defineStore('currentLyrics', () => {
         return
       }
 
-      if (cached?.length) {
+      const keepCached = () => {
         autoMatched.value = isGuessedLyricSource(lyricSourceOf(track))
         if (!preferredSource) upgradeWordTimed(track, id)
         backfillSecondaryLyrics(track, id)
-        return
       }
+      // 服务器上的歌词随时可能更新，缓存里在线匹配到的也可能只是当时连不上服务器：先显示缓存，再向服务器核对
+      const recheck = !!cached?.length && isServerTrack(track)
+      if (cached?.length && !recheck) return keepCached()
 
       // 自动取词随逐词偏好变化（YouTube 曲目的跨平台匹配、B 站先取 AMLL），偏好写进在途请求的键
       const preferWordTimed = settings.preferWordTimedLyrics
       const fetched = await loadLyricsSingleFlight(track, () =>
         fetchAutomaticLyrics(track, getPlaybackSourceKind(track), preferWordTimed), 'baseline', { preferWordTimed })
+        .catch((error) => {
+          if (!recheck) throw error
+          log.warn('server lyrics not checked:', summarizeLogError(error))
+          return null
+        })
       if (id !== request) return
+      // 服务器没有歌词或暂时连不上时后端会改用在线匹配，不比已有的这份可靠
+      if (!fetched || (recheck && fetched.source !== SERVER_SOURCE)) return keepCached()
       rememberLyricSource(track, fetched.source)
       rememberAutoSearchTitle(track.id, fetched.searchTitle ?? null)
       lines.value = fetched.lines
@@ -289,6 +325,7 @@ export const useCurrentLyricsStore = defineStore('currentLyrics', () => {
     subtitle.value = null
     autoMatched.value = false
     loading.value = false
+    pending.value = false
   })
 
   // 起播时未知的时长补齐后，才有条件可靠地匹配其他平台
@@ -303,12 +340,14 @@ export const useCurrentLyricsStore = defineStore('currentLyrics', () => {
   /** 界面开始显示歌词；返回的函数在界面关闭时调用 */
   function acquire(): () => void {
     consumers++
+    inUse.value = true
     if (loadedKey !== loadKey()) void load()
     let released = false
     return () => {
       if (released) return
       released = true
       consumers = Math.max(0, consumers - 1)
+      inUse.value = consumers > 0
     }
   }
 
@@ -317,11 +356,38 @@ export const useCurrentLyricsStore = defineStore('currentLyrics', () => {
     request++
     loadedKey = loadKey()
     loading.value = false
+    pending.value = false
     lines.value = next
     subtitle.value = null
     autoMatched.value = false
   }
 
-  const displayLines = computed(() => subtitle.value ? lines.value : filterLyricCreditMetadataLines(lines.value, player.currentTrack))
-  return { lines: displayLines, loading, subtitle, autoMatched, acquire, replace }
+  /** 等模组回答的时候先留着它上次改的；没有模组要改了就换回原来的 */
+  watch([lines, () => modLyrics()?.changers() ?? ''], async ([source, changers], _, onCleanup) => {
+    let wanted = true
+    onCleanup(() => { wanted = false })
+    const track = player.currentTrack
+    const changed = track && source.length && changers ? await modLyrics()?.change(track, source).catch(error => {
+      log.warn('lyrics not changed by mods:', summarizeLogError(error))
+      return null
+    }) : null
+    if (wanted) modded.value = changed ? { source, lines: changed } : null
+  })
+
+  /** 去掉制作信息的歌词。补上时长这类曲目变化不影响内容时，沿用同一个数组 */
+  const sourceLines = computed<LyricLine[]>((previous) => {
+    const shown = modded.value?.source === lines.value ? modded.value.lines : lines.value
+    const next = subtitle.value ? shown : filterLyricCreditMetadataLines(shown, player.currentTrack)
+    const same = previous?.length === next.length && next.every((line, index) => line === previous[index])
+    return same ? previous : next
+  })
+  const displayLines = computed(() =>
+    wordTimed.value?.source === sourceLines.value ? wordTimed.value.lines : sourceLines.value)
+
+  /** 给 `source` 换上逐字时间；传 null 换回原来的 */
+  function applyWordTimes(source: LyricLine[], timed: LyricLine[] | null) {
+    wordTimed.value = timed ? { source, lines: timed } : null
+  }
+
+  return { lines: displayLines, sourceLines, loading, pending, subtitle, autoMatched, inUse, acquire, replace, applyWordTimes }
 })

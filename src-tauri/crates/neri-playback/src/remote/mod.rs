@@ -28,15 +28,17 @@ mod decoder;
 mod fetch;
 mod prefetch;
 mod probe;
+mod request;
 mod seek_index;
 mod source;
 use cache::*;
-pub use cache::{prune_remote_audio_cache, published_audio};
+pub use cache::{prune_remote_audio_cache, published_audio, published_entry_id};
 pub use decoder::{SourceAudioInfo, SymphoniaAudioDecoder};
 use fetch::*;
 use prefetch::*;
 pub use probe::prewarm;
 use probe::*;
+use request::*;
 use seek_index::*;
 
 const REMOTE_INITIAL_BLOCK_BYTES: u64 = 128 * 1024;

@@ -3,6 +3,9 @@ use crate::state::AppState;
 use futures_util::StreamExt;
 use neri_common::error::{AppError, AppResult};
 use neri_library::lyrics::manager::LyricsManager;
+use neri_library::lyrics::parser::LyricLine;
+use neri_model::ServerSongRef;
+use neri_platform::api::subsonic::resource;
 use neri_platform::api::transport::FallbackHttp;
 use neri_platform::api::youtube::client::YtStreamType;
 use serde::{Deserialize, Serialize};
@@ -13,11 +16,20 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::io::AsyncWriteExt;
 
+mod extension;
+pub(crate) mod handover;
 mod parallel_range;
+mod publish;
+pub(crate) use parallel_range::parse_content_range;
 mod recovery;
+mod reservation;
 mod resume;
+mod sidecars;
 mod validation;
 
+use extension::{audio_extension, ext_from_content_type};
+use reservation::{NameLock, Reservation};
+use sidecars::{has_ambiguous_legacy_sidecar, remove_download_artifacts_strict};
 use validation::{sweep_stale_download_markers, validate_manifest_files};
 
 pub(crate) use neri_library::download_metadata as metadata;
@@ -43,8 +55,10 @@ const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Default)]
 struct DownloadArtifacts {
     part: Option<PathBuf>,
-    reservations: Vec<PathBuf>,
-    uncommitted_audio: Option<PathBuf>,
+    /// 半截文件删掉之后才放开文件名
+    reservations: Vec<Reservation>,
+    /// 备好音频、标签、歌词和封面的目录，没放进下载目录就随它一起删掉
+    staging: Option<tempfile::TempDir>,
 }
 
 impl Drop for DownloadArtifacts {
@@ -53,13 +67,26 @@ impl Drop for DownloadArtifacts {
         if let Some(part) = &self.part {
             let _ = std::fs::remove_file(part);
         }
-        for reservation in &self.reservations {
-            let _ = std::fs::remove_file(reservation);
-        }
-        if let Some(audio) = &self.uncommitted_audio {
-            remove_download_artifacts(&audio.to_string_lossy());
-        }
     }
+}
+
+/// 阻塞线程上的重试不会随下载任务一起停：取消后再改名，会把刚清理掉的文件又放回来
+fn stop_if_cancelled(cancelled: &AtomicBool) -> std::io::Result<()> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "Download cancelled",
+        ));
+    }
+    Ok(())
+}
+
+/// 下载以错误结束时，是用户取消的还是真的失败。取消后先冒出来的可能是别的错误（占用、断网），以取消标志为准
+fn ended_by_cancellation(cancelled: &AtomicBool, message: &str) -> bool {
+    let message = message.to_lowercase();
+    cancelled.load(Ordering::Acquire)
+        || message.contains("cancelled")
+        || message.contains("canceled")
 }
 
 fn register_download_task(
@@ -299,88 +326,6 @@ fn collapse_empty_name_separators(s: &str) -> String {
         .trim()
         .to_string()
 }
-/// 按文件头认出下载下来的音频容器，返回对应扩展名；认不出返回 None
-///
-/// CDN 的 Content-Type 不可靠：网易云把 FLAC 标成 audio/mpeg，按它命名会把 FLAC 存成 .mp3。
-fn downloaded_audio_extension(path: &std::path::Path) -> Option<&'static str> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut head = [0u8; 64];
-    let read = file.read(&mut head).ok()?;
-    let mut head = &head[..read];
-    let mut skipped = [0u8; 64];
-    // ID3v2 标签后面才是真正的音频：MP3 常见，FLAC 前面偶尔也带
-    if head.len() >= 10 && &head[..3] == b"ID3" {
-        let size = head[6..10]
-            .iter()
-            .fold(0u64, |size, byte| (size << 7) | u64::from(byte & 0x7f));
-        let footer = if head[5] & 0x10 != 0 { 10 } else { 0 };
-        file.seek(SeekFrom::Start(10 + size + footer)).ok()?;
-        let read = file.read(&mut skipped).ok()?;
-        head = &skipped[..read];
-        if head.len() >= 4 && &head[..4] == b"fLaC" {
-            return Some("flac");
-        }
-        // HLS 抽出的 AAC 前面也带 ID3（时间戳）；ADTS 同步字也满足 MP3 的掩码，要先判
-        if head.len() >= 2 && head[0] == 0xff && head[1] & 0xf6 == 0xf0 {
-            return Some("aac");
-        }
-        return (head.len() >= 2 && head[0] == 0xff && head[1] & 0xe0 == 0xe0).then_some("mp3");
-    }
-    let starts = |magic: &[u8]| head.len() >= magic.len() && &head[..magic.len()] == magic;
-    let at = |offset: usize, magic: &[u8]| {
-        head.len() >= offset + magic.len() && &head[offset..offset + magic.len()] == magic
-    };
-    if starts(b"fLaC") {
-        Some("flac")
-    } else if at(4, b"ftyp") {
-        Some("m4a")
-    } else if starts(b"OggS") {
-        Some(if head.windows(8).any(|window| window == b"OpusHead") {
-            "opus"
-        } else {
-            "ogg"
-        })
-    } else if starts(b"RIFF") && at(8, b"WAVE") {
-        Some("wav")
-    } else if starts(b"FORM") && (at(8, b"AIFF") || at(8, b"AIFC")) {
-        Some("aiff")
-    } else if starts(&[0x1a, 0x45, 0xdf, 0xa3]) {
-        Some("webm")
-    } else if starts(b"MAC ") {
-        Some("ape")
-    } else if starts(b"wvpk") {
-        Some("wv")
-    } else if starts(b"DSD ") {
-        Some("dsf")
-    } else if starts(b"FRM8") {
-        Some("dff")
-    } else if head.len() >= 2 && head[0] == 0xff && head[1] & 0xf6 == 0xf0 {
-        // ADTS（AAC）：12 位同步字、layer 固定为 0
-        Some("aac")
-    } else if head.len() >= 2 && head[0] == 0xff && head[1] & 0xe0 == 0xe0 {
-        Some("mp3")
-    } else {
-        None
-    }
-}
-
-fn ext_from_content_type(content_type: &str) -> &str {
-    if content_type.contains("mp4") || content_type.contains("m4a") || content_type.contains("aac")
-    {
-        "m4a"
-    } else if content_type.contains("ogg") || content_type.contains("opus") {
-        "ogg"
-    } else if content_type.contains("webm") {
-        "webm"
-    } else if content_type.contains("flac") {
-        "flac"
-    } else if content_type.contains("wav") {
-        "wav"
-    } else {
-        "mp3"
-    }
-}
 
 fn extract_netease_id(track_id: &str) -> Option<u64> {
     track_id
@@ -437,7 +382,23 @@ async fn fetch_original_download_lyrics(
     }
 }
 
+/// 自建服务器和模组的歌本来就可能没有封面，给的也可能是空的或坏的
+fn is_optional_cover(url: &str) -> bool {
+    resource::is_server_resource(url) || neri_platform::api::mod_media::is_cover(url)
+}
+
+/// 可以没有的封面没取到就不要求嵌入，原文件自带的封面保持不变
+fn embeddable_metadata(metadata: &metadata::DownloadMetadata) -> metadata::DownloadMetadata {
+    let mut embeddable = metadata.clone();
+    if metadata.cover_path.is_none() && metadata.cover_url.as_deref().is_some_and(is_optional_cover)
+    {
+        embeddable.cover_url = None;
+    }
+    embeddable
+}
+
 async fn write_download_sidecars(
+    app: &AppHandle,
     client: &reqwest::Client,
     file_path: &std::path::Path,
     track: &DownloadedTrack,
@@ -461,9 +422,10 @@ async fn write_download_sidecars(
             .as_deref()
             .filter(|url| !url.trim().is_empty())
         {
-            Some(url) => match artwork::fetch_cover(client, url).await {
+            Some(url) => match artwork::fetch_cover(&cover_client(app, client, url), url).await {
                 Ok(cover) => Ok(Some(cover)),
-                Err(error) if !require_cover => {
+                // 不能因为封面丢掉已经下好的音频
+                Err(error) if !require_cover || is_optional_cover(url) => {
                     log::warn!(target: "download", "optional download cover failed: {error}");
                     Ok(None)
                 }
@@ -481,6 +443,8 @@ async fn write_download_sidecars(
         let original_bundle = fetch_original_download_lyrics(client, track).await;
         let lyrics = if let Some((original, _, _)) = &original_bundle {
             neri_library::lyrics::parser::parse_auto(original)
+        } else if ServerSongRef::from_track_id(&track.id).is_some() {
+            server_download_lyrics(app, track).await
         } else {
             tokio::time::timeout(
                 Duration::from_secs(60),
@@ -542,15 +506,47 @@ async fn write_download_sidecars(
     Ok(())
 }
 
+/// 自建服务器的封面要用它自己的通路取，不管音频来自哪里
+fn cover_client(app: &AppHandle, media: &reqwest::Client, url: &str) -> reqwest::Client {
+    if resource::is_server_resource(url) {
+        super::player_cmd::media_client(&app.state::<AppState>(), url)
+    } else {
+        media.clone()
+    }
+}
+
+async fn server_download_lyrics(app: &AppHandle, track: &DownloadedTrack) -> Vec<LyricLine> {
+    let state = app.state::<AppState>();
+    let query = super::subsonic_cmd::LyricsQuery {
+        track_id: &track.id,
+        title: &track.title,
+        artist: &track.artist,
+        album: &track.album,
+        duration_ms: track.duration_ms,
+        prefer_word_timed: true,
+    };
+    let fetched = tokio::time::timeout(
+        Duration::from_secs(60),
+        super::subsonic_cmd::server_lyrics(&state, query),
+    )
+    .await;
+    fetched
+        .ok()
+        .and_then(Result::ok)
+        .map(|fetched| fetched.lines)
+        .unwrap_or_default()
+}
+
 /// 获取下载目录，不存在则创建
 /// 如果提供了 custom_dir 且有效，则使用自定义目录；否则 fallback 到默认目录
 fn downloads_dir(app: &AppHandle, custom_dir: Option<&str>) -> AppResult<PathBuf> {
     let dir = if let Some(cd) = custom_dir {
         if !cd.is_empty() {
             let p = PathBuf::from(cd);
-            // 尝试创建目录（如果不存在）
-            if !p.exists() {
-                if std::fs::create_dir_all(&p).is_ok() {
+            // 旧版本把网络共享存成了相对路径（UNC\server\share），照用会落到程序的工作目录里；
+            // 和打不开的目录一样回退并提示，用户重新选一次即可
+            if !p.is_absolute() || !p.exists() {
+                if p.is_absolute() && std::fs::create_dir_all(&p).is_ok() {
                     return Ok(p);
                 }
                 // 创建失败(U盘拔出/权限变更): 静默回退默认目录会让用户以为文件落在
@@ -594,25 +590,27 @@ pub(super) fn legacy_downloads_dir(app: &AppHandle) -> AppResult<PathBuf> {
 /// 验证并设置下载目录
 #[tauri::command]
 pub async fn set_download_dir(path: String) -> AppResult<String> {
-    let p = PathBuf::from(&path);
-    // 确保目录存在
-    if !p.exists() {
-        std::fs::create_dir_all(&p)
-            .map_err(|e| AppError::Other(format!("Cannot create directory: {}", e)))?;
+    // 网络盘可能很慢，不占用异步线程
+    tokio::task::spawn_blocking(move || prepare_download_dir(std::path::Path::new(&path)))
+        .await
+        .map_err(|e| AppError::Other(e.to_string()))?
+}
+
+/// 创建目录并确认可写，返回规范化路径
+fn prepare_download_dir(path: &std::path::Path) -> AppResult<String> {
+    if !path.is_absolute() {
+        return Err(AppError::Other(
+            "Download directory must be an absolute path".into(),
+        ));
     }
-    // 验证可写：创建临时文件再删除
-    let test_file = p.join(".neri_write_test");
-    std::fs::write(&test_file, b"test")
-        .map_err(|_| AppError::Other("Directory is not writable".into()))?;
-    let _ = std::fs::remove_file(&test_file);
-    // 返回规范化路径
-    let canonical = p.canonicalize().unwrap_or(p).to_string_lossy().to_string();
-    // 移除 Windows UNC 前缀 \\?\
-    let canonical = canonical
-        .strip_prefix(r"\\?\")
-        .unwrap_or(&canonical)
-        .to_string();
-    Ok(canonical)
+    std::fs::create_dir_all(path)
+        .map_err(|e| AppError::Other(format!("Cannot create directory: {}", e)))?;
+    if !crate::settings::media_cache::is_writable_dir(path) {
+        return Err(AppError::Other("Directory is not writable".into()));
+    }
+    Ok(crate::settings::media_cache::normalized(path)
+        .to_string_lossy()
+        .into_owned())
 }
 
 /// 获取默认下载目录路径
@@ -628,8 +626,12 @@ fn download_semaphore() -> &'static tokio::sync::Semaphore {
     SEM.get_or_init(|| tokio::sync::Semaphore::new(8))
 }
 
+/// 服务器限流时愿意原地等的最长时间
+const MAX_REQUESTED_WAIT: Duration = Duration::from_secs(60);
+
 fn should_retry_plain_download(error: &AppError) -> bool {
     match error {
+        error if resource::is_transient_failure(error) => true,
         AppError::Api(message) => message
             .strip_prefix("HTTP ")
             .and_then(|status| status.split_ascii_whitespace().next())
@@ -659,9 +661,15 @@ where
         match recovery::cancellable(cancel, download(source.clone())).await {
             Ok(result) => return Ok(result),
             Err(error) if attempt < 2 && should_retry_plain_download(&error) => {
-                log::warn!(target: "download", "transient download failure, retry {}: {}", attempt + 1, error);
+                let requested = resource::requested_wait(&error).unwrap_or_default();
+                // 等待期间占着一个下载名额，要等太久就先报失败，由用户决定什么时候再下
+                if requested > MAX_REQUESTED_WAIT {
+                    return Err(error);
+                }
+                let wait = delay_unit.saturating_mul(1 << attempt).max(requested);
+                log::warn!(target: "download", "transient download failure, retry {} in {wait:?}: {}", attempt + 1, error);
                 recovery::cancellable(cancel, async {
-                    tokio::time::sleep(delay_unit.saturating_mul(1 << attempt)).await;
+                    tokio::time::sleep(wait).await;
                     Ok(())
                 })
                 .await?;
@@ -698,39 +706,45 @@ fn path_exists_including_broken_symlink(path: &std::path::Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
 
+/// 保留文件名时不算碰撞的、本任务自己的文件，否则同一首歌会被挤成 "(2)"
+#[derive(Default, Clone, Copy)]
+struct OwnFiles<'a> {
+    /// 按内容改扩展名重新保留时，原来的保留标记
+    reservation: Option<&'a std::path::Path>,
+    /// 重新下载时即将被换掉的旧音频
+    previous: Option<&'a std::path::Path>,
+}
+
+/// 保留按主文件名生效（封面、歌词按它命名），与扩展名无关
 fn reserve_download_path(
     dir: &std::path::Path,
     base_name: &str,
     ext: &str,
-) -> AppResult<(PathBuf, PathBuf)> {
-    reserve_download_path_replacing(dir, base_name, ext, None)
-}
-
-/// 保留按主文件名生效（封面、歌词按它命名），与扩展名无关。改扩展名重新保留时
-/// 传入本任务原有的保留标记，它不算碰撞，否则同一首歌会被挤成 "(2)"
-fn reserve_download_path_replacing(
-    dir: &std::path::Path,
-    base_name: &str,
-    ext: &str,
-    own_reservation: Option<&std::path::Path>,
-) -> AppResult<(PathBuf, PathBuf)> {
+    own: OwnFiles<'_>,
+) -> AppResult<(PathBuf, Reservation)> {
     static LOCK: std::sync::OnceLock<parking_lot::Mutex<()>> = std::sync::OnceLock::new();
     let _guard = LOCK.get_or_init(|| parking_lot::Mutex::new(())).lock();
+    let names = NameLock::acquire(dir);
     let mut file_path = dir.join(format!("{base_name}.{ext}"));
     let mut collision_suffix = 2_u32;
     loop {
-        if path_exists_including_broken_symlink(&file_path)
-            || has_ambiguous_legacy_sidecar(&file_path)
+        let replaces = |path: &std::path::Path| {
+            own.previous
+                .is_some_and(|previous| publish::is_same_entry(previous, path))
+        };
+        if (path_exists_including_broken_symlink(&file_path) && !replaces(&file_path))
+            || has_ambiguous_legacy_sidecar(&file_path, own.previous)
             || std::fs::read_dir(dir).is_ok_and(|entries| {
                 entries.flatten().any(|entry| {
                     let candidate = entry.path();
                     candidate.extension().is_some_and(|ext| ext == "reserve")
-                        && own_reservation != Some(candidate.as_path())
+                        && own.reservation != Some(candidate.as_path())
                         && candidate
                             .file_stem()
                             .map(std::path::Path::new)
                             .and_then(std::path::Path::file_stem)
                             == file_path.file_stem()
+                        && !names.clear_abandoned(&candidate)
                 })
             })
         {
@@ -744,19 +758,8 @@ fn reserve_download_path_replacing(
         let Some(candidate_reserve) = reserve_path_for(&file_path) else {
             return Err(AppError::Other("无法为下载文件创建保留标记".into()));
         };
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate_reserve)
-        {
-            Ok(marker) => {
-                if let Err(error) = marker.sync_all() {
-                    drop(marker);
-                    let _ = std::fs::remove_file(&candidate_reserve);
-                    return Err(AppError::Io(error));
-                }
-                return Ok((file_path, candidate_reserve));
-            }
+        match Reservation::create(candidate_reserve) {
+            Ok(reservation) => return Ok((file_path, reservation)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 file_path = dir.join(format!("{base_name} ({collision_suffix}).{ext}"));
                 collision_suffix += 1;
@@ -849,9 +852,8 @@ pub(crate) fn edit_download_metadata(
     })();
     if let Err(error) = result {
         if let Some(backup) = backup {
-            backup.persist(audio).map_err(|restore| {
-                AppError::Other(format!("{error}; 音频回滚失败: {}", restore.error))
-            })?;
+            metadata::replace_audio(backup, audio, || Ok(()))
+                .map_err(|restore| AppError::Other(format!("{error}; 音频回滚失败: {restore}")))?;
             if let Some(contents) = previous_sidecar {
                 neri_common::fsutil::atomic_write(&sidecar, contents).map_err(|restore| {
                     AppError::Other(format!("{error}; 元信息回滚失败: {restore}"))
@@ -870,224 +872,6 @@ pub(crate) fn edit_download_metadata(
         let _ = app.emit("downloads-changed", ());
     }
     Ok(())
-}
-
-const DOWNLOAD_SIDECAR_SUFFIXES: [&str; 10] = [
-    "lrc",
-    "tlrc",
-    "txt",
-    "translated.lrc",
-    "translation.lrc",
-    "jpg",
-    "jpeg",
-    "png",
-    "webp",
-    "gif",
-];
-
-fn has_ambiguous_legacy_sidecar(audio_path: &std::path::Path) -> bool {
-    let Some(parent) = audio_path.parent() else {
-        return false;
-    };
-    let Some(stem) = audio_path.file_stem() else {
-        return false;
-    };
-    let Ok(entries) = std::fs::read_dir(parent) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        let path = entry.path();
-        path != audio_path
-            && path.is_file()
-            && path.file_stem() == Some(stem)
-            && path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| {
-                    let lower = ext.to_ascii_lowercase();
-                    !DOWNLOAD_SIDECAR_SUFFIXES
-                        .iter()
-                        .any(|suffix| *suffix == lower)
-                })
-    })
-}
-
-fn candidate_download_sidecars(audio_path: &std::path::Path) -> Vec<PathBuf> {
-    let mut candidates = Vec::with_capacity(DOWNLOAD_SIDECAR_SUFFIXES.len() * 2);
-    for suffix in DOWNLOAD_SIDECAR_SUFFIXES {
-        if let Some(path) = download_sidecar_path(audio_path, suffix) {
-            candidates.push(path);
-        }
-    }
-
-    if let Some(path) = metadata::metadata_path(audio_path) {
-        candidates.push(path);
-    }
-    let stored = metadata::read_metadata(audio_path);
-    if let (Some(root), Some(stem)) = (
-        audio_path.parent(),
-        audio_path.file_stem().and_then(|stem| stem.to_str()),
-    ) {
-        // 新下载的文件名跨容器保留唯一 stem，旧文件仍需要避免误删共享歌词
-        if !has_ambiguous_legacy_sidecar(audio_path) {
-            for suffix in [
-                "lrc",
-                "_trans.lrc",
-                "_roma.lrc",
-                "_romalrc.lrc",
-                "_romanized.lrc",
-            ] {
-                let name = if suffix == "lrc" {
-                    format!("{stem}.lrc")
-                } else {
-                    format!("{stem}{suffix}")
-                };
-                candidates.push(root.join("Lyrics").join(name));
-            }
-        }
-        if let Some(key) = stored
-            .as_ref()
-            .and_then(|metadata| metadata.stable_key.as_deref())
-        {
-            for suffix in ["jpg", "jpeg", "png", "webp", "gif"] {
-                candidates.push(
-                    root.join("Covers")
-                        .join(format!("{stem}-{}.{suffix}", metadata::cover_suffix(key))),
-                );
-            }
-        }
-    }
-
-    // 旧版本按 stem 写 sidecar。只有目录中不存在同 stem 的其它文件时才删除，
-    // 否则删除一个扩展名可能误删另一个下载仍在使用的旧 sidecar
-    if !has_ambiguous_legacy_sidecar(audio_path) {
-        if let (Some(parent), Some(stem)) = (
-            audio_path.parent(),
-            audio_path.file_stem().and_then(|s| s.to_str()),
-        ) {
-            for suffix in DOWNLOAD_SIDECAR_SUFFIXES {
-                candidates.push(parent.join(format!("{stem}.{suffix}")));
-            }
-        }
-    }
-    candidates
-}
-
-/// 忽略错误，避免手动删除/占用时影响 manifest 清理
-fn remove_download_sidecars(audio_path: &std::path::Path) {
-    for sidecar in candidate_download_sidecars(audio_path) {
-        if sidecar.is_file() {
-            let _ = std::fs::remove_file(sidecar);
-        }
-    }
-}
-
-fn remove_download_artifacts(file_path: &str) {
-    let audio_path = std::path::Path::new(file_path);
-    // 先删同名 sidecar，再删主音频
-    remove_download_sidecars(audio_path);
-    let _ = std::fs::remove_file(audio_path);
-}
-
-struct StagedDownloadDeletion {
-    directory: Option<tempfile::TempDir>,
-    moved: Vec<(PathBuf, PathBuf)>,
-}
-
-impl StagedDownloadDeletion {
-    fn restore(&mut self) -> AppResult<()> {
-        while let Some((original, staged)) = self.moved.last() {
-            if path_exists_including_broken_symlink(original) {
-                return Err(AppError::Other(format!(
-                    "删除回滚时文件名已被占用: {}",
-                    original.display()
-                )));
-            }
-            std::fs::rename(staged, original)?;
-            self.moved.pop();
-        }
-        Ok(())
-    }
-
-    fn rollback(mut self) -> AppResult<()> {
-        self.restore()
-    }
-
-    fn commit(mut self) -> AppResult<()> {
-        self.moved.clear();
-        if let Some(directory) = self.directory.take() {
-            let path = directory.path().to_path_buf();
-            directory.close().map_err(|error| {
-                AppError::Other(format!(
-                    "下载文件已移除，临时文件清理失败: {}: {error}",
-                    path.display()
-                ))
-            })?;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for StagedDownloadDeletion {
-    fn drop(&mut self) {
-        if let Err(error) = self.restore() {
-            if let Some(directory) = self.directory.take() {
-                let path = directory.keep();
-                log::error!(target: "download", "{}; staged files retained at {}", error, path.display());
-            }
-        }
-    }
-}
-
-fn remove_download_artifacts_strict(audio: &std::path::Path) -> AppResult<StagedDownloadDeletion> {
-    let mut files = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for path in std::iter::once(audio.to_path_buf()).chain(candidate_download_sidecars(audio)) {
-        if !seen.insert(path.clone()) {
-            continue;
-        }
-        match std::fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.is_file() || metadata.file_type().is_symlink() => {
-                files.push(path)
-            }
-            Ok(_) => {
-                return Err(AppError::Io(std::io::Error::other(format!(
-                    "下载资产不是文件: {}",
-                    path.display()
-                ))))
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(AppError::Io(error)),
-        }
-    }
-    let mut transaction = StagedDownloadDeletion {
-        directory: None,
-        moved: Vec::new(),
-    };
-    if files.is_empty() {
-        return Ok(transaction);
-    }
-    let temporary = audio
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .join(".tmp");
-    std::fs::create_dir_all(&temporary)?;
-    let directory = tempfile::Builder::new()
-        .prefix("delete-")
-        .tempdir_in(temporary)?;
-    let stage_root = directory.path().to_path_buf();
-    transaction.directory = Some(directory);
-    for (index, path) in files.into_iter().enumerate() {
-        let staged = stage_root.join(index.to_string());
-        if let Err(error) = std::fs::rename(&path, &staged) {
-            transaction
-                .restore()
-                .map_err(|restore| AppError::Other(format!("{error}; {restore}")))?;
-            return Err(AppError::Io(error));
-        }
-        transaction.moved.push((path, staged));
-    }
-    Ok(transaction)
 }
 
 /// 只按时间节流：按字节数触发的话，网速越快下载页重绘越频繁。收完的那次总要发出
@@ -1143,6 +927,7 @@ async fn perform_download(
     hls_http: FallbackHttp,
     expected_content_length: Option<u64>,
     expected_content_md5: Option<String>,
+    replace_existing: bool,
     resume: Arc<resume::ResumeSlot>,
 ) -> AppResult<DownloadedTrack> {
     if cancel_flag.load(Ordering::Relaxed) {
@@ -1153,7 +938,11 @@ async fn perform_download(
         let _manifest_guard = manifest_lock();
         read_manifest(&app)?
     };
-    if existing.iter().any(|t| t.id == track_id) {
+    let previous = existing
+        .into_iter()
+        .find(|track| track.id == track_id)
+        .map(|track| PathBuf::from(track.file_path));
+    if previous.is_some() && !replace_existing {
         emit_download_progress(&app, &track_id, "already_exists", None, None, None, None);
         return Err(AppError::Other("Track already downloaded".into()));
     }
@@ -1212,6 +1001,9 @@ async fn perform_download(
     } else {
         ext_from_content_type(&content_type)
     };
+    // 音源刚解析过，这时读还在缓存里；等下载完再问，服务器可能已经断开
+    let registered_suffix =
+        super::subsonic_cmd::registered_suffix(&app.state::<AppState>(), &track_id).await;
 
     // 构造文件名：使用模板
     let base_name = render_download_filename(
@@ -1227,24 +1019,33 @@ async fn perform_download(
     std::fs::create_dir_all(dir.join(".tmp"))?;
     // 每次下载开始顺带清扫目标目录的崩溃遗留 .part 和 .reserve: validate 的 sweep
     // 集合拿不到前端配置的自定义目录, 自定义目录首次下载即崩溃会残留标记（DL-9）
+    {
+        let _manifest_guard = manifest_lock();
+        publish::recover_interrupted(&dir, &read_manifest(&app)?);
+    }
     let swept = sweep_stale_download_markers(std::iter::once(dir.clone()));
     if swept > 0 {
         log::info!(target: "download", "swept {} stale download markers in target dir", swept);
     }
-    // 同名碰撞：本曲目已下载会在函数入口提前返回，走到这里时目标文件若已
-    // 存在则必属于其它曲目或历史遗留。用独立 .reserve 文件做原子保留，
+    // 同名碰撞：除了重新下载要换掉的旧文件，目标文件若已存在则必属于其它曲目、
+    // 用户自己或历史遗留。用独立 .reserve 文件做原子保留，
     // 避免两个渲染名相同的并发任务选到同一最终名后互相覆盖或争用同一 .part
     // .reserve 不会成为 rename 目标，兼容 Windows 对目标已存在的限制
-    let (mut file_path, mut reserve_path) = reserve_download_path(&dir, &base_name, ext)?;
-    let mut artifacts = DownloadArtifacts {
-        reservations: vec![reserve_path.clone()],
-        part: None,
-        uncommitted_audio: None,
+    let own_files = OwnFiles {
+        reservation: None,
+        previous: previous.as_deref(),
     };
-    // 先写 `<final>.part` 临时文件，完整收尾后才 rename 为最终名：
-    // 失败/取消/崩溃只会留下可识别清扫的 .part，不会产生半截"成品"文件
+    let (mut target_path, reservation) = reserve_download_path(&dir, &base_name, ext, own_files)?;
+    let reserve_path = reservation.path().to_path_buf();
+    let mut artifacts = DownloadArtifacts {
+        reservations: vec![reservation],
+        part: None,
+        staging: None,
+    };
+    // 先写 `<final>.part` 临时文件，在 .tmp 里备齐后才放到最终位置：
+    // 失败/取消/崩溃只会留下可识别清扫的文件，不会产生半截"成品"，也不会动已有的文件
     let part_path = {
-        let mut name = file_path
+        let mut name = target_path
             .file_name()
             .map(|n| n.to_os_string())
             .unwrap_or_default();
@@ -1254,16 +1055,9 @@ async fn perform_download(
     let mut file = if stream_type == YtStreamType::Hls {
         None
     } else {
-        match resume::open_part(&resume, &part_path, offset).await {
-            Ok(file) => {
-                artifacts.part = Some(part_path.clone());
-                Some(file)
-            }
-            Err(error) => {
-                let _ = tokio::fs::remove_file(&reserve_path).await;
-                return Err(error);
-            }
-        }
+        let file = resume::open_part(&resume, &part_path, offset).await?;
+        artifacts.part = Some(part_path.clone());
+        Some(file)
     };
 
     let mut stream = resp
@@ -1421,11 +1215,11 @@ async fn perform_download(
     };
     let validation_path = part_path.clone();
     let validation_cancel = cancel_flag.clone();
-    let source_length = if stream_type == YtStreamType::Direct {
-        expected_content_length
-    } else {
-        None
-    };
+    // 自建服务器给的是曲库登记的大小，文件改过而曲库还没重新扫描时是旧的；响应自己报了长度就以响应为准
+    let registered_length_only = ServerSongRef::from_track_id(&track_id).is_some();
+    let source_length = expected_content_length.filter(|_| {
+        stream_type == YtStreamType::Direct && !(registered_length_only && total_bytes.is_some())
+    });
     let validation = tokio::task::spawn_blocking(move || {
         validate_download_audio(
             &validation_path,
@@ -1442,7 +1236,6 @@ async fn perform_download(
         Ok(duration) => duration,
         Err(error) => {
             let _ = tokio::fs::remove_file(&part_path).await;
-            let _ = tokio::fs::remove_file(&reserve_path).await;
             return Err(error);
         }
     };
@@ -1455,7 +1248,7 @@ async fn perform_download(
     let detected_ext = if stream_type == YtStreamType::Hls {
         neri_playback::hls::detect_hls_audio_extension(&part_path).map(Some)
     } else {
-        Ok(downloaded_audio_extension(&part_path))
+        Ok(audio_extension(&part_path, registered_suffix.as_deref()))
     };
     let final_target = detected_ext.and_then(|actual_ext| match actual_ext {
         Some(actual_ext) if actual_ext != ext => {
@@ -1463,47 +1256,43 @@ async fn perform_download(
                 target: "download",
                 "download saved as .{actual_ext} by its content (content-type suggested .{ext})",
             );
-            reserve_download_path_replacing(&dir, &base_name, actual_ext, Some(&reserve_path))
-                .map(Some)
+            let own_files = OwnFiles {
+                reservation: Some(&reserve_path),
+                ..own_files
+            };
+            reserve_download_path(&dir, &base_name, actual_ext, own_files).map(Some)
         }
         _ => Ok(None),
     });
     match final_target {
         Ok(Some((actual_path, actual_reserve))) => {
-            artifacts.reservations.push(actual_reserve.clone());
-            let _ = tokio::fs::remove_file(&reserve_path).await;
-            file_path = actual_path;
-            reserve_path = actual_reserve;
+            artifacts.reservations.push(actual_reserve);
+            target_path = actual_path;
         }
         Ok(None) => {}
-        Err(error) => {
-            let _ = tokio::fs::remove_file(&part_path).await;
-            let _ = tokio::fs::remove_file(&reserve_path).await;
-            return Err(error);
-        }
+        Err(error) => return Err(error),
     }
     if cancel_flag.load(Ordering::Relaxed) {
-        let _ = tokio::fs::remove_file(&part_path).await;
-        let _ = tokio::fs::remove_file(&reserve_path).await;
         return Err(AppError::Other("Download cancelled".into()));
     }
-    if path_exists_including_broken_symlink(&file_path) {
-        let _ = tokio::fs::remove_file(&part_path).await;
-        let _ = tokio::fs::remove_file(&reserve_path).await;
-        return Err(AppError::Other("下载文件名在传输期间发生冲突".into()));
-    }
-    // 目标文件尚未存在，rename 只提交完整的 .part，不覆盖其它曲目的成品
-    if let Err(error) = std::fs::rename(&part_path, &file_path) {
-        let _ = tokio::fs::remove_file(&part_path).await;
-        let _ = tokio::fs::remove_file(&reserve_path).await;
-        return Err(AppError::Io(error));
-    }
+    let staging = publish::staging_dir(&dir)?;
+    let file_path = staging
+        .path()
+        .join(target_path.file_name().unwrap_or_default());
+    // 取消时这里直接被丢弃，改名却可能已经完成，要先登记好由谁清理
+    artifacts.staging = Some(staging);
+    let (from, to, cancelled) = (part_path.clone(), file_path.clone(), cancel_flag.clone());
+    tokio::task::spawn_blocking(move || {
+        neri_common::fsutil::retry_while_held(|| {
+            stop_if_cancelled(&cancelled)?;
+            std::fs::rename(&from, &to)
+        })
+    })
+    .await
+    .unwrap_or_else(|error| Err(std::io::Error::other(error)))?;
     artifacts.part = None;
-    artifacts.uncommitted_audio = Some(file_path.clone());
-    let _ = tokio::fs::remove_file(&reserve_path).await;
 
     if cancel_flag.load(Ordering::Relaxed) {
-        remove_download_artifacts(&file_path.to_string_lossy());
         return Err(AppError::Other("Download cancelled".into()));
     }
 
@@ -1528,15 +1317,14 @@ async fn perform_download(
         duration_ms,
         cover_url,
         source,
-        file_path: file_path.to_string_lossy().to_string(),
+        file_path: target_path.to_string_lossy().to_string(),
         file_size,
         downloaded_at: now,
     };
     let mut metadata = metadata::DownloadMetadata::for_track(&track);
-    metadata.download_finalized = Some(false);
-    metadata.write(&file_path)?;
     let settings = crate::settings::store::load_settings(&app)?.settings;
     if let Err(e) = write_download_sidecars(
+        &app,
         &client,
         &file_path,
         &track,
@@ -1556,51 +1344,69 @@ async fn perform_download(
     }
 
     metadata.metadata_embedding_state = Some(
-        if settings.download_auto_fill_metadata {
+        if !settings.download_auto_fill_metadata {
+            "USER_DISABLED"
+        } else {
             let audio = file_path.clone();
-            let tag_metadata = metadata.clone();
+            let tag_metadata = embeddable_metadata(&metadata);
             let standardized = settings.download_embed_lyrics;
+            let cancelled = cancel_flag.clone();
             let prepared = tokio::task::spawn_blocking(move || {
-                metadata::prepare_audio_tags(&audio, &tag_metadata, standardized)
+                if !metadata::supports_audio_tags(&audio) {
+                    return Ok(None);
+                }
+                stop_if_cancelled(&cancelled)?;
+                metadata::prepare_audio_tags(&audio, &tag_metadata, standardized).map(Some)
             })
             .await
             .map_err(|error| AppError::Metadata(error.to_string()))??;
             if cancel_flag.load(Ordering::Relaxed) {
                 return Err(AppError::Other("Download cancelled".into()));
             }
-            prepared
-                .persist(&file_path)
-                .map_err(|error| AppError::Io(error.error))?;
-            "EMBEDDED_VERIFIED"
-        } else {
-            "USER_DISABLED"
+            if let Some(prepared) = prepared {
+                let (audio, cancelled) = (file_path.clone(), cancel_flag.clone());
+                tokio::task::spawn_blocking(move || {
+                    metadata::replace_audio(prepared, &audio, || stop_if_cancelled(&cancelled))
+                })
+                .await
+                .map_err(|error| AppError::Metadata(error.to_string()))??;
+                "EMBEDDED_VERIFIED"
+            } else {
+                "UNSUPPORTED_CONTAINER"
+            }
         }
         .into(),
     );
-    metadata.download_finalized = Some(true);
-    metadata.write(&file_path)?;
-    // 标签会改变容器大小，清单必须记录最终音频而不是网络传输长度
-    track.file_size = std::fs::metadata(&file_path)?.len();
+    // 旧文件可能正在播放，换之前请界面放开它，换完再从新文件接着播
+    let released = match previous {
+        Some(_) => {
+            handover::wait_for_release(&track_id, || {
+                emit_download_progress(&app, &track_id, "replacing", None, None, None, None);
+            })
+            .await
+        }
+        None => None,
+    };
+    // 中途没有等待点：取消要么赶在放文件之前，要么等清单写完，不会停在一半
+    tokio::task::block_in_place(|| {
+        let _manifest_guard = manifest_lock();
+        let mut manifest = read_manifest(&app)?;
+        stop_if_cancelled(&cancel_flag)?;
+        if !replace_existing && manifest.iter().any(|item| item.id == track.id) {
+            return Err(AppError::Other("Track already downloaded".into()));
+        }
+        publish::commit(
+            &mut manifest,
+            &file_path,
+            &mut track,
+            &mut metadata,
+            |tracks| write_manifest(&app, tracks),
+        )
+    })?;
+    if let Some(released) = released {
+        let _ = released.send(track.file_path.clone());
+    }
     let file_size = track.file_size;
-
-    if cancel_flag.load(Ordering::Relaxed) {
-        remove_download_artifacts(&file_path.to_string_lossy());
-        return Err(AppError::Other("Download cancelled".into()));
-    }
-
-    let _manifest_guard = manifest_lock();
-    let mut manifest = read_manifest(&app)?;
-    if cancel_flag.load(Ordering::Relaxed) {
-        remove_download_artifacts(&file_path.to_string_lossy());
-        return Err(AppError::Other("Download cancelled".into()));
-    }
-    manifest.push(track.clone());
-    if cancel_flag.load(Ordering::Relaxed) {
-        remove_download_artifacts(&file_path.to_string_lossy());
-        return Err(AppError::Other("Download cancelled".into()));
-    }
-    write_manifest(&app, &manifest)?;
-    artifacts.uncommitted_audio = None;
 
     emit_download_progress(
         &app,
@@ -1614,7 +1420,7 @@ async fn perform_download(
     Ok(track)
 }
 
-/// 下载音频文件并保存到本地
+/// 下载音频文件并保存到本地。`replace_existing` 为真时是重新下载：新文件全部备好才换掉旧文件
 // Tauri 命令签名由 IPC 契约决定：参数必须平铺，改成结构体会同时改掉前端调用点
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
@@ -1636,6 +1442,7 @@ pub async fn download_track(
     expected_content_md5: Option<String>,
     youtube_video_id: Option<String>,
     youtube_quality: Option<String>,
+    replace_existing: Option<bool>,
 ) -> AppResult<()> {
     let app_handle = app.clone();
     let task_track_id = track_id.clone();
@@ -1695,6 +1502,7 @@ pub async fn download_track(
                         hls_http,
                         candidate.content_length,
                         candidate.content_md5,
+                        replace_existing.unwrap_or_default(),
                         Arc::clone(&resume),
                     )
                 };
@@ -1730,9 +1538,7 @@ pub async fn download_track(
 
             if let Err(err) = result {
                 let message = err.to_string();
-                if message.to_lowercase().contains("cancelled")
-                    || message.to_lowercase().contains("canceled")
-                {
+                if ended_by_cancellation(&task_cancel_flag, &message) {
                     emit_download_progress(
                         &app_handle,
                         &task_track_id,
@@ -1873,7 +1679,15 @@ pub async fn reveal_file(path: String) -> AppResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::sidecars::own_sidecars;
     use super::*;
+
+    fn delete_download_files(audio: &std::path::Path) {
+        remove_download_artifacts_strict(audio)
+            .unwrap()
+            .commit()
+            .unwrap();
+    }
 
     #[test]
     fn explicit_download_deletion_reports_io_errors_and_only_ignores_missing_files() {
@@ -1901,10 +1715,14 @@ mod tests {
         std::fs::create_dir(&directory).unwrap();
         let shared = directory.join("Song.lrc");
         std::fs::write(&shared, "[00:01.00]shared").unwrap();
-        remove_download_artifacts_strict(&mp3)
-            .unwrap()
-            .commit()
-            .unwrap();
+        metadata::DownloadMetadata {
+            lyric_path: Some(shared.to_string_lossy().into_owned()),
+            original_lyric: Some("[00:01.00]shared".into()),
+            ..Default::default()
+        }
+        .write(&mp3)
+        .unwrap();
+        delete_download_files(&mp3);
         assert!(!mp3.exists());
         assert!(flac.exists());
         assert!(shared.exists());
@@ -1915,16 +1733,19 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let audio = root.path().join("Song.aac");
         std::fs::create_dir(&audio).unwrap();
-        let mut metadata = metadata::DownloadMetadata {
-            stable_key: Some("42|album|".into()),
-            ..Default::default()
-        };
-        metadata.write(&audio).unwrap();
         let lyrics = root.path().join("Lyrics").join("Song.lrc");
         let cover = root
             .path()
             .join("Covers")
             .join(format!("Song-{}.jpg", metadata::cover_suffix("42|album|")));
+        let mut metadata = metadata::DownloadMetadata {
+            stable_key: Some("42|album|".into()),
+            lyric_path: Some(lyrics.to_string_lossy().into_owned()),
+            original_lyric: Some("lyrics".into()),
+            cover_path: Some(cover.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        metadata.write(&audio).unwrap();
         std::fs::create_dir_all(lyrics.parent().unwrap()).unwrap();
         std::fs::create_dir_all(cover.parent().unwrap()).unwrap();
         std::fs::write(&lyrics, b"lyrics").unwrap();
@@ -1978,19 +1799,71 @@ mod tests {
         assert_eq!(attempts.load(Ordering::Relaxed), 1);
     }
 
+    #[tokio::test]
+    async fn rate_limited_downloads_wait_as_long_as_the_server_asks_unless_it_is_too_long() {
+        let source = recovery::Source {
+            url: "fixture:rate-limit".into(),
+            stream_type: YtStreamType::Direct,
+            content_length: None,
+            content_md5: None,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        for (requested_ms, attempts, waited_ms) in [(60, 3, 120), (3_600_000, 1, 0)] {
+            let made = std::sync::atomic::AtomicUsize::new(0);
+            let started = Instant::now();
+            let result: AppResult<()> =
+                retry_plain_download(source.clone(), &cancel, Duration::ZERO, |_| async {
+                    made.fetch_add(1, Ordering::Relaxed);
+                    Err(AppError::Api(format!(
+                        "subsonic:rate_limit retry_after_ms={requested_ms}"
+                    )))
+                })
+                .await;
+            assert!(result.is_err());
+            assert_eq!(made.load(Ordering::Relaxed), attempts);
+            assert!(started.elapsed() >= Duration::from_millis(waited_ms));
+            assert!(started.elapsed() < Duration::from_secs(30));
+        }
+    }
+
+    /// 回归：服务器没有这张封面时，已经下好的原文件曾因为“封面尚未获取”被整个删掉
+    #[test]
+    fn a_missing_server_cover_does_not_block_tagging_the_downloaded_file() {
+        let root = tempfile::tempdir().unwrap();
+        let audio = root.path().join("Song.flac");
+        let flac: &[u8] = include_bytes!(
+            "../../../crates/neri-playback/src/fixtures/ffmpeg/flac-s16-stereo-0.5s.flac"
+        );
+        std::fs::write(&audio, flac).unwrap();
+        let with_cover = |url: &str| metadata::DownloadMetadata {
+            stable_key: Some("1|subsonic|".into()),
+            name: Some("Song".into()),
+            cover_url: Some(url.into()),
+            ..Default::default()
+        };
+        let server = with_cover(&format!(
+            "https://nas.test/rest/getCoverArt.view?id=al-1&size=600#neri-cover=v1:{}",
+            "0".repeat(64)
+        ));
+        assert!(metadata::prepare_audio_tags(&audio, &server, false).is_err());
+        assert!(metadata::prepare_audio_tags(&audio, &embeddable_metadata(&server), false).is_ok());
+
+        // 其它平台的封面照旧必须取到
+        let platform = with_cover("https://cdn.test/cover.jpg");
+        assert!(
+            metadata::prepare_audio_tags(&audio, &embeddable_metadata(&platform), false).is_err()
+        );
+    }
+
     #[test]
     fn android_artifact_cleanup_removes_only_this_download_and_cross_container_names_are_unique() {
         let root = tempfile::tempdir().unwrap();
-        let (audio, reservation) = reserve_download_path(root.path(), "Song", "aac").unwrap();
+        let (audio, reservation) =
+            reserve_download_path(root.path(), "Song", "aac", OwnFiles::default()).unwrap();
         let (other_audio, other_reservation) =
-            reserve_download_path(root.path(), "Song", "flac").unwrap();
+            reserve_download_path(root.path(), "Song", "flac", OwnFiles::default()).unwrap();
         assert_eq!(other_audio.file_name().unwrap(), "Song (2).flac");
         std::fs::write(&audio, b"audio").unwrap();
-        let mut metadata = metadata::DownloadMetadata {
-            stable_key: Some("42|album|".into()),
-            ..Default::default()
-        };
-        metadata.write(&audio).unwrap();
         let cover = root
             .path()
             .join("Covers")
@@ -1999,19 +1872,34 @@ mod tests {
         std::fs::write(&cover, b"cover").unwrap();
         let lyrics = root.path().join("Lyrics");
         std::fs::create_dir_all(&lyrics).unwrap();
+        // 下载目录搬走后记录里还是原来的绝对路径，按文件名在现在的目录里认
+        let mut metadata = metadata::DownloadMetadata {
+            stable_key: Some("42|album|".into()),
+            lyric_path: Some("/moved/Lyrics/Song.lrc".into()),
+            original_lyric: Some("lyrics".into()),
+            translated_lyric_path: Some("/moved/Lyrics/Song_trans.lrc".into()),
+            original_translated_lyric: Some("lyrics".into()),
+            romanized_lyric_path: Some("/moved/Lyrics/Song_roma.lrc".into()),
+            original_romanized_lyric: Some("lyrics".into()),
+            cover_path: Some(cover.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        metadata.write(&audio).unwrap();
         for suffix in [".lrc", "_trans.lrc", "_roma.lrc"] {
             std::fs::write(lyrics.join(format!("Song{suffix}")), b"lyrics").unwrap();
         }
         let unrelated = lyrics.join("Keep.lrc");
         std::fs::write(&unrelated, b"keep").unwrap();
-        remove_download_artifacts(audio.to_str().unwrap());
+        delete_download_files(&audio);
         assert!(!audio.exists());
         assert!(!cover.exists());
         assert!(!metadata::metadata_path(&audio).unwrap().exists());
-        assert!(!lyrics.join("Song_roma.lrc").exists());
+        for suffix in [".lrc", "_trans.lrc", "_roma.lrc"] {
+            assert!(!lyrics.join(format!("Song{suffix}")).exists(), "{suffix}");
+        }
         assert!(unrelated.exists());
-        std::fs::remove_file(reservation).unwrap();
-        std::fs::remove_file(other_reservation).unwrap();
+        drop(reservation);
+        drop(other_reservation);
     }
 
     #[tokio::test]
@@ -2165,11 +2053,10 @@ mod tests {
                         .create_new(true)
                         .open(&part)
                         .unwrap();
-                    std::fs::write(&reservation, b"").unwrap();
                     let artifacts = DownloadArtifacts {
                         part: Some(part),
-                        reservations: vec![reservation],
-                        uncommitted_audio: None,
+                        reservations: vec![Reservation::create(reservation).unwrap()],
+                        staging: None,
                     };
                     let _: () = std::future::pending().await;
                     drop(file);
@@ -2187,91 +2074,41 @@ mod tests {
         assert_eq!(std::fs::read(other).unwrap(), b"keep");
     }
 
+    /// 回归：取消撞上改名或写标签时，前端收到的是失败，还算进了批量下载的失败数
     #[test]
-    fn youtube_download_uncommitted_audio_is_removed_but_completed_file_survives() {
-        let root = tempfile::tempdir().unwrap();
-        let failed = root.path().join("failed.aac");
-        let completed = root.path().join("completed.aac");
-        std::fs::write(&failed, b"aac").unwrap();
-        std::fs::write(&completed, b"aac").unwrap();
-        {
-            let _owned = DownloadArtifacts {
-                uncommitted_audio: Some(failed.clone()),
-                part: None,
-                reservations: vec![],
-            };
-        }
-        {
-            let mut owned = DownloadArtifacts {
-                uncommitted_audio: Some(completed.clone()),
-                part: None,
-                reservations: vec![],
-            };
-            owned.uncommitted_audio = None;
-        }
-        assert!(!failed.exists());
-        assert!(completed.exists());
+    fn a_download_cancelled_while_committing_is_not_reported_as_failed() {
+        let (running, cancelled) = (AtomicBool::new(false), AtomicBool::new(true));
+        assert!(stop_if_cancelled(&running).is_ok());
+        let stopped = AppError::Io(stop_if_cancelled(&cancelled).unwrap_err()).to_string();
+        assert!(ended_by_cancellation(&running, &stopped), "{stopped}");
+
+        let held = AppError::Io(std::io::ErrorKind::PermissionDenied.into()).to_string();
+        assert!(ended_by_cancellation(&cancelled, &held));
+        assert!(!ended_by_cancellation(&running, &held));
     }
 
-    /// 回归：网易云把 FLAC 标成 audio/mpeg，按 Content-Type 命名会把 FLAC 存成 .mp3
+    /// 没放进下载目录的备料随任务一起删掉，目录里已有的文件一个都不碰
     #[test]
-    fn downloads_are_named_by_their_content_not_the_content_type() {
+    fn an_unfinished_download_is_discarded_without_touching_the_download_folder() {
         let root = tempfile::tempdir().unwrap();
-        let flac: &[u8] = include_bytes!(
-            "../../../crates/neri-playback/src/fixtures/ffmpeg/flac-s16-stereo-0.5s.flac"
-        );
-        let mut tagged_flac = b"ID3\x04\x00\x00\x00\x00\x00\x0a".to_vec();
-        tagged_flac.extend([0u8; 10]);
-        tagged_flac.extend_from_slice(flac);
-        let adts: &[u8] =
-            include_bytes!("../../../crates/neri-playback/src/fixtures/hls-silence.aac");
-        let mut tagged_adts = b"ID3\x04\x00\x00\x00\x00\x00\x0a".to_vec();
-        tagged_adts.extend([0u8; 10]);
-        tagged_adts.extend_from_slice(adts);
-        let mut ogg_opus = b"OggS\x00\x02".to_vec();
-        ogg_opus.extend([0u8; 22]);
-        ogg_opus.extend_from_slice(b"OpusHead\x01\x02");
-        let cases: [(&str, &[u8], Option<&str>); 10] = [
-            ("flac", flac, Some("flac")),
-            ("id3-flac", &tagged_flac, Some("flac")),
-            ("id3-adts", &tagged_adts, Some("aac")),
-            (
-                "mp3",
-                include_bytes!(
-                    "../../../crates/neri-playback/src/fixtures/ffmpeg/mp3-stereo-1s.mp3"
-                ),
-                Some("mp3"),
-            ),
-            (
-                "m4a",
-                include_bytes!(
-                    "../../../crates/neri-playback/src/fixtures/ffmpeg/aac-stereo-1s.m4a"
-                ),
-                Some("m4a"),
-            ),
-            (
-                "webm",
-                include_bytes!(
-                    "../../../crates/neri-playback/src/fixtures/ffmpeg/opus-stereo-1s.webm"
-                ),
-                Some("webm"),
-            ),
-            (
-                "wav",
-                include_bytes!(
-                    "../../../crates/neri-playback/src/fixtures/ffmpeg/pcm-s16-stereo-0.5s.wav"
-                ),
-                Some("wav"),
-            ),
-            ("adts", adts, Some("aac")),
-            ("ogg-opus", &ogg_opus, Some("opus")),
-            ("html", b"<html>Access denied</html>", None),
-        ];
-        for (name, bytes, expected) in cases {
-            let path = root.path().join(format!("{name}.mp3.part"));
-            std::fs::write(&path, bytes).unwrap();
-            assert_eq!(downloaded_audio_extension(&path), expected, "{name}");
-        }
+        let existing = root.path().join("Song.aac");
+        let lyrics = root.path().join("Lyrics").join("Song.lrc");
+        std::fs::create_dir(lyrics.parent().unwrap()).unwrap();
+        std::fs::write(&existing, b"old").unwrap();
+        std::fs::write(&lyrics, b"mine").unwrap();
+        let staging = publish::staging_dir(root.path()).unwrap();
+        let staged = staging.path().to_path_buf();
+        std::fs::write(staged.join("Song.aac"), b"new").unwrap();
+        std::fs::create_dir(staged.join("Lyrics")).unwrap();
+        std::fs::write(staged.join("Lyrics").join("Song.lrc"), b"downloaded").unwrap();
+        drop(DownloadArtifacts {
+            part: None,
+            reservations: vec![],
+            staging: Some(staging),
+        });
+        assert!(!staged.exists());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"old");
+        assert_eq!(std::fs::read(&lyrics).unwrap(), b"mine");
     }
 
     /// 非法字符、控制字符替换为下划线，键盘可见字符原样保留
@@ -2333,6 +2170,88 @@ mod tests {
         assert!(out.is_char_boundary(out.len()));
     }
 
+    /// 下载目录多半就是用户的音乐文件夹：旁边同名的歌词、封面、文本不是下载写的，不能一起删
+    #[test]
+    fn files_next_to_a_download_that_it_did_not_write_are_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let audio = root.path().join("Song.flac");
+        let users_files = [
+            root.path().join("Song.txt"),
+            root.path().join("Song.jpg"),
+            root.path().join("Song.lrc"),
+            root.path().join("Lyrics").join("Song.lrc"),
+            root.path().join("Covers").join("Song.jpg"),
+        ];
+        for path in &users_files {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"mine").unwrap();
+        }
+        let untouched = || {
+            users_files
+                .iter()
+                .all(|path| std::fs::read(path).unwrap() == b"mine")
+        };
+
+        // 已完成、带元数据的下载，没有记录写过歌词和封面
+        std::fs::write(&audio, b"audio").unwrap();
+        metadata::DownloadMetadata::default().write(&audio).unwrap();
+        delete_download_files(&audio);
+        assert!(!audio.exists() && !metadata::metadata_path(&audio).unwrap().exists());
+        assert!(untouched());
+
+        // 元数据文件损坏了就分不清附属文件是谁的，只删音频和元数据文件
+        std::fs::write(&audio, b"audio").unwrap();
+        std::fs::write(metadata::metadata_path(&audio).unwrap(), b"{broken").unwrap();
+        delete_download_files(&audio);
+        assert!(!audio.exists() && !metadata::metadata_path(&audio).unwrap().exists());
+        assert!(untouched());
+
+        // 旧版本的下载没有元数据，只有带完整音频名的附属文件能确认是它写的
+        let own = download_sidecar_path(&audio, "lrc").unwrap();
+        std::fs::write(&audio, b"audio").unwrap();
+        std::fs::write(&own, b"lyrics").unwrap();
+        delete_download_files(&audio);
+        assert!(!audio.exists() && !own.exists());
+        assert!(untouched());
+    }
+
+    /// 回归：下载写过歌词，但用户后来改过或换成了自己的，删除下载时按文件名一起删掉了
+    #[test]
+    fn deleting_a_download_keeps_the_lyrics_the_user_edited() {
+        let root = tempfile::tempdir().unwrap();
+        let audio = root.path().join("Song.flac");
+        let directory = root.path().join("Lyrics");
+        std::fs::create_dir(&directory).unwrap();
+        let [edited, unchanged] = ["Song.lrc", "Song_trans.lrc"].map(|name| directory.join(name));
+        std::fs::write(&audio, b"audio").unwrap();
+        std::fs::write(&edited, "[00:01.50]mine").unwrap();
+        std::fs::write(&unchanged, "[00:01.00]translated").unwrap();
+        metadata::DownloadMetadata {
+            lyric_path: Some(edited.to_string_lossy().into_owned()),
+            original_lyric: Some("[00:01.00]downloaded".into()),
+            translated_lyric_path: Some(unchanged.to_string_lossy().into_owned()),
+            original_translated_lyric: Some("[00:01.00]translated".into()),
+            ..Default::default()
+        }
+        .write(&audio)
+        .unwrap();
+        delete_download_files(&audio);
+        assert!(!audio.exists() && !unchanged.exists());
+        assert_eq!(std::fs::read(&edited).unwrap(), b"[00:01.50]mine");
+    }
+
+    #[test]
+    fn choosing_a_download_folder_leaves_its_files_alone_and_needs_a_full_path() {
+        let root = tempfile::tempdir().unwrap();
+        let users_file = root.path().join(".neri_write_test");
+        std::fs::write(&users_file, b"mine").unwrap();
+        let chosen = prepare_download_dir(&root.path().join("Music")).unwrap();
+        assert!(std::path::Path::new(&chosen).is_dir());
+        prepare_download_dir(root.path()).unwrap();
+        assert_eq!(std::fs::read(&users_file).unwrap(), b"mine");
+        assert!(prepare_download_dir(std::path::Path::new("Music")).is_err());
+    }
+
     #[test]
     fn progress_is_throttled_by_time_alone_and_completion_always_reports() {
         let soon = Duration::from_millis(20);
@@ -2351,7 +2270,7 @@ mod tests {
         std::fs::write(&m4a, b"audio").unwrap();
         std::fs::write(&flac, b"audio").unwrap();
 
-        let m4a_sidecars = candidate_download_sidecars(&m4a);
+        let m4a_sidecars = own_sidecars(&m4a);
         assert!(m4a_sidecars.contains(&dir.join("Song.m4a.lrc")));
         assert!(m4a_sidecars.contains(&dir.join("Song.m4a.jpg")));
         assert!(!m4a_sidecars.contains(&dir.join("Song.lrc")));
@@ -2365,20 +2284,23 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("neri-reserve-path-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
 
-        let (first, first_reserve) = reserve_download_path(&dir, "Song", "m4a").unwrap();
-        let (second, second_reserve) = reserve_download_path(&dir, "Song", "m4a").unwrap();
+        let (first, first_reserve) =
+            reserve_download_path(&dir, "Song", "m4a", OwnFiles::default()).unwrap();
+        let (second, second_reserve) =
+            reserve_download_path(&dir, "Song", "m4a", OwnFiles::default()).unwrap();
         assert_eq!(first, dir.join("Song.m4a"));
-        assert_eq!(first_reserve, dir.join("Song.m4a.reserve"));
+        assert_eq!(first_reserve.path(), dir.join("Song.m4a.reserve"));
         assert_eq!(second, dir.join("Song (2).m4a"));
-        assert_eq!(second_reserve, dir.join("Song (2).m4a.reserve"));
-        assert!(first_reserve.is_file());
-        assert!(second_reserve.is_file());
+        assert_eq!(second_reserve.path(), dir.join("Song (2).m4a.reserve"));
+        assert!(first_reserve.path().is_file());
+        assert!(second_reserve.path().is_file());
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
             symlink("missing-target", dir.join("Song (3).m4a")).unwrap();
-            let (third, _) = reserve_download_path(&dir, "Song", "m4a").unwrap();
+            let (third, _) =
+                reserve_download_path(&dir, "Song", "m4a", OwnFiles::default()).unwrap();
             assert_eq!(third, dir.join("Song (4).m4a"));
         }
 
@@ -2388,20 +2310,99 @@ mod tests {
     /// 回归：按内容改扩展名时自己的 .mp3 保留不算碰撞，FLAC 不该被挤成 "(2)"
     #[test]
     fn correcting_the_extension_keeps_the_reserved_name() {
+        fn own(reservation: &std::path::Path) -> OwnFiles<'_> {
+            OwnFiles {
+                reservation: Some(reservation),
+                previous: None,
+            }
+        }
         let dir = tempfile::tempdir().unwrap();
-        let (_, mp3_reserve) = reserve_download_path(dir.path(), "Song", "mp3").unwrap();
+        let (_, mp3_reserve) =
+            reserve_download_path(dir.path(), "Song", "mp3", OwnFiles::default()).unwrap();
         let (flac, flac_reserve) =
-            reserve_download_path_replacing(dir.path(), "Song", "flac", Some(&mp3_reserve))
-                .unwrap();
+            reserve_download_path(dir.path(), "Song", "flac", own(mp3_reserve.path())).unwrap();
         assert_eq!(flac, dir.path().join("Song.flac"));
-        assert_eq!(flac_reserve, dir.path().join("Song.flac.reserve"));
+        assert_eq!(flac_reserve.path(), dir.path().join("Song.flac.reserve"));
 
         // 别的任务的保留照样算碰撞
-        let (other, _) = reserve_download_path(dir.path(), "Tune", "mp3").unwrap();
+        let (other, _other_reserve) =
+            reserve_download_path(dir.path(), "Tune", "mp3", OwnFiles::default()).unwrap();
         assert_eq!(other, dir.path().join("Tune.mp3"));
-        let (_, own) = reserve_download_path(dir.path(), "Tune (2)", "mp3").unwrap();
+        let (_, reserve) =
+            reserve_download_path(dir.path(), "Tune (2)", "mp3", OwnFiles::default()).unwrap();
         let (moved, _) =
-            reserve_download_path_replacing(dir.path(), "Tune", "flac", Some(&own)).unwrap();
+            reserve_download_path(dir.path(), "Tune", "flac", own(reserve.path())).unwrap();
         assert_eq!(moved, dir.path().join("Tune (2).flac"));
+    }
+
+    /// 回归：下载途中退出，一小时内重开续传时，留下的标记被当成别的下载，文件名多出 "(2)"
+    #[tokio::test]
+    async fn a_download_interrupted_by_quitting_gets_its_name_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join(".tmp").join("Song.flac.part");
+        std::fs::create_dir(part.parent().unwrap()).unwrap();
+        std::fs::write(dir.path().join("Song.flac.reserve"), reservation::MARKER).unwrap();
+        std::fs::write(&part, b"half").unwrap();
+
+        let (path, reserve) =
+            reserve_download_path(dir.path(), "Song", "flac", OwnFiles::default()).unwrap();
+        assert_eq!(path, dir.path().join("Song.flac"));
+        // 上次的半截文件不能挡住这次的
+        resume::open_part(&resume::ResumeSlot::default(), &part, 0)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::metadata(&part).unwrap().len(), 0);
+
+        // 还在下载的照样避开
+        let (other, _) =
+            reserve_download_path(dir.path(), "Song", "mp3", OwnFiles::default()).unwrap();
+        assert_eq!(other, dir.path().join("Song (2).mp3"));
+        drop(reserve);
+    }
+
+    /// 回归：共用下载目录时，占名字和清理要排队。否则一方锁住的是另一方已经删掉的旧标记，
+    /// 再按路径删，删掉的却是新标记和正在写的文件
+    #[test]
+    fn a_name_is_only_taken_while_no_other_process_is_taking_one() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".tmp")).unwrap();
+        let abandoned = dir.path().join("Song.flac.reserve");
+        std::fs::write(&abandoned, reservation::MARKER).unwrap();
+        let other = NameLock::acquire(dir.path());
+        std::thread::scope(|scope| {
+            let taking = scope
+                .spawn(|| reserve_download_path(dir.path(), "Song", "mp3", OwnFiles::default()));
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(abandoned.exists() && !dir.path().join("Song.mp3.reserve").exists());
+            drop(other);
+            let (path, reserve) = taking.join().unwrap().unwrap();
+            assert_eq!(path, dir.path().join("Song.mp3"));
+            assert!(reserve.path().exists() && !abandoned.exists());
+        });
+    }
+
+    /// 重新下载时旧文件还在原处：它不算碰撞，换了格式也还叫原来的名字；别人的同名文件照样要避开
+    #[test]
+    fn a_redownload_keeps_the_name_of_the_file_it_replaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let previous = dir.path().join("Song.mp3");
+        std::fs::write(&previous, b"old").unwrap();
+        let replacing = OwnFiles {
+            reservation: None,
+            previous: Some(&previous),
+        };
+        for (name, ext) in [("Song", "mp3"), ("Song", "flac"), ("song", "mp3")] {
+            let (path, reserve) = reserve_download_path(dir.path(), name, ext, replacing).unwrap();
+            assert_eq!(path, dir.path().join(format!("{name}.{ext}")));
+            drop(reserve);
+        }
+        let (other, reserve) =
+            reserve_download_path(dir.path(), "Song", "flac", OwnFiles::default()).unwrap();
+        assert_eq!(other, dir.path().join("Song (2).flac"));
+        drop(reserve);
+
+        std::fs::write(dir.path().join("Song.wav"), b"another song").unwrap();
+        let (moved, _) = reserve_download_path(dir.path(), "Song", "flac", replacing).unwrap();
+        assert_eq!(moved, dir.path().join("Song (2).flac"));
     }
 }

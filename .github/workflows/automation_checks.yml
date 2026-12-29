@@ -31,13 +31,16 @@ jobs:
           node-version: 22
 
       - name: Test automation scripts
-        run: node --test .github/scripts/*.test.cjs
+        run: |
+          node --test .github/scripts/*.test.cjs
+          python3 -B -m unittest discover -s .github/scripts -p 'test_*.py'
 
       - name: Validate Issue forms and labels
         run: ruby .github/scripts/check_issue_forms.rb
 
       - name: Check workflow syntax
         env:
+          # renovate: datasource=github-releases depName=rhysd/actionlint extractVersion=^v(?<version>.+)$
           ACTIONLINT_VERSION: 1.7.12
         run: |
           set -euo pipefail

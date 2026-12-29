@@ -44,6 +44,7 @@ import { createLtKeepalive } from './keepalive'
 import { createLtOutbound } from './outbound'
 import { createLtPlayerWatch } from './playerWatch'
 import { createLtSession } from './session'
+import { randomUuid } from '@/utils/compat/uuid'
 
 const log = createLogger('listen-together')
 
@@ -147,7 +148,7 @@ export const useListenTogetherStore = defineStore('listenTogether', () => {
   })
   const {
     hasPendingListenerQueueEvent, resetOutbound, replayOutbox, sendEvent, reportPlayEvent, reportPauseEvent,
-    reportSeekEvent, reportPlaybackModeEvent, reportSetTrackEvent, completeQueueEvent, failRejectedQueueEvent,
+    reportSeekEvent, reportPlaybackModeEvent, reportSetTrackEvent, intendsToPlay, completeQueueEvent, failRejectedQueueEvent,
     retryLegacyQueueSnapshot, reportQueueEvent, reportQueueReorder, reportTrackFinished,
   } = outbound
   const { setupPlayerWatch, teardownPlayerWatch } = createLtPlayerWatch({
@@ -847,7 +848,10 @@ export const useListenTogetherStore = defineStore('listenTogether', () => {
       reportHeartbeat()
       return
     }
+    // 房主自己点的继续还在装载：播起来后由上报监听发 PLAY。抢先发的话，万一装载失败，听众已经响了
+    if (causeType === 'REQUEST_PLAY' && player.isLoadingAudio && !session.lastReportedIsPlaying) return
 
+    const requestedIdentity = playbackIdentity()
     const applySequence = session.playbackApplySequence
     const seekSequence = player.lastSeekCommand.seq
     const requestStillCurrent = () => generation === session.generation
@@ -861,11 +865,12 @@ export const useListenTogetherStore = defineStore('listenTogether', () => {
         case 'REQUEST_PLAY':
           if (!player.isPlaying) await player.resume('remote_sync')
           if (!requestStillCurrent()) return
-          reportPlayEvent()
+          reportMemberPlayOutcome(requestedIdentity)
           break
         case 'REQUEST_PAUSE':
           if (player.isPlaying) await player.pause('remote_sync')
           if (!requestStillCurrent()) return
+          session.lastReportedIsPlaying = false
           reportPauseEvent()
           break
         case 'REQUEST_SEEK':
@@ -934,6 +939,21 @@ export const useListenTogetherStore = defineStore('listenTogether', () => {
     } finally {
       if (generation === session.generation) releasePlayerWatch(350)
     }
+  }
+
+  /**
+   * 成员请求继续之后按房主的实际情况上报：重新装载可能失败而停着，也可能已自动换到下一首。
+   * 处理期间上报监听是停着的，报过什么要在这里记下，否则房主接下来自己的操作会被当成没有变化
+   */
+  function reportMemberPlayOutcome(requestedIdentity: string | null) {
+    const player = usePlayerStore()
+    const identity = playbackIdentity()
+    session.lastReportedIsPlaying = intendsToPlay()
+    if (player.currentTrack && identity !== requestedIdentity) {
+      session.lastReportedTrackId = identity
+      reportSetTrackEvent(trackInfoToLtTrack(player.currentTrack), player.queueIndex)
+    } else if (session.lastReportedIsPlaying) reportPlayEvent()
+    else reportHeartbeat()
   }
 
   /** 房主暂时离线：只记下房间状态，不动播放器；听众看到一条普通提示，房主自己不需要（对齐 Android） */
@@ -1172,7 +1192,7 @@ export const useListenTogetherStore = defineStore('listenTogether', () => {
    */
   function resetIdentity(): boolean {
     if (isInSession.value) return false
-    const next = crypto.randomUUID()
+    const next = randomUuid()
     localStorage.setItem(LT_UUID_KEY, next)
     userUuid.value = next
     return true
@@ -1264,7 +1284,7 @@ export const useListenTogetherStore = defineStore('listenTogether', () => {
   function loadOrCreateUuid(): string {
     let uuid = localStorage.getItem(LT_UUID_KEY)
     if (!uuid) {
-      uuid = crypto.randomUUID()
+      uuid = randomUuid()
       localStorage.setItem(LT_UUID_KEY, uuid)
     }
     return uuid

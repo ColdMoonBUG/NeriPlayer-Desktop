@@ -17,6 +17,8 @@ pub const AUTH_STATE_KEY: &str = "auth-state-v1";
 pub const AUTH_PENDING_KEY: &str = "auth-pending-v1";
 pub const GITHUB_TOKEN_KEY: &str = "github-token-v1";
 pub const WEBDAV_PASSWORD_KEY: &str = "webdav-password-v1";
+/// Navidrome / OpenSubsonic 服务器配置，密码与配置在同一份密文里，不会只写进去一半
+pub const SUBSONIC_ACCOUNTS_KEY: &str = "subsonic-accounts-v1";
 
 /// 从当前构建配置的凭据存储读取秘密值
 ///
@@ -192,12 +194,11 @@ mod encrypted_secret_storage {
 
     /// 机器标识：跨机器不可复制即可，不要求全球唯一
     ///
-    /// OnceLock 缓存首次结果：macOS 每次派生都 spawn `ioreg` 太重，
-    /// 且中途一次失败会静默切到 env 回退派生、导致同进程内新旧密文
-    /// 密钥漂移——缓存后单进程内密钥必然一致
+    /// OnceLock 缓存首次结果：中途一次失败会静默切到 env 回退派生、导致同进程内新旧密文
+    /// 密钥漂移，缓存后单进程内密钥必然一致
     fn machine_identity() -> &'static MachineIdentity {
         static IDENTITY: OnceLock<MachineIdentity> = OnceLock::new();
-        IDENTITY.get_or_init(|| MachineIdentity::from_system(system_machine_identity()))
+        IDENTITY.get_or_init(|| MachineIdentity::from_system(crate::machine_id::read()))
     }
 
     struct MachineIdentity {
@@ -217,77 +218,6 @@ mod encrypted_secret_storage {
                 fallback,
             }
         }
-    }
-
-    #[cfg(any(target_os = "linux", test))]
-    fn first_machine_id<P: AsRef<std::path::Path>>(paths: &[P]) -> Option<Vec<u8>> {
-        paths.iter().find_map(|path| {
-            let id = std::fs::read_to_string(path).ok()?;
-            let id = id.trim();
-            (!id.is_empty()).then(|| id.as_bytes().to_vec())
-        })
-    }
-
-    fn system_machine_identity() -> Option<Vec<u8>> {
-        #[cfg(target_os = "linux")]
-        {
-            // 没有 systemd 的发行版可能只有 D-Bus 自己生成的那份
-            if let Some(id) = first_machine_id(&["/etc/machine-id", "/var/lib/dbus/machine-id"]) {
-                return Some(id);
-            }
-        }
-        #[cfg(target_os = "macos")]
-        {
-            // ioreg 偶发启动失败时重试，避免一次瞬时命令错误切换到不稳定的环境变量回退
-            for _ in 0..3 {
-                if let Ok(output) = std::process::Command::new("ioreg")
-                    .args(["-rd1", "-c", "IOPlatformExpertDevice"])
-                    .output()
-                {
-                    if !output.status.success() {
-                        continue;
-                    }
-                    let text = String::from_utf8_lossy(&output.stdout);
-                    for line in text.lines() {
-                        if let Some(rest) = line.split("\"IOPlatformUUID\" = \"").nth(1) {
-                            if let Some(uuid) = rest.split('"').next().filter(|id| !id.is_empty()) {
-                                return Some(uuid.as_bytes().to_vec());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        #[cfg(target_os = "windows")]
-        {
-            // 主机名/用户名可变，Windows MachineGuid 才是跨启动稳定的本机标识；
-            // reg 同样可能偶发启动失败，与 macOS 一样重试
-            for _ in 0..3 {
-                if let Ok(output) = std::process::Command::new("reg")
-                    .args([
-                        "query",
-                        r"HKLM\SOFTWARE\Microsoft\Cryptography",
-                        "/v",
-                        "MachineGuid",
-                    ])
-                    .output()
-                {
-                    if !output.status.success() {
-                        continue;
-                    }
-                    let text = String::from_utf8_lossy(&output.stdout);
-                    if let Some(value) = text
-                        .lines()
-                        .find(|line| line.to_ascii_lowercase().contains("machineguid"))
-                        .and_then(|line| line.split_whitespace().last())
-                        .filter(|value| !value.is_empty())
-                    {
-                        return Some(value.as_bytes().to_vec());
-                    }
-                }
-            }
-        }
-        None
     }
 
     // 早期 Windows 构建与各平台读不到系统标识时用这一组环境变量派生密钥，
@@ -673,21 +603,6 @@ mod encrypted_secret_storage {
             assert_eq!(super::get(key).unwrap(), None);
         }
 
-        #[test]
-        fn machine_id_falls_back_to_the_dbus_copy() {
-            let dir = tempfile::tempdir().unwrap();
-            let missing = dir.path().join("missing");
-            let empty = dir.path().join("empty");
-            let dbus = dir.path().join("dbus");
-            std::fs::write(&empty, "\n").unwrap();
-            std::fs::write(&dbus, "0123456789abcdef\n").unwrap();
-            assert_eq!(
-                super::first_machine_id(&[&missing, &empty, &dbus]).as_deref(),
-                Some(b"0123456789abcdef".as_slice())
-            );
-            assert_eq!(super::first_machine_id(&[&missing, &empty]), None);
-        }
-
         /// 新格式 MAC 绑定 key 名：blob 拷到别的 key 路径读不出且被隔离
         #[test]
         fn renamed_blob_cannot_impersonate_another_key() {
@@ -744,7 +659,8 @@ fn delete_keyring_secret(key: &str) -> bool {
 #[cfg(debug_assertions)]
 mod debug_secret_storage {
     use super::{
-        AUTH_PENDING_KEY, AUTH_STATE_KEY, GITHUB_TOKEN_KEY, SERVICE_NAME, WEBDAV_PASSWORD_KEY,
+        AUTH_PENDING_KEY, AUTH_STATE_KEY, GITHUB_TOKEN_KEY, SERVICE_NAME, SUBSONIC_ACCOUNTS_KEY,
+        WEBDAV_PASSWORD_KEY,
     };
     use serde::{Deserialize, Serialize};
     use std::fs;
@@ -757,6 +673,7 @@ mod debug_secret_storage {
     const AUTH_PENDING_STORE_DIRECTORY: &str = "debug-auth-pending";
     const GITHUB_STORE_DIRECTORY: &str = "debug-github-token";
     const WEBDAV_STORE_DIRECTORY: &str = "debug-webdav-password";
+    const SUBSONIC_STORE_DIRECTORY: &str = "debug-subsonic-accounts";
     const LOCATION_FILE: &str = "location.json";
     static STORE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -844,6 +761,7 @@ mod debug_secret_storage {
             AUTH_PENDING_KEY => AUTH_PENDING_STORE_DIRECTORY,
             GITHUB_TOKEN_KEY => GITHUB_STORE_DIRECTORY,
             WEBDAV_PASSWORD_KEY => WEBDAV_STORE_DIRECTORY,
+            SUBSONIC_ACCOUNTS_KEY => SUBSONIC_STORE_DIRECTORY,
             _ => return None,
         };
         dirs_next::cache_dir().map(|path| path.join(SERVICE_NAME).join(directory))

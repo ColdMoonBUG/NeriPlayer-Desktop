@@ -1,10 +1,9 @@
 import { computed, onMounted, onUnmounted, watch, type Ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { searchMatches } from '@/modules/search/textMatcher'
-import type { LibraryTabKey } from '@/modules/library/libraryTabOrder'
 import { AUTH_CHANGED_EVENT, useAuthStore } from '@/stores/auth'
 import { useRecommendStore, type CloudListStatus, type PlaylistInfo } from '@/stores/recommend'
-import type { NeteaseCategory } from './useLibraryTabs'
+import type { LibraryTabId, NeteaseCategory } from './useLibraryTabs'
 
 type CloudPlatform = 'netease' | 'bilibili' | 'youtube' | 'qq'
 
@@ -18,7 +17,7 @@ export interface NeteaseAlbumSummary {
 }
 
 export interface PlatformPlaylistSyncOptions {
-  activeTab: Ref<LibraryTabKey>
+  activeTab: Ref<LibraryTabId>
   neteaseCategory: Ref<NeteaseCategory>
   /** 当前 tab 的搜索关键词 */
   query: Ref<string>

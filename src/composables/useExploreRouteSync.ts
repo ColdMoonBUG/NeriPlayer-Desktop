@@ -4,11 +4,11 @@ import { EXPLORE_KINDS, type ExploreKind, type ExplorePlatform } from '@/stores/
 
 const EXPLORE_PLATFORMS: readonly ExplorePlatform[] = ['netease', 'qq', 'bilibili', 'youtube', 'link']
 
-export interface ExploreRouteSyncOptions {
+export interface ExploreRouteSyncOptions<T extends string = ExplorePlatform> {
   route: RouteLocationNormalizedLoaded
   router: Pick<Router, 'replace'>
   searchQuery: Ref<string>
-  activeTab: Ref<ExplorePlatform>
+  activeTab: Ref<T>
   activeKind: ComputedRef<ExploreKind>
   selectKind: (kind: ExploreKind) => void
 }
@@ -43,7 +43,7 @@ function sameExploreRouteQuery(current: LocationQuery, next: Record<string, stri
     && currentKind === (next.kind || '')
 }
 
-export function useExploreRouteSync(options: ExploreRouteSyncOptions) {
+export function useExploreRouteSync<T extends string = ExplorePlatform>(options: ExploreRouteSyncOptions<T>) {
   const { route, router, searchQuery, activeTab, activeKind, selectKind } = options
   let applyingRouteQuery = false
 
@@ -54,14 +54,17 @@ export function useExploreRouteSync(options: ExploreRouteSyncOptions) {
     const rawKind = readSingleQuery(route.query.kind)
     // 无搜索参数进入探索页（如侧栏点击 / Ctrl+F）时保留 KeepAlive 当前状态
     if (rawQ === undefined && rawPlatform === undefined && rawKind === undefined) return
+    // 音乐服务器与模组标签由各自独立逻辑处理
+    if (rawPlatform !== undefined && !isExplorePlatform(rawPlatform)) return
 
     applyingRouteQuery = true
     try {
       if (isExplorePlatform(rawPlatform) && activeTab.value !== rawPlatform) {
-        activeTab.value = rawPlatform
+        activeTab.value = rawPlatform as unknown as T
       }
       if (
         rawKind !== undefined
+        && isExplorePlatform(activeTab.value)
         && activeTab.value !== 'link'
         && EXPLORE_KINDS[activeTab.value].includes(rawKind as ExploreKind)
       ) {
@@ -77,7 +80,7 @@ export function useExploreRouteSync(options: ExploreRouteSyncOptions) {
   }
 
   function syncRouteQuery() {
-    if (applyingRouteQuery || route.name !== 'explore') return
+    if (applyingRouteQuery || route.name !== 'explore' || !isExplorePlatform(activeTab.value)) return
     const nextQuery = buildExploreRouteQuery(searchQuery.value, activeTab.value, activeKind.value)
     if (sameExploreRouteQuery(route.query, nextQuery)) return
     void router.replace({ name: 'explore', query: nextQuery })

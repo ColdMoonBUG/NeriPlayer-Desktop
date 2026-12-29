@@ -9,6 +9,7 @@ export type SettingsSectionId =
   | 'general'
   | 'home'
   | 'shortcuts'
+  | 'mods'
   | 'appearance'
   | 'now_playing'
   | 'lyrics'
@@ -27,9 +28,10 @@ const SETTINGS_UI_STATE_KEY = 'neri:settings-ui-state'
 /** 路由 `focus` 参数对应的设置项标题文案键：兼容渲染提示里的「打开设置」直接定位到那一项 */
 const ROUTE_FOCUS_TITLES: Record<string, string> = {
   'graphics-mode': 'settings.graphics_compat_mode',
+  'music-servers': 'server.add',
 }
 export const SETTINGS_SECTION_IDS: SettingsSectionId[] = [
-  'accounts', 'backup', 'listen_together', 'general', 'home', 'shortcuts',
+  'accounts', 'backup', 'listen_together', 'general', 'home', 'shortcuts', 'mods',
   'appearance', 'now_playing', 'lyrics', 'desktop_lyrics', 'playback', 'quality', 'audio', 'audio_effects',
   'downloads', 'storage', 'network', 'performance', 'about',
 ]
@@ -137,6 +139,7 @@ export function useSettingsSections() {
         { id: 'general', label: t('settings.general'), description: t('settings.nav_general_desc'), icon: 'settings' },
         { id: 'home', label: t('settings.home_section'), description: t('settings.nav_home_desc'), icon: 'home' },
         { id: 'shortcuts', label: t('shortcuts.title'), description: t('settings.nav_shortcuts_desc'), icon: 'keyboard' },
+        { id: 'mods', label: t('mods.page_title'), description: t('mods.page_desc'), icon: 'extension' },
       ],
     },
     {
@@ -216,7 +219,8 @@ export function useSettingsSections() {
     selectSettingsSection(section)
   }
 
-  watch(() => [route.query.section, route.query.focus], applyRouteSection)
+  // `mod` 要打开哪个模组的详情，由模组那一页自己读
+  watch(() => [route.query.section, route.query.focus, route.query.mod], applyRouteSection)
 
   return {
     expandedSections,

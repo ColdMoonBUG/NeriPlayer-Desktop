@@ -2,31 +2,24 @@ import i18n from '@/i18n'
 import { useToastStore } from '@/stores/toast'
 import { getPlaybackSourceKind, isRemotePlaybackTrack } from '@/modules/playback/playbackSource'
 import {
-  playbackFailureMessageKey,
-  poTokenUnavailableCode,
   shouldThrottlePlaybackRefresh,
   type PlaybackFailure,
+  type PlaybackFailureDetails,
 } from '@/modules/playback/playbackFailure'
+import { playbackFailureText } from '@/modules/playback/mods/failureText'
+import { failureAction as failureButton } from '@/stores/mods/app/gates'
 import {
   resolvePlaybackFailureAdvanceAction, shouldRestartOnPrevious, type PlaybackStartupWatchdog,
 } from '@/modules/playback/playbackPolicy'
+import { isServerTrack } from '@/modules/server/serverSong'
 import { createLogger } from '@/utils/logger'
-import { summarizeLogError } from '@/utils/logSanitizer'
 import type { TrackInfo } from '@/types/track'
 import type { PlaybackCommandSource, PlaybackControl, PlayerCoreState, PlayFunction, SeekControl } from './types'
 
 const log = createLogger('player')
 
-// 取流失败按原因给出与 Android 一致的提示；其他错误（解码、设备）保留原始信息
-function playbackFailureText(reason: PlaybackFailure['reason'] | null, message: string): string {
-  const t = i18n.global.t
-  if (!reason) return t('player.play_failed', { msg: message })
-  if (reason === 'url_error') return t('player.playback_url_error', { msg: summarizeLogError(message) })
-  if (reason === 'po_token_unavailable') {
-    return t(playbackFailureMessageKey(reason, message), { code: poTokenUnavailableCode(message) ?? 'timeout' })
-  }
-  return t(playbackFailureMessageKey(reason))
-}
+const translate = (key: string, params: unknown[] | Record<string, unknown> = {}): string =>
+  Array.isArray(params) ? i18n.global.t(key, params) : i18n.global.t(key, params)
 
 // 连续失败熔断
 let consecutivePlayFailures = 0
@@ -63,6 +56,8 @@ export interface QueueNavigationContext extends PlayerCoreState {
   shiftShuffleIndicesForRemove: (removeIdx: number) => void
   savePlayerState: () => void
   currentRenderedPosition: () => number
+  /** 后端会话已不可用：停在指定位置，用户继续时重新取地址 */
+  renewStreamOnResume: (track: TrackInfo, targetMs: number) => void
   /** token 仍是最新的播放请求 */
   isCurrentRequest: (token: number) => boolean
   playbackStartupWatchdog: PlaybackStartupWatchdog
@@ -78,7 +73,7 @@ export function createQueueNavigation(ctx: QueueNavigationContext) {
     nextQueueOffset, repeatMode, shuffleEnabled, shuffleBag, shuffleHistory, shuffleFuture,
     play, pause, seekTo, markCommandSource, blockedByListenTogether, internalFollowUpSource,
     rebuildShuffleBag, shiftShuffleIndicesForPlayNext, shiftShuffleIndicesForRemove, savePlayerState,
-    currentRenderedPosition, isCurrentRequest, playbackStartupWatchdog,
+    currentRenderedPosition, renewStreamOnResume, isCurrentRequest, playbackStartupWatchdog,
   } = ctx
 
   function schedulePlaybackStartupWatchdog(
@@ -111,7 +106,7 @@ export function createQueueNavigation(ctx: QueueNavigationContext) {
         const recoverySource = internalFollowUpSource(commandSource)
         if (startupRecoveryAttempts >= MAX_STARTUP_RECOVERY_ATTEMPTS) {
           playbackStartupWatchdog.cancel()
-          skipUnplayableTrack(recoverySource)
+          skipUnplayableTrack(recoverySource, currentRenderedPosition())
           return
         }
         startupRecoveryAttempts += 1
@@ -138,7 +133,13 @@ export function createQueueNavigation(ctx: QueueNavigationContext) {
   }
 
   /** 重试也播不出来：计一次失败换下一首，连续失败过多或队列已空时停下 */
-  function skipUnplayableTrack(commandSource: PlaybackCommandSource) {
+  function skipUnplayableTrack(commandSource: PlaybackCommandSource, stoppedAtMs: number) {
+    const track = currentTrack.value
+    if (track && isServerTrack(track)) {
+      useToastStore().error(i18n.global.t('server.error_network'))
+      void holdServerTrack(track, stoppedAtMs, commandSource)
+      return
+    }
     consecutivePlayFailures++
     useToastStore().error(i18n.global.t('player.playback_network_error'))
     if (consecutivePlayFailures >= MAX_CONSECUTIVE_FAILURES) {
@@ -152,21 +153,62 @@ export function createQueueNavigation(ctx: QueueNavigationContext) {
     }
   }
 
+  /**
+   * 自建服务器断开时整个队列多半都播不了：停在原处等用户重试，不逐首跳过
+   * （对齐 Android ServerPlaybackRecovery）
+   */
+  async function holdServerTrack(track: TrackInfo, stoppedAtMs: number, commandSource: PlaybackCommandSource) {
+    // pause 会立即停下界面进度，记下重试位置要紧跟其后：等后端应答期间用户可能已经点了继续
+    const paused = pause(commandSource)
+    renewStreamOnResume(track, stoppedAtMs)
+    await paused
+  }
+
   /** 取流或解码失败：提示原因，再按熔断规则决定是否自动跳到下一首 */
   async function handlePlaybackFailure(
     failureReason: PlaybackFailure['reason'] | null,
     message: string,
     commandSource: PlaybackCommandSource,
+    { action, decision, quiet }: PlaybackFailureDetails = {},
   ) {
     const toast = useToastStore()
-    toast.error(playbackFailureText(failureReason, message))
+    if (!quiet) toast.error(playbackFailureText(failureReason, message, translate), failureButton(action))
 
-    // 连续失败熔断 + 自动 skip；需要登录的曲目只跳过不计失败，但整队列都跳过一轮后停下
-    const loginSkip = failureReason === 'requires_login'
-    if (loginSkip) consecutiveLoginSkips++
-    else consecutivePlayFailures++
-    const loginSkipsExhausted = loginSkip && consecutiveLoginSkips >= Math.max(1, queue.value.length)
-    const failureAction = resolvePlaybackFailureAdvanceAction({
+    const track = currentTrack.value
+    if (track && isServerTrack(track) && !decision) {
+      await holdServerTrack(track, positionMs.value, internalFollowUpSource(commandSource))
+      return
+    }
+
+    const givenUp = countFailure(failureReason)
+    const failureAction = givenUp || decision === 'stop' ? 'stop' : afterFailure()
+    if (failureAction === 'stop') {
+      if (consecutivePlayFailures >= MAX_CONSECUTIVE_FAILURES) {
+        toast.error(i18n.global.t('player.too_many_failures', '连续播放失败过多，已停止'))
+      }
+      // 停在这首时上一首的后端会话只是静音、仍算播放中，不暂停的话系统媒体控件会一直显示播放
+      await pause(internalFollowUpSource(commandSource))
+      return
+    }
+    _isAutoSkipping = true
+    try {
+      await next(failureAction === 'wrap', internalFollowUpSource(commandSource))
+    } finally {
+      _isAutoSkipping = false
+    }
+  }
+
+  /** 连续失败熔断；需要登录的曲目只跳过不计失败，但整队列都跳过一轮后停下 */
+  function countFailure(reason: PlaybackFailure['reason'] | null): boolean {
+    if (reason === 'requires_login' || reason === 'mod_sign_in') {
+      return ++consecutiveLoginSkips >= Math.max(1, queue.value.length)
+    }
+    return ++consecutivePlayFailures >= MAX_CONSECUTIVE_FAILURES
+  }
+
+  /** 放不了的这首之后往哪走 */
+  function afterFailure() {
+    return resolvePlaybackFailureAdvanceAction({
       currentIndex: queueIndex.value,
       queueSize: queue.value.length,
       repeatAll: repeatMode.value === 'all',
@@ -174,24 +216,6 @@ export function createQueueNavigation(ctx: QueueNavigationContext) {
       shuffleFutureSize: shuffleFuture.value.length,
       shuffleBagSize: shuffleBag.value.length,
     })
-    if (
-      consecutivePlayFailures < MAX_CONSECUTIVE_FAILURES
-      && !loginSkipsExhausted
-      && failureAction !== 'stop'
-    ) {
-      _isAutoSkipping = true
-      try {
-        await next(failureAction === 'wrap', internalFollowUpSource(commandSource))
-      } finally {
-        _isAutoSkipping = false
-      }
-    } else {
-      if (consecutivePlayFailures >= MAX_CONSECUTIVE_FAILURES) {
-        toast.error(i18n.global.t('player.too_many_failures', '连续播放失败过多，已停止'))
-      }
-      // 停在这首时上一首的后端会话只是静音、仍算播放中，不暂停的话系统媒体控件会一直显示播放
-      await pause(internalFollowUpSource(commandSource))
-    }
   }
 
   /** 曲中断流：后端发 stalled 而非 track-ended，从断流位置重试当前曲，超限再跳（PB-02） */
@@ -203,7 +227,7 @@ export function createQueueNavigation(ctx: QueueNavigationContext) {
     const now = Date.now()
     if (shouldThrottlePlaybackRefresh(_lastStallRecovery, track.id, now)) {
       _lastStallRecovery = null
-      skipUnplayableTrack('local_safety')
+      skipUnplayableTrack('local_safety', stalledPositionMs)
       return
     }
     _lastStallRecovery = { key: track.id, at: now }
@@ -255,18 +279,18 @@ export function createQueueNavigation(ctx: QueueNavigationContext) {
       // Shuffle 三栈模型
       if (shuffleFuture.value.length > 0) {
         // 优先从 future 栈弹出（previous 回退过的）
-        if (!queueSelectionNeedsPlayback.value) shuffleHistory.value.push(queueIndex.value)
+        if (!queueSelectionNeedsPlayback.value && queueIndex.value >= 0) shuffleHistory.value.push(queueIndex.value)
         nextIdx = shuffleFuture.value.pop()!
       } else if (shuffleBag.value.length > 0) {
         // 未播放池在重建时已洗牌，按顺序消费才能与队列和预取一致
-        if (!queueSelectionNeedsPlayback.value) shuffleHistory.value.push(queueIndex.value)
+        if (!queueSelectionNeedsPlayback.value && queueIndex.value >= 0) shuffleHistory.value.push(queueIndex.value)
         nextIdx = shuffleBag.value.shift()!
       } else {
         // bag 已空
         if (force || repeatMode.value === 'all') {
           rebuildShuffleBag()
           if (shuffleBag.value.length > 0) {
-            if (!queueSelectionNeedsPlayback.value) shuffleHistory.value.push(queueIndex.value)
+            if (!queueSelectionNeedsPlayback.value && queueIndex.value >= 0) shuffleHistory.value.push(queueIndex.value)
             nextIdx = shuffleBag.value.shift()!
           } else {
             // 队列只有当前这首：和顺序播放回绕到开头一样重播它
@@ -315,7 +339,7 @@ export function createQueueNavigation(ctx: QueueNavigationContext) {
     if (shuffleEnabled.value) {
       // Shuffle：从 history 栈回溯
       if (shuffleHistory.value.length > 0) {
-        if (!queueSelectionNeedsPlayback.value) shuffleFuture.value.push(queueIndex.value)
+        if (!queueSelectionNeedsPlayback.value && queueIndex.value >= 0) shuffleFuture.value.push(queueIndex.value)
         const prevIdx = shuffleHistory.value.pop()!
         await play(queue.value[prevIdx], commandSource, 0, false, false, prevIdx, true)
       } else {

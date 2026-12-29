@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
+import { ref, shallowRef, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { useRoute, useRouter, type RouteLocationRaw } from 'vue-router'
 
 defineOptions({ name: 'ExploreView' })
@@ -15,11 +15,25 @@ import { useRecommendStore, type HomeFeedItem, type PlaylistInfo } from '@/store
 import { useSettingsStore } from '@/stores/settings'
 import { useSearchHistoryStore } from '@/stores/searchHistory'
 import { useBiliVideoPartsStore } from '@/stores/biliVideoParts'
+import { useServerStore } from '@/stores/server'
+import ServerExplorePane from '@/components/server/ServerExplorePane.vue'
+import { SERVER_SEARCH_KINDS } from '@/modules/server/types'
+import ModIconView from '@/components/mods/ModIconView.vue'
+import ModBarButtons from '@/components/mods/places/ModBarButtons.vue'
+import ModPlaceCards from '@/components/mods/places/ModPlaceCards.vue'
+import ModExplorePane from '@/components/mods/source/ModExplorePane.vue'
+import ModLinkResult from '@/components/mods/source/ModLinkResult.vue'
+import type { ModIcon } from '@/modules/mods/types'
+import { modLinkIn } from '@/stores/mods/catalog'
+import { exploreTabs, findTab, type ModTabKey } from '@/stores/mods/sources'
+import { useModsStore } from '@/stores/mods'
 import { invoke } from '@tauri-apps/api/core'
 import BilibiliCoverImage from '@/components/BilibiliCoverImage.vue'
 import TrackContextMenu from '@/components/TrackContextMenu.vue'
 import CollectionContextMenu from '@/components/CollectionContextMenu.vue'
-import { collectionWebUrl, type CollectionMenuTarget } from '@/utils/collectionLinks'
+import { biliNumber, youtubeCollection } from '@/modules/mods/app/collections'
+import { platformPlaylistFavoriteTarget } from '@/modules/library/playlistFavorite'
+import { collectionWebUrl, type CollectionMenuTarget, type MenuCollection } from '@/utils/collectionLinks'
 import { formatTrackDuration as formatDuration } from '@/utils/timeFormat'
 import { biliCreatorStats } from '@/modules/search/creatorMeta'
 import { isExplorePlatform, useExploreRouteSync } from '@/composables/useExploreRouteSync'
@@ -45,16 +59,34 @@ const isFocused = ref(false)
 
 // 平台 Tab
 // 「链接」页对齐 Android LINK_RECOGNITION：粘贴分享链接直接识别出歌曲、歌单或歌手
-type PlatformTab = 'netease' | 'qq' | 'bilibili' | 'youtube' | 'link'
+// 「音乐服务器」页有自己的分类、分页和错误处理，整块交给 ServerExplorePane
+// 每个模组音源、模组放在这里的页面各占一页，由 ModExplorePane 负责
+type SearchPlatform = 'netease' | 'qq' | 'bilibili' | 'youtube'
+type PlatformTab = SearchPlatform | 'server' | 'link' | ModTabKey
+const PLATFORM_KEYS: PlatformTab[] = ['netease', 'qq', 'bilibili', 'youtube', 'server', 'link']
+const servers = useServerStore()
+void servers.ensureLoaded()
 // 国际化开启时 YouTube Music 为高优先级来源: tab 提前且作为默认平台
 const ytmFirst = settings.internationalizationEnabled
+const defaultPlatform: SearchPlatform = ytmFirst ? 'youtube' : 'netease'
 const initialPlatform: PlatformTab = isExplorePlatform(route.query.platform)
   ? route.query.platform
-  : (ytmFirst ? 'youtube' : 'netease')
+  : (PLATFORM_KEYS.find(key => key === route.query.platform) ?? defaultPlatform)
 const activeTab = ref<PlatformTab>(initialPlatform)
+/** 正在搜的内置平台，其余的标签各有各的搜索 */
+const searchPlatform = computed<SearchPlatform | null>(() =>
+  (['netease', 'qq', 'bilibili', 'youtube'] as const).find(key => key === activeTab.value) ?? null)
+
+const mods = useModsStore()
+const modTabs = computed(exploreTabs)
+const modTab = computed(() => modTabs.value.find(tab => tab.key === activeTab.value) ?? null)
+/** 从歌手名这些地方跳过来时，指定要看标签里的哪个来源、哪一类 */
+const modFocus = shallowRef<{ entryId: string | null, kind: string | null } | null>(null)
+/** 贴进来的是模组平台的链接时，不管在哪个标签都直接认出来 */
+const modLink = computed(() => modLinkIn(searchQuery.value))
 
 const platformTabs = computed(() => {
-  const tabs: Array<{ key: PlatformTab; label: string; icon?: string; symbol?: string }> = [
+  const tabs: Array<{ key: PlatformTab; label: string; icon?: string; symbol?: string; modIcon?: ModIcon }> = [
     { key: 'netease', label: t('settings.netease_account'), icon: '/icons/ic_netease.svg' },
     { key: 'bilibili', label: t('settings.bilibili_account'), icon: '/icons/ic_bilibili.svg' },
     { key: 'youtube', label: t('settings.youtube_account'), icon: '/icons/ic_youtube.svg' },
@@ -63,21 +95,23 @@ const platformTabs = computed(() => {
   if (settings.internationalizationEnabled) {
     tabs.unshift(...tabs.splice(2, 1))
   }
+  if (servers.hasServers) tabs.push({ key: 'server', label: t('server.title'), symbol: 'dns' })
+  for (const { key, title, icon } of modTabs.value) tabs.push({ key, label: title, symbol: 'extension', modIcon: icon ?? undefined })
   tabs.push({ key: 'link', label: t('explore.tab_link'), symbol: 'link' })
   return tabs
 })
 
 // 每个平台记住自己上次选的分类，切回来不用重选
-const searchKinds = ref<Record<Exclude<PlatformTab, 'link'>, ExploreKind>>({ netease: 'songs', qq: 'songs', bilibili: 'songs', youtube: 'songs' })
-const activeKind = computed<ExploreKind>(() => activeTab.value === 'link' ? 'songs' : searchKinds.value[activeTab.value])
-const kindOptions = computed(() => activeTab.value === 'link' ? [] : exploreKindsFor(activeTab.value, settings.youtubeHideMusicVideos))
+const searchKinds = ref<Record<SearchPlatform, ExploreKind>>({ netease: 'songs', qq: 'songs', bilibili: 'songs', youtube: 'songs' })
+const activeKind = computed<ExploreKind>(() => searchPlatform.value ? searchKinds.value[searchPlatform.value] : 'songs')
+const kindOptions = computed(() => searchPlatform.value ? exploreKindsFor(searchPlatform.value, settings.youtubeHideMusicVideos) : [])
 const KIND_ICONS: Record<ExploreKind, string> = {
   songs: 'music_note', playlists: 'queue_music', artists: 'person', videos: 'smart_display', creators: 'account_circle',
   albums: 'album', featured_playlists: 'queue_music', community_playlists: 'queue_music',
 }
 function selectKind(kind: ExploreKind) {
-  if (activeTab.value === 'link' || searchKinds.value[activeTab.value] === kind) return
-  searchKinds.value = { ...searchKinds.value, [activeTab.value]: kind }
+  if (!searchPlatform.value || searchKinds.value[searchPlatform.value] === kind) return
+  searchKinds.value = { ...searchKinds.value, [searchPlatform.value]: kind }
 }
 const searchPlaceholder = computed(() => activeTab.value === 'link' ? t('explore.link_placeholder') : t('explore.search_placeholder'))
 
@@ -266,7 +300,8 @@ function runSearch() {
     clearTimeout(searchTimer)
     searchTimer = null
   }
-  void searchStore.search(activeTab.value, activeKind.value, searchQuery.value)
+  const platform = modLink.value ? null : searchPlatform.value ?? (activeTab.value === 'link' ? 'link' : null)
+  if (platform) void searchStore.search(platform, activeKind.value, searchQuery.value)
 }
 watch(searchQuery, (q) => {
   if (searchTimer) clearTimeout(searchTimer)
@@ -321,8 +356,8 @@ watch(loadMoreSentinel, (element) => {
   loadMoreObserver?.disconnect()
   if (!element) return
   loadMoreObserver = new IntersectionObserver((entries) => {
-    if (entries.some(entry => entry.isIntersecting)) {
-      void searchStore.loadMore(activeTab.value, activeKind.value, searchQuery.value)
+    if (entries.some(entry => entry.isIntersecting) && searchPlatform.value) {
+      void searchStore.loadMore(searchPlatform.value, activeKind.value, searchQuery.value)
     }
   }, { rootMargin: '400px 0px' })
   loadMoreObserver.observe(element)
@@ -422,8 +457,48 @@ function searchFromHistory(keyword: string) {
 }
 
 
+watch(() => route.query.platform, (platform) => {
+  if (route.name === 'explore' && platform === 'server') activeTab.value = 'server'
+})
+
+// 跳到模组的标签：刚打开应用时模组可能还没读好，等它出现
+watch([() => route.query.platform, () => route.query.kind, modTabs], ([platform, kind, tabs], old) => {
+  if (route.name !== 'explore' || typeof platform !== 'string' || !platform.startsWith('mod:')) return
+  const arrived = platform !== old[0] || kind !== old[1] || !findTab(old[2] ?? [], platform)
+  const found = arrived ? findTab(tabs, platform) : null
+  if (!found) return
+  activeTab.value = found.tab.key
+  modFocus.value = { entryId: found.entryId, kind: typeof kind === 'string' ? kind : null }
+}, { immediate: true })
+
+// 正在看的模组停用或卸载了，退回默认平台。只是重新启动的很快就会回来，等一下
+let modGone: ReturnType<typeof setTimeout> | undefined
+watch(() => mods.ready && activeTab.value.startsWith('mod:') && !modTab.value, (gone) => {
+  clearTimeout(modGone)
+  if (gone) modGone = setTimeout(() => { activeTab.value = defaultPlatform }, 2_000)
+})
+onBeforeUnmount(() => clearTimeout(modGone))
+
+// 最后一台服务器移除后标签随之消失，退回默认平台
+watch(() => servers.loaded && !servers.hasServers, (none) => {
+  if (none && activeTab.value === 'server') activeTab.value = defaultPlatform
+}, { immediate: true })
+
+// 音乐服务器页从播放页带 kind 跳来时定位对应分类
+watch(() => [route.query.platform, route.query.kind], ([platform, kind]) => {
+  if (route.name !== 'explore' || typeof kind !== 'string') return
+  if (platform === 'server' || activeTab.value === 'server') {
+    servers.exploreKind = SERVER_SEARCH_KINDS.find(item => item === kind) ?? servers.exploreKind
+    // 按名字找歌手时不受上次选的服务器限制，否则可能搜不到
+    servers.exploreProfileId = null
+  }
+}, { immediate: true })
 // 切换平台 Tab 时，如果有搜索关键词则重新搜索
 watch(activeTab, (tab) => {
+  if (tab === 'server' || tab.startsWith('mod:')) {
+    searchStore.clear()
+    return
+  }
   if (searchQuery.value.trim()) {
     runSearch()
     return
@@ -465,6 +540,13 @@ const trackMenuRef = ref<InstanceType<typeof TrackContextMenu> | null>(null)
 
 const collectionMenuRef = ref<InstanceType<typeof CollectionContextMenu> | null>(null)
 
+/** 交给模组的样子。YouTube 的专辑和歌单搜出来是同一类，按编号认 */
+function exploreCollection({ platform, kind, id, name, cover_url, subtitle, track_count, collection_mid }: ExploreCollection): MenuCollection {
+  const about = { title: name, coverUrl: cover_url, songCount: track_count, ...(kind === 'playlist' ? { creator: subtitle } : {}) }
+  if (platform === 'youtube' && kind === 'playlist') return youtubeCollection(id, undefined, about)
+  return { platform, kind, id: collection_mid ? biliNumber('COLLECTION', id) : id, ...about }
+}
+
 function openResultMenu(event: MouseEvent, item: ExploreItem) {
   if (item.kind === 'song') trackMenuRef.value?.open(event, songToTrack(item))
   else if (item.kind !== 'notice') {
@@ -473,6 +555,7 @@ function openResultMenu(event: MouseEvent, item: ExploreItem) {
       webUrl: item.platform === 'bilibili' && item.collection_mid
         ? biliPlaylistWebUrl('COLLECTION', item.id, String(item.collection_mid))
         : collectionWebUrl(item.platform, item.kind, item.id),
+      subject: exploreCollection(item),
     })
   }
 }
@@ -498,6 +581,8 @@ function platformLabel(source?: string) {
     case 'qq': return t('player.source_qq')
     case 'bilibili': return t('player.source_bilibili')
     case 'youtube': return t('player.source_youtube')
+    case 'subsonic': return t('player.source_server')
+    case 'mod': return t('mods.source')
     case 'local': return t('player.source_local')
     default: return source || ''
   }
@@ -514,6 +599,9 @@ function youtubeShelfTarget(item: HomeFeedItem): CollectionMenuTarget | null {
       ? { name: 'youtube-artist', params: { browseId }, query: { name: item.title, cover: item.coverUrl, subtitle: item.subtitle } }
       : { name: 'youtube-playlist', params: { browseId } },
     webUrl: collectionWebUrl('youtube', isArtist ? 'artist' : kind === 'album' ? 'album' : 'playlist', browseId),
+    subject: isArtist
+      ? { platform: 'youtube', kind: 'artist', id: browseId, title: item.title, coverUrl: item.coverUrl }
+      : youtubeCollection(browseId, undefined, { title: item.title, coverUrl: item.coverUrl, creator: item.subtitle }),
   }
 }
 
@@ -552,7 +640,10 @@ onMounted(() => {
 
 <template>
   <div class="explore-view">
-    <h1 class="page-title">{{ t('explore.title') }}</h1>
+    <header class="page-head">
+      <h1 class="page-title">{{ t('explore.title') }}</h1>
+      <ModBarButtons place="explore.top" />
+    </header>
 
     <!-- 搜索栏 -->
     <div class="search-bar" :class="{ focused: isFocused }">
@@ -581,6 +672,7 @@ onMounted(() => {
         @click="activeTab = tab.key"
       >
         <span v-if="tab.icon" class="tab-icon" :style="{ maskImage: `url(${tab.icon})` }"></span>
+        <ModIconView v-else-if="tab.modIcon" class="tab-symbol" :icon="tab.modIcon" :selected="activeTab === tab.key" :size="20" />
         <span v-else class="material-symbols-rounded tab-symbol">{{ tab.symbol }}</span>
         <span class="tab-label">{{ tab.label }}</span>
       </button>
@@ -614,8 +706,25 @@ onMounted(() => {
       </div>
     </div>
 
+    <ModPlaceCards v-if="!isSearching" place="explore.top" />
+
+    <!-- 切到别的标签再回来，内容和选的分类都还在 -->
+    <KeepAlive :max="8">
+      <ModExplorePane
+        v-if="modTab && !modLink"
+        :key="modTab.key"
+        :tab="modTab"
+        :query="searchQuery"
+        :focus="modFocus"
+        @search="searchFromHistory"
+      />
+    </KeepAlive>
+
     <!-- 加载状态 -->
-    <div v-if="searchStore.isSearching" class="loading-state">
+    <ModLinkResult v-if="modLink" :url="modLink" />
+    <template v-else-if="activeTab.startsWith('mod:')" />
+    <ServerExplorePane v-else-if="activeTab === 'server'" :query="searchQuery" />
+    <div v-else-if="searchStore.isSearching" class="loading-state">
       <span class="material-symbols-rounded spinning">progress_activity</span>
     </div>
 
@@ -709,7 +818,7 @@ onMounted(() => {
             :key="pl.id"
             class="playlist-card"
             @click="goToPlaylist(pl)"
-            @contextmenu="collectionMenuRef?.open($event, { route: { name: 'netease-playlist', params: { id: pl.id } }, webUrl: collectionWebUrl('netease', 'playlist', pl.id) })"
+            @contextmenu="collectionMenuRef?.open($event, { route: { name: 'netease-playlist', params: { id: pl.id } }, webUrl: collectionWebUrl('netease', 'playlist', pl.id) }, platformPlaylistFavoriteTarget('netease', pl))"
           >
             <div class="playlist-cover">
               <BilibiliCoverImage v-if="pl.coverUrl" :src="pl.coverUrl" loading="lazy">
@@ -903,9 +1012,16 @@ onMounted(() => {
   margin-right: auto;
 }
 
+.page-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
 .page-title {
   font-size: calc(clamp(26px, 3.4cqi, 36px) * var(--text-scale));
-  font-weight: 750;
+  font-weight: 700;
   letter-spacing: -0.02em;
   margin-bottom: 18px;
 }
@@ -1286,7 +1402,7 @@ onMounted(() => {
 
   h2 {
     font-size: 18px;
-    font-weight: 800;
+    font-weight: 700;
     margin-bottom: 3px;
   }
 

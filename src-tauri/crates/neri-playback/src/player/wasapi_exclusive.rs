@@ -56,6 +56,10 @@ enum Command {
 
 /// 事件等待超时：超时只是回头检查命令，不代表出错
 const EVENT_WAIT_MS: u32 = 200;
+/// 播放中接连这么多次等不到设备事件（约 1.2 秒，远超任何设备周期），就去问设备还在不在
+const MISSED_EVENTS_BEFORE_CHECK: u32 = 6;
+/// 设备说自己没事却一直不要数据，再等到这么多次（约 5 秒）按流已失效处理
+const MISSED_EVENTS_BEFORE_GIVING_UP: u32 = 25;
 const INIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 已独占设备、协商好格式，但还没交来渲染回调的流；丢弃即归还设备
@@ -79,9 +83,10 @@ pub struct ExclusiveStreamError {
 
 impl PendingExclusiveStream {
     /// 按 sample_rates 的顺序协商，用第一个设备接受的采样率；endpoint 为 None 时用
-    /// 系统默认输出，名字与 cpal 的设备名（友好名称）一致
+    /// 系统默认输出，名字与 cpal 的设备名（友好名称）一致；有几台同名时 prefer_default 决定先认默认那台
     pub fn open(
         endpoint: Option<String>,
+        prefer_default: bool,
         sample_rates: Vec<u32>,
         channels: u16,
     ) -> Result<Self, String> {
@@ -89,7 +94,16 @@ impl PendingExclusiveStream {
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let worker = std::thread::Builder::new()
             .name("wasapi-exclusive".into())
-            .spawn(move || run(endpoint, sample_rates, channels, command_rx, ready_tx))
+            .spawn(move || {
+                run(
+                    endpoint,
+                    prefer_default,
+                    sample_rates,
+                    channels,
+                    command_rx,
+                    ready_tx,
+                )
+            })
             .map_err(|error| format!("Could not start exclusive output thread: {error}"))?;
         match ready_rx.recv_timeout(INIT_TIMEOUT) {
             Ok(Ok((sample_rate, format))) => Ok(Self {
@@ -180,6 +194,7 @@ impl Drop for ComGuard {
 }
 
 struct Opened {
+    device: IMMDevice,
     client: IAudioClient,
     render_client: IAudioRenderClient,
     event: EventHandle,
@@ -190,6 +205,7 @@ struct Opened {
 
 fn run(
     endpoint: Option<String>,
+    prefer_default: bool,
     sample_rates: Vec<u32>,
     channels: u16,
     commands: mpsc::Receiver<Command>,
@@ -200,7 +216,9 @@ fn run(
         return;
     }
     let _com = ComGuard;
-    let opened = match unsafe { open_client(endpoint.as_deref(), &sample_rates, channels) } {
+    let opened = match unsafe {
+        open_client(endpoint.as_deref(), prefer_default, &sample_rates, channels)
+    } {
         Ok(opened) => opened,
         Err(error) => {
             let _ = ready.send(Err(error));
@@ -238,6 +256,7 @@ fn run(
     let mut wake_stats = ExclusiveWakeStats::default();
     let mut last_wake: Option<Instant> = None;
     let mut running = false;
+    let mut missed_events = 0u32;
     loop {
         let command = if running {
             commands.try_recv().ok()
@@ -258,6 +277,7 @@ fn run(
                     break;
                 }
                 running = true;
+                missed_events = 0;
                 // 暂停期间没有事件，恢复后的第一次唤醒不和暂停前比
                 last_wake = None;
             }
@@ -274,8 +294,32 @@ fn run(
             continue;
         }
         if unsafe { WaitForSingleObject(opened.event.0, EVENT_WAIT_MS) } != WAIT_OBJECT_0 {
+            missed_events += 1;
+            // 有些驱动在设备拔掉以后不再发事件，也不会让任何调用报错：不主动问就会一直静音等下去
+            if missed_events.is_multiple_of(MISSED_EVENTS_BEFORE_CHECK) {
+                if let Err(error) = unsafe { opened.client.GetCurrentPadding() } {
+                    report_stream_error(&mut on_error, "GetCurrentPadding", &error);
+                    break;
+                }
+                // 按拔出处理：先暂停，不能换到扬声器上接着放
+                if !still_active(&opened.device) {
+                    on_error(ExclusiveStreamError {
+                        message: "exclusive output device is no longer active".into(),
+                        device_removed: true,
+                    });
+                    break;
+                }
+            }
+            if missed_events >= MISSED_EVENTS_BEFORE_GIVING_UP {
+                on_error(ExclusiveStreamError {
+                    message: "exclusive output device stopped asking for audio".into(),
+                    device_removed: false,
+                });
+                break;
+            }
             continue;
         }
+        missed_events = 0;
         let now = Instant::now();
         if let Some(previous) = last_wake.replace(now) {
             let gap_us = now.duration_since(previous).as_micros();
@@ -327,6 +371,14 @@ fn log_wake_stats(reason: &str, stats: &mut ExclusiveWakeStats, period_us: u64) 
     );
 }
 
+/// 问不出来时当作还在
+fn still_active(device: &IMMDevice) -> bool {
+    let mut state = DEVICE_STATE_ACTIVE.0;
+    // SAFETY: 指针在调用期间有效。这一版绑定把 HRESULT 标成了 DEVICE_STATE，0 就是成功
+    let result = unsafe { device.GetState(&mut state) };
+    result.0 != 0 || state == DEVICE_STATE_ACTIVE.0
+}
+
 fn report_stream_error<E: FnMut(ExclusiveStreamError)>(
     on_error: &mut E,
     step: &str,
@@ -357,10 +409,11 @@ unsafe fn prefill_silence(opened: &Opened) -> Result<(), String> {
 
 unsafe fn open_client(
     endpoint: Option<&str>,
+    prefer_default: bool,
     sample_rates: &[u32],
     channels: u16,
 ) -> Result<Opened, String> {
-    let device = find_device(endpoint)?;
+    let device = find_device(endpoint, prefer_default)?;
     let mut last_error = String::from("No exclusive format accepted by the device");
     for (index, &sample_rate) in sample_rates.iter().enumerate() {
         match open_at_rate(&device, sample_rate, channels) {
@@ -454,6 +507,7 @@ unsafe fn initialize(
         .GetService::<IAudioRenderClient>()
         .map_err(|error| format!("GetService(IAudioRenderClient) failed: {error}"))?;
     Ok(Opened {
+        device: device.clone(),
         client,
         render_client,
         event,
@@ -509,15 +563,23 @@ fn wave_format(format: ExclusiveFormat, sample_rate: u32, channels: u16) -> WAVE
     }
 }
 
-unsafe fn find_device(endpoint: Option<&str>) -> Result<IMMDevice, String> {
+unsafe fn find_device(endpoint: Option<&str>, prefer_default: bool) -> Result<IMMDevice, String> {
     let enumerator: IMMDeviceEnumerator =
         CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
             .map_err(|error| format!("Could not create device enumerator: {error}"))?;
+    let default = enumerator
+        .GetDefaultAudioEndpoint(eRender, eConsole)
+        .map_err(|error| format!("No default audio output device: {error}"));
     let Some(name) = endpoint else {
-        return enumerator
-            .GetDefaultAudioEndpoint(eRender, eConsole)
-            .map_err(|error| format!("No default audio output device: {error}"));
+        return default;
     };
+    // 友好名称可以重复（同型号的两台设备、同一声卡的两个口）：跟随系统默认时先认默认端点，
+    // 否则切到独占后会从另一台设备出声；用户点名选的和共享输出一样取同名的第一个
+    if let Ok(device) = default {
+        if prefer_default && friendly_name(&device).as_deref() == Some(name) {
+            return Ok(device);
+        }
+    }
     let collection = enumerator
         .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
         .map_err(|error| format!("Could not list audio endpoints: {error}"))?;

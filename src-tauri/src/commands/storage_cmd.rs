@@ -1,3 +1,4 @@
+use super::neural_cmd::{ALIGNMENT_CACHE_DIR, MODEL_DIR};
 use crate::settings::media_cache::{
     self, ExistingCacheAction, MediaCacheLocation, RelocationReport,
 };
@@ -57,6 +58,7 @@ pub struct StorageCacheClearOptions {
     pub download_staging: bool,
     pub shared_media: bool,
     pub platform_list: bool,
+    pub server_browse: bool,
     pub lyrics_cache: bool,
 }
 
@@ -68,6 +70,7 @@ impl Default for StorageCacheClearOptions {
             download_staging: false,
             shared_media: false,
             platform_list: false,
+            server_browse: false,
             lyrics_cache: false,
         }
     }
@@ -165,6 +168,15 @@ pub async fn get_storage_usage(
     if let Some(path) = playback_cache.as_ref() {
         classified_cache_paths.push(path.clone());
     }
+    // 逐字对齐的结果和歌词缓存一起显示、一起清
+    let alignments = app_cache_dir
+        .as_ref()
+        .map(|dir| dir.join(ALIGNMENT_CACHE_DIR));
+    let alignment_files = alignments
+        .as_deref()
+        .map(|path| stats_for_path(path, &[]))
+        .unwrap_or_default();
+    classified_cache_paths.extend(alignments);
 
     // 数据库内的缓存与下载索引按估算字节归属到各自条目，剩余部分才计入用户数据库
     let user_database = neri_library::db::database_files(
@@ -184,6 +196,9 @@ pub async fn get_storage_usage(
     };
     let (detail_bytes, detail_records) = attribute(database_usage(|connection| {
         neri_library::db::cache::usage(connection, neri_library::db::cache::PLATFORM_DETAIL_BUCKET)
+    }));
+    let (server_bytes, server_records) = attribute(database_usage(|connection| {
+        neri_library::db::cache::usage(connection, neri_library::db::cache::SERVER_BROWSE_BUCKET)
     }));
     let (lyrics_bytes, lyrics_records) = attribute(database_usage(|connection| {
         neri_library::db::cache::usage(connection, neri_library::db::cache::LYRICS_BUCKET)
@@ -221,8 +236,13 @@ pub async fn get_storage_usage(
                 ..platform_list_files
             },
             StorageUsageItem {
-                cache_kind: Some("lyrics".into()),
-                ..database_item("lyrics_cache", lyrics_bytes, lyrics_records)
+                cache_kind: Some("server_browse".into()),
+                ..database_item("server_browse_cache", server_bytes, server_records)
+            },
+            StorageUsageItem {
+                size_bytes: lyrics_bytes.saturating_add(alignment_files.size_bytes),
+                record_count: Some(lyrics_records),
+                ..stats_item("lyrics_cache", alignment_files, None, Some("lyrics"))
             },
             other_cache,
         ],
@@ -251,7 +271,8 @@ pub async fn get_storage_usage(
 
     let local_covers = app_data_dir.as_ref().map(|dir| dir.join("local-covers"));
     let custom_background = app_data_dir.as_ref().map(|dir| dir.join("background"));
-    let known_data = known_data_paths(
+    let neural_models = app_data_dir.as_ref().map(|dir| dir.join(MODEL_DIR));
+    let mut known_data = known_data_paths(
         &image_cache,
         &download_staging,
         &shared_media,
@@ -261,11 +282,13 @@ pub async fn get_storage_usage(
         custom_background.as_deref(),
         &user_database,
     );
+    known_data.extend(neural_models.clone());
     sections.push(StorageUsageSection {
         id: "app_data".into(),
         items: vec![
             usage_item("local_covers", local_covers.as_deref(), None),
             usage_item("custom_background", custom_background.as_deref(), None),
+            usage_item("neural_models", neural_models.as_deref(), None),
             aggregate_item("webview_data", &webview_data, None),
             // 已归属到缓存与下载索引的页面不再重复计入用户数据库，合计才不会双算
             StorageUsageItem {
@@ -351,6 +374,13 @@ pub async fn clear_storage_cache(
     if options.platform_list {
         targets.extend(platform_list);
     }
+    if options.lyrics_cache {
+        targets.extend(
+            app_cache_dir
+                .as_ref()
+                .map(|dir| dir.join(ALIGNMENT_CACHE_DIR)),
+        );
+    }
 
     let mut result = StorageClearResult {
         cleared_bytes: 0,
@@ -368,11 +398,7 @@ pub async fn clear_storage_cache(
             continue;
         }
         // 删不掉的条目（被占用、无权限）跳过继续，按实际释放的字节统计
-        let failed = if playback_cache.as_ref() == Some(&target) {
-            media_cache::clear_cache_files(&target, &cache_in_use(&app))
-        } else {
-            clear_directory_contents(&target)
-        };
+        let failed = clear_cache_target(&target, media_root.as_deref(), &cache_in_use(&app));
         let after = stats_for_path(&target, &[]);
         result.cleared_bytes = result
             .cleared_bytes
@@ -392,6 +418,9 @@ pub async fn clear_storage_cache(
     let mut buckets = Vec::new();
     if options.platform_list {
         buckets.push(neri_library::db::cache::PLATFORM_DETAIL_BUCKET);
+    }
+    if options.server_browse {
+        buckets.push(neri_library::db::cache::SERVER_BROWSE_BUCKET);
     }
     if options.lyrics_cache {
         buckets.push(neri_library::db::cache::LYRICS_BUCKET);
@@ -458,8 +487,7 @@ pub async fn open_media_cache_dir(app: AppHandle) -> AppResult<()> {
     let root = media_cache::media_cache_root(&app)
         .ok_or_else(|| AppError::Other("cache directory unavailable".into()))?;
     fs::create_dir_all(&root)?;
-    tauri_plugin_opener::open_path(&root, None::<&str>)
-        .map_err(|error| AppError::Other(format!("open failed: {error}")))
+    super::external_cmd::open_directory(&root)
 }
 
 async fn change_media_cache_dir(
@@ -491,6 +519,7 @@ async fn change_media_cache_dir(
             media_cache::set_custom_root(&saved.media_cache_dir);
         }
         let report = media_cache::relocate(&old_root, &new_root, existing, &cache_in_use(&app));
+        crate::commands::image_cmd::forget_cover_cache_usage();
         log::info!(
             target: "storage",
             "缓存目录已切换 moved={} bytes={} removed={} failed={}",
@@ -654,12 +683,20 @@ fn stats_for_path(path: &Path, excluded: &[PathBuf]) -> FileStats {
     };
     for entry in entries.flatten() {
         let child = entry.path();
-        if is_excluded(&child, excluded) {
+        if links_to_directory(&entry) || is_excluded(&child, excluded) {
             continue;
         }
         stats += stats_for_path(&child, excluded);
     }
     stats
+}
+
+/// 指向目录的链接不往里走：它可能指回上层，几个这样的链接就能让遍历次数指数增长；
+/// 指向别处的内容也不占这个目录的空间
+fn links_to_directory(entry: &fs::DirEntry) -> bool {
+    entry
+        .file_type()
+        .is_ok_and(|kind| kind.is_symlink() && entry.path().is_dir())
 }
 
 fn is_excluded(path: &Path, excluded: &[PathBuf]) -> bool {
@@ -676,6 +713,28 @@ fn canonical_key(path: &Path) -> String {
         .unwrap_or_else(|_| path.to_path_buf())
         .to_string_lossy()
         .to_string()
+}
+
+/// 媒体缓存的根目录可以是用户自己选的，封面和音频目录里可能有用户的文件，只删认得出的缓存；
+/// 其余目录由应用独占，整个清空（默认根目录就是应用缓存目录，下载暂存等也在它下面）
+fn clear_cache_target(
+    target: &Path,
+    media_root: Option<&Path>,
+    in_use: &media_cache::CacheInUse,
+) -> u64 {
+    let is_media_cache = media_root.is_some_and(|root| {
+        [
+            media_cache::PLAYBACK_AUDIO_DIR,
+            media_cache::IMAGE_CACHE_DIR,
+        ]
+        .iter()
+        .any(|dir| target == root.join(dir))
+    });
+    if is_media_cache {
+        media_cache::clear_cache_files(target, in_use)
+    } else {
+        clear_directory_contents(target)
+    }
 }
 
 /// 清空目录内容，遇到删不掉的条目继续处理其余条目；返回失败条目数
@@ -782,7 +841,9 @@ fn scan_download_path(path: &Path, staging: &HashSet<PathBuf>, stats: &mut Downl
         return;
     };
     for entry in entries.flatten() {
-        scan_download_path(&entry.path(), staging, stats);
+        if !links_to_directory(&entry) {
+            scan_download_path(&entry.path(), staging, stats);
+        }
     }
 }
 
@@ -857,6 +918,53 @@ mod tests {
             fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
         }
         assert_eq!(clear_directory_contents(&root.path().join("missing")), 0);
+    }
+
+    /// 回归：缓存目录可以选到用户已有的文件夹，清图片缓存时把里面的照片也删了
+    #[test]
+    fn clearing_covers_in_a_user_chosen_folder_leaves_the_users_files() {
+        let root = tempfile::tempdir().unwrap();
+        let images = root.path().join(media_cache::IMAGE_CACHE_DIR);
+        fs::create_dir_all(images.join("ab")).unwrap();
+        fs::create_dir_all(images.join("photos")).unwrap();
+        let cached =
+            ["ab/ab12.x.image", "ab/ab12.ready", "ab/ab34.part"].map(|name| images.join(name));
+        let owned = ["notes.txt", "photos/trip.jpg"].map(|name| images.join(name));
+        for path in cached.iter().chain(&owned) {
+            fs::write(path, b"1234").unwrap();
+        }
+
+        let in_use = media_cache::CacheInUse::default();
+        assert_eq!(clear_cache_target(&images, Some(root.path()), &in_use), 0);
+        assert!(cached.iter().all(|path| !path.exists()));
+        assert!(owned.iter().all(|path| path.is_file()));
+
+        let app_covers = tempfile::tempdir().unwrap();
+        fs::write(app_covers.path().join("legacy.jpg"), b"1234").unwrap();
+        clear_cache_target(app_covers.path(), Some(root.path()), &in_use);
+        assert!(!app_covers.path().join("legacy.jpg").exists());
+
+        // 默认的根目录就是应用缓存目录，同在里面的下载暂存、分享导出不是媒体缓存，要清干净
+        let shared = root.path().join("shared_media_exports");
+        fs::create_dir_all(&shared).unwrap();
+        fs::write(shared.join("song.flac"), b"1234").unwrap();
+        clear_cache_target(&shared, Some(root.path()), &in_use);
+        assert!(!shared.join("song.flac").exists());
+    }
+
+    /// 回归：目录里有指回自身的链接时，统计空间的遍历次数指数增长，存储管理一直转圈
+    #[cfg(unix)]
+    #[test]
+    fn links_back_to_a_parent_folder_do_not_multiply_the_scan() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("song.flac"), vec![0; 300]).unwrap();
+        for name in ["a", "b", "c"] {
+            std::os::unix::fs::symlink(root.path(), root.path().join(name)).unwrap();
+        }
+        let stats = scan_download_roots(&[root.path().to_path_buf()]);
+        assert_eq!((stats.music.size_bytes, stats.music.file_count), (300, 1));
+        let stats = stats_for_path(root.path(), &[]);
+        assert_eq!((stats.size_bytes, stats.file_count), (300, 1));
     }
 
     #[test]

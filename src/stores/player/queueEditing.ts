@@ -1,4 +1,4 @@
-import { computed } from 'vue'
+import { computed, toRaw } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { useListenTogetherStore } from '@/stores/listenTogether'
 import { resolvePlaybackQueueStartIndex } from '@/modules/playback/playbackQueue'
@@ -328,7 +328,8 @@ export function createQueueEditing(ctx: QueueEditingContext) {
 
   // 追加到队列末尾
   function addToQueueEnd(track: TrackInfo) {
-    if (!queue.value.find(t => t.id === track.id)) {
+    // 整张歌单逐首加入时每首都要查重，绕过响应式代理
+    if (!toRaw(queue.value).some(t => t.id === track.id)) {
       queue.value.push(track)
       if (shuffleEnabled.value) {
         shuffleBag.value.push(queue.value.length - 1)
@@ -363,6 +364,29 @@ export function createQueueEditing(ctx: QueueEditingContext) {
     shuffleFuture.value = shuffleFuture.value.map(remapIndex)
     queue.value = nextQueue
     useListenTogetherStore().reportQueueReorder()
+    savePlayerState()
+    maybePrefetchNext()
+    return true
+  }
+
+  /**
+   * 模组排好的队列，或者往后面补了几首。队列还和 `expected` 一样才换，正在放的那首接着放。
+   * 队列编号不变：还是用户放的那一个列表
+   */
+  function rearrangeQueue(expected: readonly TrackInfo[], arranged: readonly TrackInfo[]): boolean {
+    const keyOf = (track: TrackInfo) => `${track.id}|${track.playlistKey ?? ''}`
+    const current = currentTrack.value
+    const index = current ? arranged.findIndex(track => keyOf(track) === keyOf(current)) : -1
+    const unchanged = expected.length === queue.value.length
+      && expected.every((track, place) => keyOf(track) === keyOf(queue.value[place]))
+    if (index < 0 || !unchanged || queueSelectionNeedsPlayback.value) return false
+    // 等模组回答时用户可能刚改过歌曲信息或歌词，以队列里现在的为准
+    const latest = new Map(expected.map((track, place) => [track, queue.value[place]]))
+    queue.value = arranged.map(track => latest.get(track) ?? track)
+    queueIndex.value = index
+    shuffleHistory.value = []
+    shuffleFuture.value = []
+    if (shuffleEnabled.value) rebuildShuffleBag()
     savePlayerState()
     maybePrefetchNext()
     return true
@@ -417,7 +441,7 @@ export function createQueueEditing(ctx: QueueEditingContext) {
   return {
     queueDisplayIndices, queueDisplayCurrentIndex, createTrackCommit,
     toggleRepeatMode, playMode, cyclePlayMode, applyListenTogetherPlaybackMode, localPlaylistIdFor,
-    localPlaylistSourceAccess, playAll, shufflePlay, playQueueItem, addToQueueEnd, moveQueueItem, removeFromQueue, clearQueue,
+    localPlaylistSourceAccess, playAll, shufflePlay, playQueueItem, addToQueueEnd, moveQueueItem, rearrangeQueue, removeFromQueue, clearQueue,
   }
 }
 

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use super::archive::{
     self,
@@ -6,9 +6,10 @@ use super::archive::{
     LoadedArchive, PreparedArchive, RemoteArchive,
 };
 use super::github_api::{GitHubApiClient, GitHubArchiveProof, GitHubHead};
+use super::merge::{self, SyncBase};
 use super::models::{GitHubSyncConfig, SyncData, WebDavSyncConfig};
 use super::webdav_archive::{self, Lease, RemoteFile, WebDavArchiveClient};
-use super::{manager, merge, serializer};
+use super::{manager, serializer};
 use neri_common::error::{AppError, AppResult};
 
 const RETRIES: usize = 3;
@@ -306,7 +307,7 @@ async fn plan(
     local: &SyncData,
     snapshot: Option<&Snapshot>,
     last_sync_time: i64,
-    base: &HashMap<String, HashSet<String>>,
+    base: &SyncBase,
 ) -> AppResult<Plan> {
     if let Some(snapshot) = snapshot {
         snapshot.require_approval()?;
@@ -379,6 +380,7 @@ pub(super) async fn github(
             });
         };
         manager::ensure_local_playlist_epoch(epoch)?;
+        manager::note_publishing(local, &merged, &scope)?;
         let verified = snapshot
             .as_ref()
             .map(|snapshot| snapshot.paths.clone())
@@ -399,6 +401,7 @@ pub(super) async fn github(
             Ok(version) => {
                 // 远端已经改写，许可到此用完；后面的回读失败也不能留着它再升级一次
                 approval::consume("github", &target)?;
+                manager::confirm_published(local, &merged, &scope)?;
                 let committed = api
                     .get_file_at_ref(
                         &config.owner,
@@ -494,12 +497,21 @@ async fn webdav_with_epoch_guard(
                 api.put_objects(&prepared, observed, &verified, lease)
                     .await?;
                 require_unchanged_legacy_file(&api, lease, &remote).await?;
-                api.put_manifest(&prepared, observed, lease).await
+                manager::note_publishing(local, &merged, &scope)?;
+                let written = api.put_manifest(&prepared, observed, lease).await?;
+                let published = api.published_manifest(&prepared, lease).await;
+                let replaced =
+                    matches!(&published, Err(error) if webdav_archive::is_conflict(error));
+                // 除非刚写好就被别人覆盖，远端都已经改写，许可到此用完；
+                // 这次回读以及后面的核对、整理或解锁失败，也不能留着它再升级一次
+                if published.is_ok() || (written && !replaced) {
+                    approval::consume("webdav", &api.target())?;
+                    manager::confirm_published(local, &merged, &scope)?;
+                }
+                published
             };
             match publication.await {
                 Ok(published) => {
-                    // 远端已经改写，许可到此用完；后面的回读、整理或解锁失败也不能留着它再升级一次
-                    approval::consume("webdav", &api.target())?;
                     let loaded = archive::load(&published.content, |path| {
                         let api = &api;
                         let lease = lease.as_ref();
@@ -735,6 +747,12 @@ mod tests {
         LegacyDuringUpload,
         /// 新清单刚写好就被删掉，只剩原来的旧文件
         ManifestRemoved,
+        /// 清单写好了，第一次读回却失败
+        ReadBackFails,
+        /// 清单写好了，回应却在路上变成了错误
+        ResponseLost,
+        /// 服务器只是接受了清单，最后没有写成，第一次读回也失败
+        AcceptedButNotWritten,
     }
 
     /// 只有旧版单文件的 WebDAV 目录
@@ -769,6 +787,8 @@ mod tests {
         let (shutdown, mut stopped) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             let mut requests = Vec::new();
+            let mut manifest_sent = false;
+            let mut failed = false;
             loop {
                 let (mut socket, _) = tokio::select! {
                     accepted = tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept()) => {
@@ -815,6 +835,13 @@ mod tests {
                         Some(body) => ("200 OK", "ETag: W/\"fixture\"\r\n", body.clone()),
                         None => ("404 Not Found", "", Vec::new()),
                     },
+                    "PUT"
+                        if interference == Interference::AcceptedButNotWritten
+                            && !manifest_sent
+                            && path == archive::MANIFEST_FILE =>
+                    {
+                        ("202 Accepted", "", Vec::new())
+                    }
                     "PUT" => {
                         files.insert(path.to_string(), request[end..].to_vec());
                         ("201 Created", "", Vec::new())
@@ -823,12 +850,28 @@ mod tests {
                     "PROPFIND" => ("207 Multi-Status", "", COLLECTION.to_vec()),
                     _ => panic!("unexpected fixture method {method}"),
                 };
+                manifest_sent |= method == "PUT" && path == archive::MANIFEST_FILE;
+                let failing_method = match interference {
+                    Interference::ReadBackFails | Interference::AcceptedButNotWritten => "GET",
+                    Interference::ResponseLost => "PUT",
+                    _ => "",
+                };
+                let fails = manifest_sent
+                    && !failed
+                    && method == failing_method
+                    && path == archive::MANIFEST_FILE;
+                failed |= fails;
+                let (status, body) = if fails {
+                    ("502 Bad Gateway", Vec::new())
+                } else {
+                    (status, body)
+                };
                 let rewrites_source = match interference {
                     Interference::LegacyAfterFirstRead => method == "GET" && path == LEGACY_FILE,
                     Interference::LegacyDuringUpload => {
                         method == "PUT" && path != archive::MANIFEST_FILE
                     }
-                    Interference::Never | Interference::ManifestRemoved => false,
+                    _ => false,
                 };
                 // 发布函数自己会先读回一次，之后的核对才发现清单没了
                 if interference == Interference::ManifestRemoved
@@ -963,8 +1006,51 @@ mod tests {
                     };
                 assert!(error.starts_with(expected), "{error}");
             }
+            // 歌单名也已经发布出去，下次同步不能再当成本机单独改过名
+            let api = WebDavArchiveClient::new(&server.http, &server.config).unwrap();
+            let base = manager::load_base_snapshot(&format!("webdav-{}", api.scope())).unwrap();
+            assert_eq!(base.records.len(), library().playlists.len());
             server.finish().await;
         }
+    }
+
+    /// 名字已经写到远端、本机却收到错误，之后本机再改回旧名，或者别的设备再改名，都要以后改的为准
+    #[tokio::test]
+    async fn a_name_published_by_a_sync_that_reported_an_error_counts_as_synced() {
+        for interference in [Interference::ReadBackFails, Interference::ResponseLost] {
+            let (server, scope) = server_after_a_failed_rename(interference).await;
+            let renamed = named("new", 200);
+            if interference == Interference::ReadBackFails {
+                let base = manager::load_base_snapshot(&scope).unwrap();
+                let elsewhere = named("newest", 250);
+                let merged = merge::three_way_merge(&renamed, &elsewhere, 100, &base);
+                assert_eq!(names(&merged), ["newest"; 2]);
+            }
+
+            let renamed_back = named("old", 300);
+            let completed =
+                webdav_with_epoch_guard(&server.http, &server.config, &renamed_back, || Ok(()))
+                    .await
+                    .unwrap();
+            assert!(completed.uploaded);
+            assert_eq!(names(&completed.merged), ["old"; 2]);
+            assert_eq!(names(&completed.remote.unwrap()), ["new"; 2]);
+            server.finish().await;
+        }
+    }
+
+    /// 服务器回了成功，清单却没有写成：远端还是旧名，不能拿它盖掉本机的新名字
+    #[tokio::test]
+    async fn a_name_that_was_only_accepted_by_the_server_is_uploaded_again() {
+        let (server, _) = server_after_a_failed_rename(Interference::AcceptedButNotWritten).await;
+        let renamed = named("new", 200);
+        let completed = webdav_with_epoch_guard(&server.http, &server.config, &renamed, || Ok(()))
+            .await
+            .unwrap();
+        assert!(completed.uploaded);
+        assert_eq!(names(&completed.remote.unwrap()), ["old"; 2]);
+        assert_eq!(names(&completed.merged), ["new"; 2]);
+        server.finish().await;
     }
 
     #[tokio::test]
@@ -1070,8 +1156,8 @@ mod tests {
 
     /// Android 写出的 V5 归档，带有两条旧歌词候选
     fn android_v5_files() -> BTreeMap<String, Vec<u8>> {
-        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("src/sync/archive/fixtures/v5-android");
+        let directory =
+            std::path::Path::new(env!("NERI_CORE_DIR")).join("fixtures/sync/v5-android");
         std::fs::read_dir(directory)
             .unwrap()
             .map(|entry| entry.unwrap())
@@ -1137,7 +1223,7 @@ mod tests {
             (challenge.source_protocol, challenge.target_protocol),
             (4, 5)
         );
-        let error = match plan(&local, Some(&remote), 0, &HashMap::new()).await {
+        let error = match plan(&local, Some(&remote), 0, &SyncBase::default()).await {
             Ok(_) => panic!("an unconfirmed upgrade must stop the sync"),
             Err(error) => error.to_string(),
         };
@@ -1149,11 +1235,11 @@ mod tests {
         approval::approve_verified(&challenge, Some(&challenge)).unwrap();
         // 确认之后旧版设备又写了一次，说明并非每台设备都已更新，要重新确认
         let rewritten = remote_of(&local).await;
-        assert!(plan(&local, Some(&rewritten), 0, &HashMap::new())
+        assert!(plan(&local, Some(&rewritten), 0, &SyncBase::default())
             .await
             .is_err());
         assert!(
-            plan(&local, Some(&remote), 0, &HashMap::new())
+            plan(&local, Some(&remote), 0, &SyncBase::default())
                 .await
                 .is_err(),
             "the confirmation is gone once an older device has written again"
@@ -1161,17 +1247,64 @@ mod tests {
         approval::approve_verified(&challenge, Some(&challenge)).unwrap();
 
         // 内容没有变化也要改写，之后远端已经是 V5，不再询问也不再上传
-        let planned = plan(&remote.data, Some(&remote), 0, &HashMap::new())
+        let planned = plan(&remote.data, Some(&remote), 0, &SyncBase::default())
             .await
             .unwrap();
         let upgraded = snapshot_of(planned.upload.unwrap()).await;
         assert_eq!(upgraded.protocol, 5);
         assert!(upgraded.challenge.is_none());
-        let idle = plan(&planned.merged, Some(&upgraded), 0, &HashMap::new())
+        let idle = plan(&planned.merged, Some(&upgraded), 0, &SyncBase::default())
             .await
             .unwrap();
         assert!(idle.upload.is_none());
         approval::consume("github", &target).unwrap();
+    }
+
+    /// 歌单和里面那首歌都叫这个名字
+    fn named(name: &str, modified_at: i64) -> SyncData {
+        let mut data = library();
+        data.playlists[0].name = name.into();
+        data.playlists[0].songs = vec![SyncSong {
+            id: "1".into(),
+            name: "song".into(),
+            added_at: 1,
+            custom_name: Some(name.into()),
+            sync_metadata_version: crate::sync::models::CURRENT_SYNC_METADATA_VERSION,
+            ..Default::default()
+        }];
+        data.playlists[0].modified_at = modified_at;
+        data
+    }
+
+    fn names(data: &SyncData) -> [&str; 2] {
+        let playlist = &data.playlists[0];
+        [
+            &playlist.name,
+            playlist.songs[0].custom_name.as_deref().unwrap(),
+        ]
+    }
+
+    /// 两边原来都叫 old，本机在 200 改成 new，上传时服务器出错
+    async fn server_after_a_failed_rename(interference: Interference) -> (LegacyServer, String) {
+        let old = named("old", 50);
+        let prepared = archive::prepare(&old, None, None).unwrap();
+        let mut files: BTreeMap<_, _> = prepared.objects.into_iter().collect();
+        files.insert(archive::MANIFEST_FILE.into(), prepared.content);
+        let mut server = webdav_server(false, interference, files).await;
+        server.config.last_sync_time = 100;
+        let api = WebDavArchiveClient::new(&server.http, &server.config).unwrap();
+        let scope = format!("webdav-{}", api.scope());
+        crate::db::user_db()
+            .unwrap()
+            .write(|transaction| {
+                crate::sync::storage::save_base_snapshot(transaction, &old, &scope)
+            })
+            .unwrap();
+        let renamed = named("new", 200);
+        let failed =
+            webdav_with_epoch_guard(&server.http, &server.config, &renamed, || Ok(())).await;
+        assert!(failed.is_err());
+        (server, scope)
     }
 
     fn library() -> SyncData {
@@ -1189,7 +1322,7 @@ mod tests {
     /// 反复同步到不再需要上传；旧元数据的规整要占用头几轮
     async fn settle(mut local: SyncData, mut remote: Snapshot) -> (SyncData, Snapshot) {
         for _ in 0..5 {
-            let planned = plan(&local, Some(&remote), 0, &HashMap::new())
+            let planned = plan(&local, Some(&remote), 0, &SyncBase::default())
                 .await
                 .unwrap();
             local = planned.merged;
@@ -1225,7 +1358,7 @@ mod tests {
         let challenge = remote.challenge.clone().unwrap();
         approval::approve_verified(&challenge, Some(&challenge)).unwrap();
         let local = holding(candidate("2", "只有本机有的旧歌词"));
-        let planned = plan(&local, Some(&remote), 0, &HashMap::new())
+        let planned = plan(&local, Some(&remote), 0, &SyncBase::default())
             .await
             .unwrap();
         let published = snapshot_of(planned.upload.unwrap()).await;
@@ -1265,7 +1398,7 @@ mod tests {
             .unwrap()
             .push(serde_json::json!(kept));
         let candidates = |data: &SyncData| data.extensions[CANDIDATES].as_array().unwrap().len();
-        let idle = plan(&local, Some(&remote), 0, &HashMap::new())
+        let idle = plan(&local, Some(&remote), 0, &SyncBase::default())
             .await
             .unwrap();
         assert!(idle.upload.is_none());
@@ -1273,7 +1406,7 @@ mod tests {
 
         local.playlists[0].name = "改名后的歌单".into();
         local.playlists[0].modified_at += 1;
-        let changed = plan(&local, Some(&remote), 0, &HashMap::new())
+        let changed = plan(&local, Some(&remote), 0, &SyncBase::default())
             .await
             .unwrap();
         assert_eq!(candidates(&changed.merged), 3);

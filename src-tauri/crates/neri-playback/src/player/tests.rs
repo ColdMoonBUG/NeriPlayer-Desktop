@@ -131,54 +131,6 @@ fn android_alignment_output_selection_preserves_an_available_preference() {
 }
 
 #[test]
-fn output_device_watch_polls_on_playback_start_after_idle_updates() {
-    let (sender, receiver) = std::sync::mpsc::channel();
-    sender.send(false).unwrap();
-    sender.send(false).unwrap();
-    sender.send(true).unwrap();
-    let mut active = false;
-    let mut went_inactive = false;
-    assert!(super::wait_for_output_device_poll(
-        &receiver,
-        &mut active,
-        &mut went_inactive
-    ));
-    assert!(active);
-    assert!(went_inactive);
-}
-
-#[test]
-fn output_device_watch_does_not_poll_on_pause_or_duplicate_updates() {
-    let (sender, receiver) = std::sync::mpsc::channel();
-    sender.send(true).unwrap();
-    sender.send(false).unwrap();
-    drop(sender);
-    let mut active = true;
-    let mut went_inactive = false;
-    assert!(!super::wait_for_output_device_poll(
-        &receiver,
-        &mut active,
-        &mut went_inactive
-    ));
-    assert!(!active);
-    assert!(went_inactive);
-}
-
-#[test]
-fn output_device_watch_exits_when_the_controller_disconnects() {
-    let (sender, receiver) = std::sync::mpsc::channel();
-    drop(sender);
-    let mut active = false;
-    let mut went_inactive = false;
-    assert!(!super::wait_for_output_device_poll(
-        &receiver,
-        &mut active,
-        &mut went_inactive
-    ));
-    assert!(!went_inactive);
-}
-
-#[test]
 fn listed_devices_switch_output_only_when_the_target_changes() {
     let available = vec!["speaker".to_string(), "headphones".to_string()];
     assert_eq!(
@@ -269,6 +221,7 @@ fn local_file_release_waits_for_decoder_before_file_operations() {
         first_frame_ns: Arc::new(AtomicU64::new(0)),
         stretch_buffered: std::sync::atomic::AtomicUsize::new(0),
         effects: crate::effects::EffectsControl::new_shared(),
+        vocals: neri_neural::karaoke::Karaoke::new_shared().open_stream(48_000, 1, 1),
         loudness: crate::effects::TrackLoudness::new_shared(),
         gain_reset: std::sync::atomic::AtomicBool::new(false),
     });
@@ -370,6 +323,7 @@ fn local_file_release_does_not_wait_for_a_remote_worker() {
         first_frame_ns: Arc::new(AtomicU64::new(0)),
         stretch_buffered: std::sync::atomic::AtomicUsize::new(0),
         effects: crate::effects::EffectsControl::new_shared(),
+        vocals: neri_neural::karaoke::Karaoke::new_shared().open_stream(48_000, 1, 1),
         loudness: crate::effects::TrackLoudness::new_shared(),
         gain_reset: std::sync::atomic::AtomicBool::new(false),
     });
@@ -636,6 +590,7 @@ fn android_alignment_committed_decode_worker_survives_the_next_seek_generation()
         first_frame_ns: Arc::new(AtomicU64::new(0)),
         stretch_buffered: std::sync::atomic::AtomicUsize::new(0),
         effects: crate::effects::EffectsControl::new_shared(),
+        vocals: neri_neural::karaoke::Karaoke::new_shared().open_stream(48_000, 1, 1),
         loudness: crate::effects::TrackLoudness::new_shared(),
         gain_reset: std::sync::atomic::AtomicBool::new(false),
     });
@@ -726,6 +681,49 @@ fn surround_downmix_keeps_center_dialogue_and_never_clips() {
         super::Downmix::new(6, 6).is_none(),
         "输出声道够多时直接映射"
     );
+}
+
+#[test]
+fn a_stream_that_will_be_cached_names_its_entry() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache =
+        crate::remote::RemoteAudioCache::new(directory.path().to_path_buf(), "song", 0, None, 0)
+            .unwrap();
+    let buffer = crate::growing::GrowingAudioBuffer::new();
+    let source = AudioSource::growing(buffer.reader(), 0);
+    assert_eq!(source.cache_entry_id(), None);
+    buffer.will_be_cached_as(&cache);
+    assert_eq!(source.cache_entry_id().as_deref(), Some(cache.entry_id()));
+}
+
+#[test]
+fn only_a_fading_song_overlaps_the_next_one() {
+    let crossfade = |fade_out_ms| super::PlayTransition::Crossfade {
+        fade_out_ms,
+        fade_in_ms: 500,
+    };
+    assert!(crossfade(500).overlaps_previous());
+    assert!(!crossfade(0).overlaps_previous());
+    assert!(!super::PlayTransition::Replace.overlaps_previous());
+
+    // 上一首自然放完或暂停以后没有声音可以淡出，按平常起播
+    let left = Duration::from_secs(2);
+    assert_eq!(crossfade(500).sounds_within(Duration::ZERO), None);
+    assert_eq!(crossfade(500).sounds_within(left), Some(Duration::ZERO));
+    let replace = super::PlayTransition::Replace;
+    assert_eq!(replace.sounds_within(Duration::ZERO), None);
+    assert_eq!(replace.sounds_within(left), Some(left - super::HANDOVER));
+}
+
+#[test]
+fn what_is_left_to_hear_depends_on_the_speed_and_the_pause() {
+    let shared = gated_shared(48_000);
+    shared.paused.store(false, Ordering::Release);
+    assert_eq!(shared.audible_left(), Duration::from_secs(1));
+    shared.speed.store(2.0);
+    assert_eq!(shared.audible_left(), Duration::from_millis(500));
+    shared.paused.store(true, Ordering::Release);
+    assert_eq!(shared.audible_left(), Duration::ZERO);
 }
 
 #[test]
@@ -948,7 +946,11 @@ fn known_duration_clamps_seek() {
     assert_eq!(clamp_position(20_000, 0), 20_000);
 }
 
-fn render_test_shared(channels: usize, capacity_samples: usize) -> Arc<super::PlaybackShared> {
+pub(super) fn render_test_shared(
+    channels: usize,
+    capacity_samples: usize,
+) -> Arc<super::PlaybackShared> {
+    let effects = crate::effects::EffectsControl::new_shared();
     Arc::new(super::PlaybackShared {
         ring: Arc::new(crate::buffered::PcmRing::new(capacity_samples)),
         channels,
@@ -967,7 +969,8 @@ fn render_test_shared(channels: usize, capacity_samples: usize) -> Arc<super::Pl
         device_lost: std::sync::atomic::AtomicBool::new(false),
         first_frame_ns: Arc::new(AtomicU64::new(0)),
         stretch_buffered: std::sync::atomic::AtomicUsize::new(0),
-        effects: crate::effects::EffectsControl::new_shared(),
+        vocals: effects.karaoke.open_stream(48_000, channels, channels),
+        effects,
         loudness: crate::effects::TrackLoudness::new_shared(),
         gain_reset: std::sync::atomic::AtomicBool::new(false),
     })
@@ -2028,8 +2031,11 @@ fn remote_cache_entry_follows_the_committed_session() {
         .complete_start(started, 8, "__remote__".into())
         .unwrap();
     assert_eq!(player.current_cache_entry.as_deref(), Some("ab12"));
+    assert!(!player.plays_growing_stream());
     player.stop();
     assert!(player.current_cache_entry.is_none());
+    player.current_path = Some(super::GROWING_PATH.into());
+    assert!(player.plays_growing_stream());
 }
 
 #[test]
@@ -2303,6 +2309,28 @@ fn shared_buffer_follows_the_platform_and_output_path() {
     }
 }
 
+/// 声音服务器的 ALSA 插件只接受整数个周期，cpal 的周期是缓冲的 1/4 向下取整（#175）
+#[cfg(target_os = "linux")]
+#[test]
+fn sound_server_buffer_is_a_whole_number_of_periods_at_every_rate() {
+    let base = cpal::StreamConfig {
+        channels: 2,
+        sample_rate: cpal::SampleRate(44_100),
+        buffer_size: cpal::BufferSize::Default,
+    };
+    let frames = |rate| match super::shared_stream_config(&base, rate, true).buffer_size {
+        cpal::BufferSize::Fixed(frames) => frames,
+        cpal::BufferSize::Default => panic!("{rate} Hz lost its fixed buffer"),
+    };
+    assert_eq!(frames(22_050), 4_408);
+    assert_eq!(frames(11_025), 2_204);
+    for rate in 8_000..=192_000 {
+        let buffer = frames(rate);
+        assert_eq!(buffer % (buffer / 4), 0, "{rate} Hz");
+        assert!(rate * 200 / 1_000 - buffer < 4, "{rate} Hz");
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn running_sound_servers_are_found_by_their_sockets() {
@@ -2394,17 +2422,14 @@ fn removal_signal_waits_for_the_fade_in_commit_across_a_seek() {
 #[test]
 fn quick_pause_and_resume_is_reported_so_the_sink_baseline_resets() {
     // 播放中暂停又在空闲轮询前恢复：等待函数只在恢复时返回，但要告诉调用方暂停过
+    use super::device_changes::{PollSchedule, WatchEvent};
     let (sender, receiver) = std::sync::mpsc::channel();
-    sender.send(false).unwrap();
-    sender.send(true).unwrap();
-    let mut active = true;
-    let mut went_inactive = false;
-    assert!(super::wait_for_output_device_poll(
-        &receiver,
-        &mut active,
-        &mut went_inactive
-    ));
-    assert!(active && went_inactive);
+    sender.send(WatchEvent::Playing(false)).unwrap();
+    sender.send(WatchEvent::Playing(true)).unwrap();
+    let mut schedule = PollSchedule::new(false);
+    schedule.playing = true;
+    assert!(schedule.wait(&receiver));
+    assert!(schedule.playing && schedule.went_inactive);
 
     let mut watch = super::SoundServerSinkWatch::default();
     assert!(!watch.observe(true, || Some("bluez".into()), || unreachable!()));
@@ -2933,4 +2958,67 @@ fn a_lost_output_of_a_superseded_track_is_dropped() {
     );
     assert!(current.is_none());
     assert!(shared.cancelled.load(Ordering::Acquire));
+}
+
+/// 换设备失败、原设备也恢复不了：空壳会话要丢掉并上报，否则界面显示播放中却一直没有声音
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[test]
+fn a_session_left_without_any_output_is_dropped_and_reported() {
+    let released_session = |generation| super::PlaybackSession {
+        source: AudioSource::Bytes(Arc::from(Vec::new()), 0),
+        stream: super::OutputStream::Released,
+        output_id: super::next_output_id(),
+        output_format: super::OutputFormatInfo::shared(48_000, 1, cpal::SampleFormat::F32, false),
+        shared: render_test_shared(1, 8),
+        worker: None,
+        duration_ms: 1_000,
+        audio_info: Default::default(),
+        playback_generation: generation,
+    };
+    let lost = super::OutputSessionLostSignal::default();
+    let playback_generation = AtomicU64::new(7);
+
+    let mut current = Some(released_session(7));
+    super::drop_released_session(&mut current, &playback_generation, &lost);
+    assert!(current.is_none());
+    assert_eq!(lost.lock().unwrap().take(), Some(7));
+
+    // 新的播放请求已经发出：旧会话照样丢掉，但不再上报
+    let mut current = Some(released_session(6));
+    super::drop_released_session(&mut current, &playback_generation, &lost);
+    assert!(current.is_none());
+    assert_eq!(*lost.lock().unwrap(), None);
+}
+
+/// 解码线程恰好在欠载判断与置位之间结束时，最后一次更新已经过去，不能停在缓冲里等不会再来的数据
+#[test]
+fn decoding_that_ends_while_an_underrun_is_recorded_does_not_stall_the_track() {
+    let shared = render_test_shared(1, 8);
+    shared.buffer_target_frames.store(1_000, Ordering::Release);
+    // 输出回调已经看过 finished == false，轮到它置位之前解码线程先结束了
+    shared.finish();
+    shared.enter_buffering();
+    assert!(!shared.buffering.load(Ordering::Acquire));
+
+    // 没结束时照常进入缓冲，等数据攒够
+    shared.finished.store(false, Ordering::Release);
+    shared.enter_buffering();
+    assert!(shared.buffering.load(Ordering::Acquire));
+}
+
+/// seek 等不到结果时必须把它作废，否则音频线程一直卡在读取里，后面的暂停、切歌都不生效
+#[test]
+fn a_seek_that_times_out_is_cancelled() {
+    let (mut player, _commands) = player_without_output(8);
+    let request = player.request_seek(60, 8).unwrap();
+    assert!(request.token.is_current());
+    let error = super::wait_for_seek_within(&request, Duration::from_millis(10)).unwrap_err();
+    assert!(error.to_string().contains("timeout"), "{error}");
+    assert!(!request.token.is_current(), "读取要能立刻中断");
+
+    // 已经有更新的 seek 时只放弃自己，不影响新的
+    let older = player.request_seek(70, 8).unwrap();
+    let newer = player.request_seek(80, 8).unwrap();
+    assert!(super::wait_for_seek_within(&older, Duration::from_millis(10)).is_err());
+    assert!(newer.token.is_current());
 }

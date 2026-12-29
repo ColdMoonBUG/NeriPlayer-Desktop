@@ -7,6 +7,7 @@ import { normalizeDesktopLyricsStyle, sanitizeFontFamily, type DesktopLyricsStyl
 import { normalizeShortcutBindings, type ShortcutBindings } from '@/modules/shortcuts/bindings'
 import { migrateLegacyAudioEffects, normalizeAudioEffectsSettings, type AudioEffectsSettings } from '@/modules/audioEffects/model'
 import { DEFAULT_LYRIC_SOURCES, type DefaultLyricSource } from '@/modules/lyrics/lyricSourcePreference'
+import { normalizeKaraokeSettings, type KaraokeSettings } from '@/modules/neural/karaoke'
 import { normalizeUiScale, UI_SCALE_DEFAULT, UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_STEP } from '@/modules/settings/uiScaleRange'
 import { normalizeTextScale, TEXT_SCALE_DEFAULT } from '@/modules/settings/textScale'
 import { BACKGROUND_TINT_DEFAULT, BACKGROUND_TINT_STRENGTH_DEFAULT, clampTintStrength, normalizeBackgroundTint } from '@/utils/theme/cleanScheme'
@@ -112,6 +113,8 @@ export interface AppSettings {
   advancedLyrics: boolean
   /** 有逐字结果时优先用；关闭后不再用 AMLL/酷狗补逐字（Android prefer_word_timed_lyrics） */
   preferWordTimedLyrics: boolean
+  /** 播放时在本机听歌，给只有整行时间的歌词补上逐字时间（Android lyric_word_alignment）；要先下载模型 */
+  lyricWordAlignmentEnabled: boolean
   /** 播放时优先尝试的歌词源，找不到时回退自动（Android default_lyric_source） */
   defaultLyricSource: DefaultLyricSource
   dynamicBackground: boolean
@@ -143,6 +146,8 @@ export interface AppSettings {
   neteasePlayHistorySyncEnabled: boolean
   /** 播放进度计入 B 站观看历史（Android bili_play_history_sync_enabled），默认关 */
   biliPlayHistorySyncEnabled: boolean
+  /** 听歌记录同步到自建音乐服务器 */
+  serverPlayHistorySyncEnabled: boolean
   bypassProxy: boolean
   /** 自定义代理 `http://host:port` / `socks5://host:port`，空串为关闭（Android network_proxy_endpoint） */
   networkProxyEndpoint: string
@@ -193,6 +198,8 @@ export interface AppSettings {
   equalizerPresetId: string
   equalizerBands: number[]
   desktopLyrics: DesktopLyricsStyle
+  /** 卡拉 OK 的两路响度、模型和性能模式；开关只在本次运行有效，不在这里 */
+  karaoke: KaraokeSettings
   /** 快捷键改键，只存与默认不同的项 */
   shortcutBindings: ShortcutBindings
   /** 系统级全局快捷键总开关 */
@@ -310,6 +317,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   coverStyle: 'card',
   advancedLyrics: true,
   preferWordTimedLyrics: true,
+  lyricWordAlignmentEnabled: false,
   defaultLyricSource: 'automatic',
   dynamicBackground: true,
   colorMode: 'cover',
@@ -332,6 +340,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   neteaseLocalSourceFallback: false,
   neteasePlayHistorySyncEnabled: false,
   biliPlayHistorySyncEnabled: false,
+  serverPlayHistorySyncEnabled: false,
   bypassProxy: true,
   networkProxyEndpoint: '',
   networkDohEndpoint: '',
@@ -375,6 +384,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   equalizerPresetId: 'flat',
   equalizerBands: [0, 0, 0, 0, 0],
   desktopLyrics: normalizeDesktopLyricsStyle(null),
+  karaoke: normalizeKaraokeSettings(null),
   showMenuBarLyrics: false,
   shortcutBindings: { local: {}, global: {} },
   globalShortcutsEnabled: false,
@@ -658,6 +668,7 @@ function normalizeSnapshot(input: unknown): AppSettings {
   // 旧 EQ 已转入 native DSP，关闭旧开关避免两套滤波器叠加
   result.equalizerEnabled = false
   result.desktopLyrics = normalizeDesktopLyricsStyle(result.desktopLyrics)
+  result.karaoke = normalizeKaraokeSettings(result.karaoke)
   result.shortcutBindings = normalizeShortcutBindings(result.shortcutBindings)
   return result
 }
@@ -807,6 +818,7 @@ export const useSettingsStore = defineStore('settings', () => {
   const coverStyle = ref<CoverStyle>(initial.coverStyle)
   const advancedLyrics = ref(initial.advancedLyrics)
   const preferWordTimedLyrics = ref(initial.preferWordTimedLyrics)
+  const lyricWordAlignmentEnabled = ref(initial.lyricWordAlignmentEnabled)
   const defaultLyricSource = ref<DefaultLyricSource>(initial.defaultLyricSource)
   const dynamicBackground = ref(initial.dynamicBackground)
   const colorMode = ref<ColorMode>(initial.colorMode)
@@ -829,6 +841,7 @@ export const useSettingsStore = defineStore('settings', () => {
   const neteaseLocalSourceFallback = ref(initial.neteaseLocalSourceFallback)
   const neteasePlayHistorySyncEnabled = ref(initial.neteasePlayHistorySyncEnabled)
   const biliPlayHistorySyncEnabled = ref(initial.biliPlayHistorySyncEnabled)
+  const serverPlayHistorySyncEnabled = ref(initial.serverPlayHistorySyncEnabled)
   const bypassProxy = ref(initial.bypassProxy)
   const networkProxyEndpoint = ref(initial.networkProxyEndpoint)
   const networkDohEndpoint = ref(initial.networkDohEndpoint)
@@ -872,6 +885,7 @@ export const useSettingsStore = defineStore('settings', () => {
   const equalizerPresetId = ref(initial.equalizerPresetId)
   const equalizerBands = ref([...initial.equalizerBands])
   const desktopLyrics = ref<DesktopLyricsStyle>(initial.desktopLyrics)
+  const karaoke = ref<KaraokeSettings>(initial.karaoke)
   const showMenuBarLyrics = ref(initial.showMenuBarLyrics)
   const shortcutBindings = ref<ShortcutBindings>(initial.shortcutBindings)
   const globalShortcutsEnabled = ref(initial.globalShortcutsEnabled)
@@ -887,14 +901,14 @@ export const useSettingsStore = defineStore('settings', () => {
     localLibrarySortBy, localLibrarySortDescending, showTranslation,
     showRomanization, lyricBlur, lyricBlurAmount, lyricEmphasisThresholdMs, cloudMusicOffset, qqMusicOffset, kugouOffset, lrclibOffset,
     amllTtmlOffset, biliCcSubtitleOffset, biliCcSubtitleEnabled, biliCcSubtitleLanguage, biliCcSubtitleAiFallback, coverStyle,
-    advancedLyrics, preferWordTimedLyrics, defaultLyricSource, dynamicBackground, colorMode, audioReactive,
+    advancedLyrics, preferWordTimedLyrics, lyricWordAlignmentEnabled, defaultLyricSource, dynamicBackground, colorMode, audioReactive,
     lowPerformanceMode, coverBlurBg,
     coverBlurAmount, coverBlurDarken, neteaseQuality, qqMusicQuality,
     youtubeQuality, biliQuality, bypassProxy, networkProxyEndpoint, networkDohEndpoint,
     internationalizationEnabled, exploreSearchHistoryEnabled,
     youtubePlaybackSource, youtubeContentLanguage, youtubeContentCountry, youtubeHideExplicit, youtubeHideMusicVideos,
     neteaseAutoSourceSwitch, neteaseLocalSourceFallback, qqAutoSourceSwitch,
-    neteasePlayHistorySyncEnabled, biliPlayHistorySyncEnabled,
+    neteasePlayHistorySyncEnabled, biliPlayHistorySyncEnabled, serverPlayHistorySyncEnabled,
     backgroundImageUri, backgroundImageBlur, backgroundImageAlpha, backgroundImageDim, enhancedAdvancedBlur,
     enhancedAdvancedBlurRadius, devModeEnabled,
     logToFile, logLevel,
@@ -904,7 +918,7 @@ export const useSettingsStore = defineStore('settings', () => {
     downloadYoutubeQuality, downloadBiliQuality,
     ltAllowMemberControl, ltAutoPauseOnMemberChange, ltShareAudioLinks, volume, audioOutputDevice, audioExclusiveMode,
     playbackSpeed, playbackPitch, vinylEffectEnabled, audioEffects, loudnessGainMb, equalizerEnabled, equalizerPresetId,
-    equalizerBands, desktopLyrics, showMenuBarLyrics, shortcutBindings, globalShortcutsEnabled,
+    equalizerBands, desktopLyrics, karaoke, showMenuBarLyrics, shortcutBindings, globalShortcutsEnabled,
   }
 
   const isHydrated = ref(false)
@@ -1028,12 +1042,12 @@ export const useSettingsStore = defineStore('settings', () => {
     lyricBlur, lyricBlurAmount, lyricEmphasisThresholdMs,
     cloudMusicOffset, qqMusicOffset, kugouOffset, lrclibOffset, amllTtmlOffset,
     biliCcSubtitleOffset, biliCcSubtitleEnabled, biliCcSubtitleLanguage, biliCcSubtitleAiFallback,
-    advancedLyrics, preferWordTimedLyrics, defaultLyricSource, dynamicBackground,
+    advancedLyrics, preferWordTimedLyrics, lyricWordAlignmentEnabled, defaultLyricSource, dynamicBackground,
     colorMode, audioReactive, lowPerformanceMode, coverBlurBg, coverBlurAmount, coverBlurDarken,
     neteaseQuality, qqMusicQuality, youtubeQuality, biliQuality, bypassProxy, networkProxyEndpoint, networkDohEndpoint,
     youtubePlaybackSource, youtubeContentLanguage, youtubeContentCountry, youtubeHideExplicit, youtubeHideMusicVideos,
     neteaseAutoSourceSwitch, neteaseLocalSourceFallback, qqAutoSourceSwitch,
-    neteasePlayHistorySyncEnabled, biliPlayHistorySyncEnabled,
+    neteasePlayHistorySyncEnabled, biliPlayHistorySyncEnabled, serverPlayHistorySyncEnabled,
     internationalizationEnabled, exploreSearchHistoryEnabled, backgroundImageUri, backgroundImageBlur,
     backgroundImageAlpha, backgroundImageDim, enhancedAdvancedBlur, enhancedAdvancedBlurRadius,
     devModeEnabled, logToFile, logLevel, maxCacheSize, downloadNameTemplate,
@@ -1042,7 +1056,7 @@ export const useSettingsStore = defineStore('settings', () => {
     downloadFollowPlaybackQuality, downloadNeteaseQuality, downloadQqMusicQuality,
     downloadYoutubeQuality, downloadBiliQuality,
     ltAutoPauseOnMemberChange, ltShareAudioLinks, volume, audioOutputDevice, audioExclusiveMode, playbackSpeed, playbackPitch, vinylEffectEnabled, audioEffects,
-    loudnessGainMb, equalizerEnabled, equalizerPresetId, equalizerBands, desktopLyrics, showMenuBarLyrics,
+    loudnessGainMb, equalizerEnabled, equalizerPresetId, equalizerBands, desktopLyrics, karaoke, showMenuBarLyrics,
     shortcutBindings, globalShortcutsEnabled,
   }
 })

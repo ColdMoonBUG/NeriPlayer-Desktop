@@ -32,9 +32,10 @@ const TEXT_SCALE_STEP: i32 = 5;
 const BACKGROUND_TINT_DEFAULT: &str = "accent";
 const BACKGROUND_TINT_STRENGTH_DEFAULT: i32 = 12;
 /// 媒体库标签的持久化标识，与前端 src/modules/library/libraryTabOrder.ts 的 LIBRARY_TAB_KEYS 一致
-const LIBRARY_TAB_KEYS: [&str; 6] = [
+const LIBRARY_TAB_KEYS: [&str; 7] = [
     "local",
     "favorite",
+    "my_music",
     "downloads",
     "netease",
     "bilibili",
@@ -221,6 +222,8 @@ pub struct AppSettings {
     pub netease_play_history_sync_enabled: bool,
     /// 播放进度计入 B 站观看历史（对齐 Android bili_play_history_sync_enabled），默认关
     pub bili_play_history_sync_enabled: bool,
+    /// 收听计入自建音乐服务器的播放记录，默认关
+    pub server_play_history_sync_enabled: bool,
     pub bypass_proxy: bool,
     /// 自定义代理（`http://` 或 `socks5://` 加主机和端口），空串为关闭（Android network_proxy_endpoint）
     pub network_proxy_endpoint: String,
@@ -280,6 +283,10 @@ pub struct AppSettings {
     /// 桌面歌词外观（字体、颜色、布局、锁定、窗口位置……），逐项规整在前端
     /// normalizeDesktopLyricsStyle；这里只保证是对象且不过大
     pub desktop_lyrics: serde_json::Value,
+    /// 卡拉 OK 的响度、模型和性能模式，逐项规整在前端 normalizeKaraokeSettings
+    pub karaoke: serde_json::Value,
+    /// 自动对齐逐字歌词（对齐 Android lyric_word_alignment），首次要下载模型，默认关
+    pub lyric_word_alignment_enabled: bool,
     /// macOS 菜单栏歌词独立于桌面歌词窗口，默认关闭以免占用菜单栏空间
     pub show_menu_bar_lyrics: bool,
     /// 快捷键改键：{ local: {动作: 组合键}, global: {...} }，只存与默认不同的项，
@@ -290,6 +297,7 @@ pub struct AppSettings {
 }
 
 const MAX_DESKTOP_LYRICS_STYLE_BYTES: usize = 16 * 1024;
+const MAX_KARAOKE_BYTES: usize = 4 * 1024;
 const MAX_SHORTCUT_BINDINGS_BYTES: usize = 8 * 1024;
 
 fn legacy_audio_effects_settings() -> AudioEffectsSettings {
@@ -515,6 +523,7 @@ impl Default for AppSettings {
             netease_local_source_fallback: false,
             netease_play_history_sync_enabled: false,
             bili_play_history_sync_enabled: false,
+            server_play_history_sync_enabled: false,
             bypass_proxy: true,
             network_proxy_endpoint: String::new(),
             network_doh_endpoint: String::new(),
@@ -558,6 +567,8 @@ impl Default for AppSettings {
             equalizer_preset_id: "flat".into(),
             equalizer_bands: vec![0; EQUALIZER_BAND_COUNT],
             desktop_lyrics: serde_json::Value::Object(serde_json::Map::new()),
+            karaoke: serde_json::Value::Object(serde_json::Map::new()),
+            lyric_word_alignment_enabled: false,
             show_menu_bar_lyrics: false,
             shortcut_bindings: serde_json::Value::Object(serde_json::Map::new()),
             global_shortcuts_enabled: false,
@@ -670,6 +681,11 @@ impl AppSettings {
             serde_json::to_vec(&self.desktop_lyrics).map_or(usize::MAX, |bytes| bytes.len());
         if !self.desktop_lyrics.is_object() || style_bytes > MAX_DESKTOP_LYRICS_STYLE_BYTES {
             self.desktop_lyrics = serde_json::Value::Object(serde_json::Map::new());
+        }
+        let karaoke_bytes =
+            serde_json::to_vec(&self.karaoke).map_or(usize::MAX, |bytes| bytes.len());
+        if !self.karaoke.is_object() || karaoke_bytes > MAX_KARAOKE_BYTES {
+            self.karaoke = serde_json::Value::Object(serde_json::Map::new());
         }
         let bindings_bytes =
             serde_json::to_vec(&self.shortcut_bindings).map_or(usize::MAX, |bytes| bytes.len());
@@ -926,7 +942,7 @@ fn normalize_font_family(value: &str) -> String {
         .collect()
 }
 
-/// 只留认得的标签并去重；不认得的（如 Android 的 my_music）丢掉，前端按默认顺序补齐其余标签
+/// 只留认得的标签并去重；不认得的（别的版本新增的）丢掉，前端按默认顺序补齐其余标签
 fn normalize_library_tab_order(order: &[String]) -> Vec<String> {
     let mut keys: Vec<String> = Vec::new();
     for key in order.iter().map(|key| key.trim()) {
@@ -1029,17 +1045,20 @@ mod tests {
         assert!(defaults.library_tab_order.is_empty());
 
         let mut settings: super::AppSettings = serde_json::from_value(serde_json::json!({
-            "libraryTabOrder": [" favorite ", "my_music", "bilibili", "favorite", 7, null],
+            "libraryTabOrder": ["my_music", " favorite ", "unknown_tab", "bilibili", "favorite", 7, null],
             "defaultScreen": "library"
         }))
         .unwrap();
         settings.normalize();
-        assert_eq!(settings.library_tab_order, vec!["favorite", "bilibili"]);
+        assert_eq!(
+            settings.library_tab_order,
+            vec!["my_music", "favorite", "bilibili"]
+        );
 
         let serialized = serde_json::to_value(&settings).unwrap();
         assert_eq!(
             serialized["libraryTabOrder"],
-            serde_json::json!(["favorite", "bilibili"])
+            serde_json::json!(["my_music", "favorite", "bilibili"])
         );
         let reloaded: super::AppSettings = serde_json::from_value(serialized).unwrap();
         assert_eq!(reloaded, settings);
@@ -1783,15 +1802,18 @@ mod tests {
         let old: AppSettings = serde_json::from_str("{}").expect("old settings");
         assert!(!old.netease_play_history_sync_enabled);
         assert!(!old.bili_play_history_sync_enabled);
+        assert!(!old.server_play_history_sync_enabled);
 
         let settings: AppSettings = serde_json::from_value(serde_json::json!({
             "neteasePlayHistorySyncEnabled": true,
             "biliPlayHistorySyncEnabled": true,
+            "serverPlayHistorySyncEnabled": true,
         }))
         .expect("play history settings");
         let json = serde_json::to_value(settings.normalized()).expect("settings");
         assert_eq!(json["neteasePlayHistorySyncEnabled"], true);
         assert_eq!(json["biliPlayHistorySyncEnabled"], true);
+        assert_eq!(json["serverPlayHistorySyncEnabled"], true);
     }
 
     #[test]
@@ -1952,6 +1974,32 @@ mod tests {
             };
             settings.normalize();
             assert_eq!(settings.desktop_lyrics, serde_json::json!({}));
+        }
+    }
+
+    #[test]
+    fn karaoke_settings_are_kept_as_an_object_and_bounded() {
+        let missing: AppSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(missing.karaoke, serde_json::json!({}));
+        assert!(!missing.lyric_word_alignment_enabled);
+        let mut kept: AppSettings = serde_json::from_value(serde_json::json!({
+            "karaoke": { "vocalLevel": 0.3, "tier": "ultra" },
+            "lyricWordAlignmentEnabled": true,
+        }))
+        .unwrap();
+        kept.normalize();
+        assert_eq!(kept.karaoke["tier"], "ultra");
+        assert!(kept.lyric_word_alignment_enabled);
+        for bad in [
+            serde_json::json!(1),
+            serde_json::json!({ "tier": "x".repeat(5_000) }),
+        ] {
+            let mut settings = AppSettings {
+                karaoke: bad,
+                ..AppSettings::default()
+            };
+            settings.normalize();
+            assert_eq!(settings.karaoke, serde_json::json!({}));
         }
     }
 

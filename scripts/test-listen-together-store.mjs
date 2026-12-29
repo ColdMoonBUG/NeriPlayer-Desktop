@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import { readdir, readFile } from 'node:fs/promises'
 import * as vue from 'vue'
 import ts from 'typescript'
+import { loadServerModules } from './server-module-loader.mjs'
+import { loadSourceModules } from './source-module-loader.mjs'
 
 const sourceRoot = new URL('../src/stores/listenTogether/', import.meta.url)
 const indexSource = await readFile(new URL('index.ts', sourceRoot), 'utf8')
@@ -295,8 +297,10 @@ async function harness(options = {}) {
     '@/stores/toast': { useToastStore: () => ({ error: message => toasts.push(message), show: message => notices.push(message), success() {} }) },
     '@/i18n': { default: { global: { t: key => key } } },
     '@/utils/logger': { createLogger: () => Object.fromEntries(['debug', 'warn', 'error'].map(level => [level, (...args) => logs.push({ level, args })])) },
+    '@/utils/compat/uuid': { randomUuid: () => crypto.randomUUID() },
     '@/modules/playback/playbackQueue': playbackQueue,
     '@/modules/playback/streamTrust': await loadHelper(new URL('../../modules/playback/streamTrust.ts', sourceRoot)),
+    ...loadServerModules(),
     ...helperDependencies,
     timers, storage: { getItem: () => '11111111-1111-4111-8111-111111111111', setItem() {} },
   }
@@ -547,6 +551,75 @@ await test('remote mode updates after a local command do not echo back as member
   assert.ok(!h.commands.slice(baseline).some(entry => entry.command === 'lt_send_event'),
     'synchronous room queue and mode writes must not be reported as local controls')
 })
+
+/** 房主暂停在第一首；返回取之后发给房间的事件的函数 */
+async function pausedHost(h) {
+  h.player.queue.push(mapper.ltTrackToTrackInfo(wireTrack(1)), mapper.ltTrackToTrackInfo(wireTrack(2)))
+  h.player.queueIndex = 0
+  h.player.currentTrack = h.player.queue[0]
+  await h.create()
+  await h.message({ type: 'welcome', role: 'controller', state: room([wireTrack(1), wireTrack(2)]) })
+  await h.timers.advance(4_000)
+  h.player.isPlaying = false
+  await flush()
+  let seen = h.commands.length
+  return () => {
+    const events = h.commands.slice(seen).filter(entry => entry.command === 'lt_send_event').map(entry => entry.args.event)
+    seen = h.commands.length
+    return events
+  }
+}
+const memberRequest = (h, type) => h.message({ type: 'member_control_requested', track: wireTrack(1),
+  causedBy: { userUuid: 'listener', type, eventId: `member-${type}` } })
+const hostTest = (name, run) => test(name, Object.assign(run, { options: { role: 'controller' } }))
+
+// 暂停中换音质、地址失效后，继续播放要重新装载，可能失败或自动换到下一首：只能把房主的实际情况告诉房间
+for (const [outcome, applyResume, expected] of [
+  ['plays', player => { player.isPlaying = true }, ['PLAY', 'netease:1', 'playing']],
+  ['fails to load', () => {}, ['HEARTBEAT', 'netease:1', 'paused']],
+  ['moves on to the next song', player => {
+    Object.assign(player, { queueIndex: 1, currentTrack: player.queue[1], isPlaying: true })
+  }, ['SET_TRACK', 'netease:2', true]],
+]) {
+  await hostTest(`a member play request reports the real state when the controller ${outcome}`, async h => {
+    const sent = await pausedHost(h)
+    h.player.resume = async () => { applyResume(h.player) }
+    await memberRequest(h, 'REQUEST_PLAY')
+    await flush()
+    assert.deepEqual(sent().map(event => [event.type, event.track.stableKey, event.state ?? event.shouldPlay]), [expected])
+  })
+}
+
+await hostTest('a member play request does not announce a load the controller has yet to finish', async h => {
+  const sent = await pausedHost(h)
+  const load = deferred()
+  h.playGates.push(load)
+  void h.player.play(h.player.currentTrack, 'local', 0)
+  await flush()
+  await memberRequest(h, 'REQUEST_PLAY')
+  await flush()
+  assert.equal(h.player.isLoadingAudio, true)
+  assert.deepEqual(sent().map(event => event.type), [])
+  load.resolve()
+  await flush()
+  assert.deepEqual(sent().map(event => event.type), ['PLAY'])
+})
+
+for (const [request, command, expected] of [['REQUEST_PAUSE', 'resume', 'PLAY'], ['REQUEST_PLAY', 'pause', 'PAUSE']]) {
+  await hostTest(`a controller ${command} is still reported after a member ${request}`, async h => {
+    const sent = await pausedHost(h)
+    await h.player.resume('local')
+    if (request === 'REQUEST_PLAY') await h.player.pause('local')
+    await flush()
+    await h.timers.advance(4_000)
+    await memberRequest(h, request)
+    await h.timers.advance(4_000)
+    sent()
+    await h.player[command]('local')
+    await flush()
+    assert.deepEqual(sent().map(event => event.type), [expected])
+  })
+}
 
 for (const requestType of ['REQUEST_SET_TRACK', 'REQUEST_SET_QUEUE']) {
   const supersededMemberLoad = async h => {
@@ -995,7 +1068,9 @@ async function sharedNeteaseFallback(h, tracks = [wireTrack(1)]) {
     youtubeQuality: 'high', neteaseAutoSourceSwitch: true }
   const sourceCommands = []
   const source = await readFile(new URL('../../modules/playback/playbackSource.ts', sourceRoot), 'utf8')
+  const failure = await loadHelper(new URL('../../modules/playback/playbackFailure.ts', sourceRoot))
   const { PlaybackUrlResolver } = await loadSource(source, {
+    ...loadServerModules(),
     '@tauri-apps/api/core': { invoke: async (command, args) => {
       sourceCommands.push({ command, args })
       if (command === 'get_netease_song_url') {
@@ -1010,7 +1085,11 @@ async function sharedNeteaseFallback(h, tracks = [wireTrack(1)]) {
         candidates: [], bvid: 'BVfallback', cid: 12 }
     } },
     './streamTrust': await loadHelper(new URL('../../modules/playback/streamTrust.ts', sourceRoot)),
-    './playbackFailure': await loadHelper(new URL('../../modules/playback/playbackFailure.ts', sourceRoot)),
+    './playbackFailure': failure,
+    ...loadSourceModules(['./mods/modAudio', '@/modules/mods/source/cacheKey', '@/modules/mods/songRef'], {
+      '@tauri-apps/api/core': { invoke: command => assert.fail(`unexpected mod request: ${command}`) },
+      '@/modules/playback/playbackFailure': failure,
+    }, '@/modules/playback/playbackSource'),
   })
   const resolver = new PlaybackUrlResolver()
   const play = h.player.play

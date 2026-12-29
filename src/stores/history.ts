@@ -16,6 +16,9 @@ import {
   type BiliVideoInfo,
 } from '@/modules/playback/biliVideoParts'
 import { normalizeCoverUrlForDisplay } from '@/utils/bilibiliCoverCache'
+import { int64ToDecimal } from '@/utils/compat/decimalId'
+import { modMediaUriOf } from '@/modules/mods/songRef'
+import { serverMediaUriOf } from '@/modules/server/serverSong'
 import { asArray, asRecord, asString, dig } from '@/utils/json'
 import { createLogger } from '@/utils/logger'
 
@@ -138,13 +141,12 @@ function normalizeTrack(value: unknown): TrackInfo {
   }
 }
 
+const ID_SOURCES = ['netease', 'qq', 'bilibili', 'youtube', 'subsonic', 'mod']
+
 function inferSource(track: TrackInfo): string {
   if (track.source) return track.source
-  if (track.id.startsWith('netease:')) return 'netease'
-  if (track.id.startsWith('qq:')) return 'qq'
-  if (track.id.startsWith('bilibili:')) return 'bilibili'
-  if (track.id.startsWith('youtube:')) return 'youtube'
-  return 'local'
+  const [prefix] = track.id.split(':', 1)
+  return track.id.includes(':') && ID_SOURCES.includes(prefix) ? prefix : 'local'
 }
 
 function isLocalTrack(track: TrackInfo): boolean {
@@ -157,8 +159,8 @@ async function stableSyncId(value: string): Promise<string> {
     'SHA-256',
     new TextEncoder().encode(value),
   )
-  const signed = new DataView(digest).getBigInt64(0)
-  return String(signed === 0n ? 1n : signed)
+  const signed = int64ToDecimal(new Uint8Array(digest))
+  return signed === '0' ? '1' : signed
 }
 
 type HistorySyncIdentity = { songId: string; album: string; mediaUri: string; albumAliases?: string[] }
@@ -344,14 +346,30 @@ export const useHistoryStore = defineStore('history', () => {
 
   /** 记一次播放；已记住的续播位置保留（对齐 Android record 只合并曲目信息） */
   function record(track: TrackInfo) {
+    insertPlay(track, Date.now(), () => 0)
+  }
+
+  /** 过了一会儿才决定要记的播放，排在它真正的时间上。那以后又放过或者删掉过这首歌就不记了 */
+  function recordLate(track: TrackInfo, playedAt: number) {
+    const key = historyEntryKey(track)
+    const newer = entries.value.some(entry => entry.playedAt > playedAt && historyEntryKey(entry.track) === key)
+      || deletions.value.some(deletion => deletion.deletedAt >= playedAt && historyEntryKey(deletion.track) === key)
+    if (newer) return
+    insertPlay(track, playedAt, () => {
+      const place = entries.value.findIndex(entry => entry.playedAt <= playedAt)
+      return place < 0 ? entries.value.length : place
+    })
+  }
+
+  /** `placeOf` 在去掉这首歌原来那一条以后才问 */
+  function insertPlay(track: TrackInfo, playedAt: number, placeOf: () => number) {
     markLocalMutation()
-    const playedAt = Date.now()
     const key = historyEntryKey(track)
     const idx = entries.value.findIndex(entry => historyEntryKey(entry.track) === key)
     const resumePositionMs = idx >= 0 ? entries.value[idx].resumePositionMs : undefined
     if (idx >= 0) entries.value.splice(idx, 1)
     deletions.value = deletions.value.filter(deletion => historyEntryKey(deletion.track) !== key)
-    entries.value.unshift({ track, playedAt, resumePositionMs })
+    entries.value.splice(placeOf(), 0, { track, playedAt, resumePositionMs })
     persist('record_play_history', { track, playedAt })
     emitHistoryChanged('record')
   }
@@ -535,6 +553,12 @@ export const useHistoryStore = defineStore('history', () => {
   function createDeletionTrackMatcher(candidates: TrackInfo[]) {
     const identities = new Map<string, Awaited<ReturnType<typeof syncIdentity>>>()
     const matches = new Map<string, TrackInfo[]>()
+    // 清空历史会留下成千条删除记录，逐条扫一遍候选会卡住界面
+    const referencedSongs = new Map<string, TrackInfo[]>()
+    for (const candidate of candidates) {
+      const uri = serverMediaUriOf(candidate) ?? modMediaUriOf(candidate)
+      if (uri) referencedSongs.set(uri, [...referencedSongs.get(uri) ?? [], candidate])
+    }
     let nextCandidate = 0
 
     return async (deletion: BackendHistoryDeletion, isCurrent: () => boolean): Promise<TrackInfo[]> => {
@@ -543,6 +567,10 @@ export const useHistoryStore = defineStore('history', () => {
       const mediaUri = String(deletion.mediaUri ?? '') || null
       const expectedKey = JSON.stringify([songId, album, mediaUri])
       if (!isCurrent()) return []
+      // 服务器和模组歌曲的编号是 64 位整数，经过 JSON 会丢精度，专辑名各端也可能不同，只认完整引用
+      if (mediaUri && /^neri-(?:server|mod):\/\//.test(mediaUri)) {
+        return referencedSongs.get(mediaUri) ?? []
+      }
 
       // 沿原候选顺序逐步建立索引，B 站分 P 需要继续收集同一同步身份的其它旧 ID
       while (nextCandidate < candidates.length) {
@@ -583,6 +611,7 @@ export const useHistoryStore = defineStore('history', () => {
     deletions,
     restoreBiliMetadata,
     record,
+    recordLate,
     rememberedPosition,
     updateResumePosition,
     remove,

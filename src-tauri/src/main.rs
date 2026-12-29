@@ -5,13 +5,20 @@
 use neri_player_desktop::auth;
 use neri_player_desktop::commands::discover::recommend_cmd;
 use neri_player_desktop::commands::{
-    auth_cmd, player_cmd, settings_cmd, sync_cmd, tray_cmd, update_cmd,
+    auth_cmd, neural_cmd, player_cmd, settings_cmd, sync_cmd, tray_cmd, update_cmd,
 };
 use neri_player_desktop::state::AppState;
 use std::time::Duration;
 use tauri::Manager;
 
 fn main() {
+    // 被自己启动来运行模组的那个进程只做这一件事，应用的其余部分一概不初始化
+    if std::env::args().nth(1).as_deref() == Some(neri_mod::SANDBOX_ARGUMENT) {
+        neri_mod::run_sandbox();
+        return;
+    }
+    // 改环境变量要在起任何线程之前
+    neri_common::appimage::forget_foreign_environment();
     // 崩溃收集必须最早安装：之后任何线程 panic 都会把现场落盘
     neri_player_desktop::logging::install_panic_hook(env!("CARGO_PKG_VERSION"));
     // 主线程 panic（setup 失败等）会让进程直接退出，落盘后再弹出可见的说明
@@ -63,19 +70,36 @@ fn main() {
         neri_player_desktop::webview_args::bootstrap_proxy_endpoint().as_ref(),
     );
 
-    tauri::Builder::default()
-        // 单实例保护必须最先注册：双实例会共享 deviceId 与 causal counter，
-        // 重复发号 token 造成跨设备同步静默数据损坏，playlists/stats 等
-        // 落盘文件也会互相覆盖。二次启动改为聚焦已有窗口
-        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+    // 单实例保护必须最先注册：双实例会共享 deviceId 与 causal counter，
+    // 重复发号 token 造成跨设备同步静默数据损坏，playlists/stats 等
+    // 落盘文件也会互相覆盖。二次启动改为聚焦已有窗口
+    let single_instance = neri_player_desktop::startup::single_instance_supported();
+    let mut builder = tauri::Builder::default().register_asynchronous_uri_scheme_protocol(
+        neri_player_desktop::commands::image_cmd::server_cover::SCHEME,
+        neri_player_desktop::commands::image_cmd::server_cover::serve,
+    );
+    builder = builder.register_asynchronous_uri_scheme_protocol(
+        neri_player_desktop::mods::pictures::SCHEME,
+        neri_player_desktop::mods::pictures::serve,
+    );
+    if single_instance {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             // 已经在运行时系统登录又拉起一次（macOS 登录时恢复上次打开的应用），不去打扰
             if neri_player_desktop::startup::autostart::launched_at_login(&args) {
                 return;
             }
             // 主窗口可能还没建好、这里显示不了：先记下，开机自启就不再留在托盘
             neri_player_desktop::startup::autostart::request_window();
+            // 安装包的冒烟测试（scripts/smoke/launch-app.mjs）按这句判断有没有交给已有的实例
+            log::info!(target: "startup", "opened again, showing the window");
             tray_cmd::show_main_window(app);
-        }))
+        }));
+    }
+    // Windows 的单实例保护用系统互斥量，不会同时放行两个
+    if cfg!(not(windows)) {
+        builder = builder.plugin(neri_player_desktop::startup::instance_lock_plugin());
+    }
+    builder
         .plugin(neri_player_desktop::logging::build_plugin(
             log_cfg.log_to_file,
             log_cfg.level,
@@ -96,15 +120,46 @@ fn main() {
         .manage(AppState::new())
         .manage(neri_player_desktop::lan::LanService::default())
         .manage(update_cmd::UpdaterState::default())
+        .manage(neural_cmd::NeuralState::default())
         .manage(recommend_cmd::BiliDetailLoads::default())
         .setup(move |app| {
             let handle = app.handle().clone();
             // 日志插件初始化时把 max_level 放到了 Trace，这里收回到设置的级别
             neri_player_desktop::logging::set_runtime_level(log_cfg.level);
             neri_player_desktop::startup::log_launch(&launch);
+            if !single_instance {
+                log::warn!(target: "startup", "the session bus address is unusable, running without single-instance protection");
+            }
             if let Some(note) = &runtime_install_note {
                 log::info!(target: "webview", "{note}");
             }
+            #[cfg(target_os = "macos")]
+            tray_cmd::quit::macos::install(&handle);
+            let files_match = update_cmd::recover_interrupted_update();
+            neri_player_desktop::startup::autostart::refresh_moved_entry(&handle);
+            // 安装包把 FFmpeg 和推理运行库放在资源目录的 ffmpeg/、neural/ 下，各平台、各包格式的位置由 Tauri 给出。
+            // 排在建窗口之前：页面一打开就可能查询解码能力，那时会触发加载
+            match app.path().resource_dir() {
+                // 几个动态库可能一半新一半旧，加载了会崩；没有它们只是少数格式放不了、卡拉 OK 用不了，下次启动会再还原
+                _ if !files_match => {
+                    log::error!(
+                        target: "audio-decoder",
+                        "the last update could not be rolled back, not loading the bundled libraries",
+                    );
+                    neri_playback::ffmpeg::disable_bundled();
+                    neri_neural::runtime::disable_bundled();
+                }
+                Ok(resources) => {
+                    neri_playback::ffmpeg::set_bundled_directory(resources.join("ffmpeg"));
+                    neri_neural::runtime::set_bundled_directory(resources.join("neural"));
+                }
+                Err(error) => log::warn!(
+                    target: "audio-decoder",
+                    "resource directory unavailable, looking for FFmpeg next to the executable only: {error}",
+                ),
+            }
+            // 页面一打开就会来问有哪些模组
+            neri_player_desktop::mods::start(&handle);
             // 主窗口在这里建（配置里 create: false）：WebView2 建不起来时先自救，不让 Tauri 直接 panic。
             // 下面用到主窗口的都要排在它后面
             neri_player_desktop::startup::main_window::create(app);
@@ -126,16 +181,6 @@ fn main() {
                 log::info!(target: "linux-graphics", "WebKitGTK {version:?}: skia compositor {decision:?}");
             }
 
-            // 安装包把 FFmpeg 放在资源目录的 ffmpeg/ 下，各平台、各包格式的位置由 Tauri 给出
-            match app.path().resource_dir() {
-                Ok(resources) => {
-                    neri_playback::ffmpeg::set_bundled_directory(resources.join("ffmpeg"));
-                }
-                Err(error) => log::warn!(
-                    target: "audio-decoder",
-                    "resource directory unavailable, looking for FFmpeg next to the executable only: {error}",
-                ),
-            }
             // 后台预加载 FFmpeg：第一首杜比或 Opus 曲目起播时就不用再等动态库加载
             let preload = std::thread::Builder::new()
                 .name("ffmpeg-preload".into())

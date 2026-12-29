@@ -198,6 +198,9 @@ impl AndroidTypedSettings {
                 "bili_play_history_sync_enabled" => {
                     settings.bili_play_history_sync_enabled = *value
                 }
+                "server_play_history_sync_enabled" => {
+                    settings.server_play_history_sync_enabled = *value
+                }
                 // Android 的 dynamic_color = Material You 跟随系统取色，
                 // 语义与桌面旧 dynamic_color（跟随封面）不同，直接映射 color_mode
                 "dynamic_color" => {
@@ -820,7 +823,8 @@ pub async fn export_config(
 
     match path {
         Some(path) => {
-            std::fs::write(&path, content)
+            // 备份可能带登录凭据，权限收到只有本人可读
+            neri_common::fsutil::atomic_write_private(&path, content)
                 .map_err(|e| AppError::Other(format!("Write config failed: {}", e)))?;
             Ok(serde_json::json!({
                 "success": true,
@@ -973,6 +977,7 @@ pub async fn import_config(
         .github_sync
         .as_ref()
         .map(|github| github.history_update_mode.clone());
+    let mut unsaved_sync = Vec::new();
     with_config_generations(|generations| {
         if generations.sync_preferences_revision == sync_preferences_revision {
             if let Some(preferences) = imported.sync_preferences {
@@ -995,7 +1000,10 @@ pub async fn import_config(
                     &current,
                     github.into_config(),
                 );
-                save_github_config_unlocked(&app, &github);
+                if let Err(error) = save_github_config_unlocked(&app, &github) {
+                    log::error!(target: "sync", "imported GitHub config was not saved: {error}");
+                    unsaved_sync.push("GitHub");
+                }
             }
         }
         if generations.is_current(webdav_request) {
@@ -1007,7 +1015,10 @@ pub async fn import_config(
                     &current,
                     webdav.into_config(),
                 );
-                save_webdav_config_unlocked(&app, &webdav);
+                if let Err(error) = save_webdav_config_unlocked(&app, &webdav) {
+                    log::error!(target: "sync", "imported WebDAV config was not saved: {error}");
+                    unsaved_sync.push("WebDAV");
+                }
             }
         }
     });
@@ -1020,5 +1031,6 @@ pub async fn import_config(
             .unwrap_or_default(),
         "platform": if android { "android" } else { "pc" },
         "changedAuthPlatforms": changed_auth_platforms,
+        "unsavedSync": unsaved_sync,
     }))
 }

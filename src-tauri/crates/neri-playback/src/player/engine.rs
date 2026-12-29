@@ -146,6 +146,11 @@ impl PlayerEngine {
         Ok(result.duration_ms)
     }
 
+    /// 放的是没有整首文件、也不写进缓存条目的流
+    pub fn plays_growing_stream(&self) -> bool {
+        self.current_path.as_deref() == Some(GROWING_PATH)
+    }
+
     pub fn playback_audio_info(&self, request_generation: u64) -> Option<SourceAudioInfo> {
         if self.loaded_generation == Some(request_generation)
             && self.playback_generation.load(Ordering::Acquire) == request_generation
@@ -260,7 +265,7 @@ impl PlayerEngine {
             start_position_ms,
             PlayTransition::Replace,
             generation,
-            "__growing__".into(),
+            GROWING_PATH.into(),
         )
     }
 
@@ -370,6 +375,15 @@ impl PlayerEngine {
         }
         *lost = None;
         Some(generation)
+    }
+
+    /// 这次播放的会话已因设备打不开被丢弃。此时没有会话不等于播完
+    pub fn lost_output_session(&self, generation: Option<u64>) -> bool {
+        let lost = self
+            .output_session_lost
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        lost.is_some() && *lost == generation
     }
 
     /// 前端收到拔出通知时确认：这次播放仍停在拔出造成的暂停上才需要同步暂停。
@@ -513,6 +527,11 @@ impl PlayerEngine {
         let _ = self.cmd_tx.send(AudioCmd::SetSpeed(self.speed));
     }
 
+    /// 卡拉 OK 的总控，整个进程只有一份
+    pub fn karaoke(&self) -> Arc<neri_neural::karaoke::Karaoke> {
+        Arc::clone(&self.effects.karaoke)
+    }
+
     pub fn set_pitch(&self, pitch: f32) {
         self.effects.update(|settings| {
             settings.pitch_centi = (pitch.clamp(0.25, 2.0) * 100.0).round() as i32;
@@ -574,7 +593,7 @@ impl PlayerEngine {
         &mut self,
         position_ms: u64,
         request_generation: u64,
-    ) -> AppResult<mpsc::Receiver<Result<(), String>>> {
+    ) -> AppResult<SeekRequest> {
         self.ensure_alive();
         self.ensure_request_current(request_generation)?;
         if self.loaded_generation != Some(request_generation) {
@@ -602,7 +621,13 @@ impl PlayerEngine {
         if seeking_after_end {
             self.is_playing = true;
         }
-        Ok(reply_rx)
+        Ok(SeekRequest {
+            reply_rx,
+            token: GenerationToken {
+                generation: Arc::clone(&self.seek_generation),
+                expected: seek_generation,
+            },
+        })
     }
 
     pub fn loaded_generation(&self) -> Option<u64> {
@@ -820,7 +845,7 @@ impl PlayerEngine {
                 fade_in_ms,
             },
             generation,
-            "__growing__".into(),
+            GROWING_PATH.into(),
         )
     }
 
@@ -898,7 +923,7 @@ impl PlayerEngine {
             start_position_ms,
             PlayTransition::Replace,
             generation,
-            "__growing__".into(),
+            GROWING_PATH.into(),
         )
     }
 
@@ -974,7 +999,7 @@ impl PlayerEngine {
                 fade_in_ms,
             },
             generation,
-            "__growing__".into(),
+            GROWING_PATH.into(),
         )
     }
 

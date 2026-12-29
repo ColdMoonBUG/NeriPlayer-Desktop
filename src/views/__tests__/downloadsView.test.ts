@@ -13,6 +13,7 @@ const store = reactive({
   isDownloading: () => false,
 })
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
+vi.mock('@/i18n', () => ({ default: { global: { t: (key: string) => key } } }))
 vi.mock('vue-i18n', () => ({
   useI18n: () => ({
     t: (key: string, args?: { count?: number }) => (args?.count === undefined ? key : `${key}:${args.count}`),
@@ -24,7 +25,7 @@ vi.mock('@/stores/player', () => ({ usePlayerStore: () => ({ currentTrack: null 
 vi.mock('@/stores/toast', () => ({ useToastStore: () => ({}) }))
 vi.mock('@/stores/settings', () => ({ useSettingsStore: () => ({ downloadParallelism: 3 }) }))
 vi.mock('@/components/BilibiliCoverImage.vue', () => ({ default: { render: () => null } }))
-vi.mock('@/components/ui/ContextMenu.vue', () => ({ default: { render: () => null } }))
+vi.mock('@/components/mods/app/ModContextMenu.vue', () => ({ default: { render: () => null } }))
 vi.mock('@/components/ui/CustomSelect.vue', () => ({ default: { render: () => null } }))
 vi.mock('@/components/ui/M3Dialog.vue', () => ({ default: { render: () => null } }))
 
@@ -111,5 +112,14 @@ describe('DownloadsView', () => {
     button('download.select_all').click()
     await nextTick()
     expect(button('download.delete_selected').textContent).toContain('download.delete_selected:1000')
+  })
+
+  it('explains why a music server refused a download instead of showing its code', async () => {
+    store.activeDownloads = ['API error: subsonic:forbidden', 'HTTP 403']
+      .map((message, index) => ({ ...task(index), status: 'error', message }))
+    await nextTick()
+    expect([...document.querySelectorAll('.task-subtitle')].map(cell => cell.textContent)).toEqual([
+      '— · download.download_failed · server.error_forbidden', '— · download.download_failed · HTTP 403',
+    ])
   })
 })

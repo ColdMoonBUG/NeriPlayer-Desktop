@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { computed, ref, watch } from 'vue'
+import { computed, ref, shallowRef, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { usePlayerStore, type TrackInfo } from '@/stores/player'
@@ -56,7 +56,8 @@ function emptySummary(period: StatsPeriod): StatsSummary {
 }
 
 export const usePlaybackStatsStore = defineStore('playbackStats', () => {
-  const summaries = ref<Record<StatsPeriod, StatsSummary>>({
+  // 五个时间范围合起来有几千条记录，每次都整份替换：不做深层响应式，否则排序、汇总每读一个字段都要过一层代理
+  const summaries = shallowRef<Record<StatsPeriod, StatsSummary>>({
     day: emptySummary('day'),
     week: emptySummary('week'),
     month: emptySummary('month'),
@@ -64,6 +65,8 @@ export const usePlaybackStatsStore = defineStore('playbackStats', () => {
     all: emptySummary('all'),
   })
   const loading = ref(false)
+  /** 播放中每入库一段收听加一；打开着的单曲统计据此重新读取 */
+  const recorded = ref(0)
   // 最近一次刷新失败的原因；页面据此区分“加载失败”和“确实没有数据”
   const loadError = ref<string | null>(null)
   const activePeriod = ref<StatsPeriod>('all')
@@ -101,7 +104,9 @@ export const usePlaybackStatsStore = defineStore('playbackStats', () => {
 
   /** 上报一段收听，入账后更新打开着的统计页 */
   async function sendLive(session: PlaybackSessionInput) {
-    if (await send(session) && liveViews > 0) void refresh()
+    if (!await send(session)) return
+    recorded.value++
+    if (liveViews > 0) void refresh()
   }
 
   function toSession(snapshot: PlaybackStatsSnapshot<TrackedPlayback>): PlaybackSessionInput {
@@ -229,11 +234,22 @@ export const usePlaybackStatsStore = defineStore('playbackStats', () => {
     }
   }
 
-  /// 立刻结算当前收听并刷新，进统计页时调用，避免刚听的歌不计数
-  async function flushAndRefresh() {
+  /** 把到此刻为止的收听入库，避免刚听的歌不计数 */
+  async function settle() {
     const snapshot = tracker.flushPeriodic()
     if (snapshot) await send(toSession(snapshot))
+  }
+
+  /// 立刻结算当前收听并刷新，进统计页时调用
+  async function flushAndRefresh() {
+    await settle()
     await refresh()
+  }
+
+  /** 一首歌的累计统计，包含此刻正在听的这一段；没听过时为 null */
+  async function trackTotal(track: TrackInfo): Promise<TrackStat | null> {
+    await settle()
+    return invoke<TrackStat | null>('get_track_playback_stat', { track: toBackendTrack(track) })
   }
 
   /** 统计页打开期间保持数字最新，返回值在页面关闭时调用 */
@@ -299,10 +315,12 @@ export const usePlaybackStatsStore = defineStore('playbackStats', () => {
     activePeriod,
     loading,
     loadError,
+    recorded,
     attach,
     detach,
     refresh,
     flushAndRefresh,
+    trackTotal,
     watchLive,
     msUntilPlayCount,
     unconfirmedSessions,

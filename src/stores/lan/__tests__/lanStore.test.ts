@@ -8,6 +8,8 @@ const mocks = vi.hoisted(() => ({
   listeners: new Map<string, (event: { payload: unknown }) => void>(),
   toasts: [] as string[],
   failures: new Map<string, unknown>(),
+  answers: new Map<string, unknown>(),
+  discoveryGate: null as Promise<void> | null,
   takeover: null as Record<string, (...args: unknown[]) => void> | null,
   player: null as Record<string, unknown> | null,
 }))
@@ -15,8 +17,9 @@ const mocks = vi.hoisted(() => ({
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: async (command: string, args?: Record<string, unknown>) => {
     mocks.calls.push([command, args])
+    if (command === 'lan_discovery' && mocks.discoveryGate) await mocks.discoveryGate
     if (mocks.failures.has(command)) throw mocks.failures.get(command)
-    return command === 'lan_state' ? { ...EMPTY_LAN_STATE } : undefined
+    return command === 'lan_state' ? { ...EMPTY_LAN_STATE } : mocks.answers.get(command)
   },
   convertFileSrc: (path: string) => `asset://${path}`,
 }))
@@ -65,6 +68,7 @@ describe('lan store', () => {
     mocks.toasts.length = 0
     mocks.listeners.clear()
     mocks.failures.clear()
+    mocks.answers.clear()
     mocks.takeover = null
     mocks.player = reactive({
       volume: 1, queue: [] as unknown[], queueIndex: 0, repeatMode: 'off', shuffleEnabled: false, isPlaying: false,
@@ -215,6 +219,53 @@ describe('lan store', () => {
     expect(published).toMatchObject({ request: 51, source: { kind: 'url', url: 'https://cdn/a.mp3' } })
   })
 
+  it('shares the downloaded copy of a server song and only then asks the server', async () => {
+    const song = { ...(mocks.player!.currentTrack as object), id: 'subsonic:v1:11111111-1111-4111-8111-111111111111:QWJD', source: 'subsonic' }
+    let downloaded: { filePath: string } | undefined = { filePath: '/dl/song.flac' }
+    Object.assign(mocks.player!, { currentTrack: song, queue: [song], downloadedTrackForPlayback: () => downloaded })
+    const lan = useLanStore()
+    await lan.init()
+    await lan.host('Desk')
+    const { tracks } = mocks.calls.find(([command]) => command === 'lan_host')![1]!.request as { tracks: Array<{ stableKey: string }> }
+    emit(roomState({ hosting: true }))
+    const askSource = async (request: number) => {
+      mocks.listeners.get('lan:host_source')!({ payload: { request, generation: 5, track: { stableKey: tracks[0].stableKey, channelId: 'subsonic' } } })
+      await new Promise(resolve => setTimeout(resolve, 0))
+    }
+
+    await askSource(61)
+    expect(mocks.calls.find(([command]) => command === 'lan_publish_source')?.[1]).toMatchObject({ request: 61, source: { kind: 'file', path: '/dl/song.flac' } })
+    expect(mocks.calls.some(([command]) => command === 'get_subsonic_audio_source')).toBe(false)
+
+    downloaded = undefined
+    await askSource(62)
+    expect(mocks.calls.some(([command]) => command === 'get_subsonic_audio_source')).toBe(true)
+  })
+
+  it('asks the server only when the downloaded copy itself cannot be opened', async () => {
+    const song = { ...(mocks.player!.currentTrack as object), id: 'subsonic:v1:11111111-1111-4111-8111-111111111111:QWJD', source: 'subsonic' }
+    Object.assign(mocks.player!, { currentTrack: song, queue: [song], downloadedTrackForPlayback: () => ({ filePath: '/drive/song.webm' }) })
+    mocks.failures.set('get_local_audio_info', 'IO error: No such file or directory (os error 2)')
+    const url = 'https://neri-server.invalid/v1/11111111-1111-4111-8111-111111111111/stream/QWJD'
+    mocks.answers.set('get_subsonic_audio_source', { url, details: { suffix: 'flac' } })
+    const lan = useLanStore()
+    await lan.init()
+    await lan.host('Desk')
+    const { tracks } = mocks.calls.find(([command]) => command === 'lan_host')![1]!.request as { tracks: Array<{ stableKey: string }> }
+    emit(roomState({ hosting: true }))
+    const publishedFor = async (request: number) => {
+      mocks.listeners.get('lan:host_source')!({ payload: { request, generation: 5, track: { stableKey: tracks[0].stableKey, channelId: 'subsonic' } } })
+      await new Promise(resolve => setTimeout(resolve, 0))
+      return mocks.calls.find(([command, args]) => command === 'lan_publish_source' && args?.request === request)?.[1]?.source
+    }
+
+    expect(await publishedFor(61)).toEqual({ kind: 'url', url })
+
+    // 能播但认不出格式的文件照样用
+    mocks.failures.set('get_local_audio_info', 'Metadata error: No format could be determined from the provided file')
+    expect(await publishedFor(62)).toEqual({ kind: 'file', path: '/drive/song.webm' })
+  })
+
   it('creates a shuffled room in the order this device was going to play', async () => {
     const tracks = ['1', '2', '3'].map(id => ({ ...(mocks.player!.currentTrack as object), id: `netease:${id}`, title: id }))
     Object.assign(mocks.player!, {
@@ -257,6 +308,45 @@ describe('lan store', () => {
     lan.setVolume(2)
     await new Promise(resolve => setTimeout(resolve, 0))
     expect(mocks.calls.find(([command]) => command === 'lan_set_volume')?.[1]).toEqual({ value: 1, member: null })
+  })
+
+  it('shows the result of the latest discovery change when an earlier one fails late', async () => {
+    const lan = useLanStore()
+    await lan.init()
+    let open = () => {}
+    mocks.discoveryGate = new Promise(resolve => { open = resolve })
+    mocks.failures.set('lan_discovery', 'busy')
+    const changes = [lan.setDiscovery(true), lan.setDiscovery(false), lan.setDiscovery(true)]
+    await Promise.resolve()
+    open()
+    await changes[0]
+    mocks.failures.delete('lan_discovery')
+    mocks.discoveryGate = null
+    await Promise.all(changes)
+    expect(lan.discovering).toBe(true)
+    expect(mocks.toasts).toEqual([])
+  })
+
+  it('applies quick discovery changes one after another, even after one fails', async () => {
+    const lan = useLanStore()
+    await lan.init()
+    const sent = () => mocks.calls.filter(([command]) => command === 'lan_discovery').map(([, args]) => args?.enabled)
+    let open = () => {}
+    mocks.discoveryGate = new Promise((resolve) => { open = resolve })
+    const starting = lan.setDiscovery(true)
+    const stopping = lan.setDiscovery(false)
+    await nextTick()
+    expect(sent()).toEqual([true])
+    mocks.failures.set('lan_discovery', 'boom')
+    open()
+    await Promise.all([starting, stopping])
+    expect(sent()).toEqual([true, false])
+
+    mocks.discoveryGate = null
+    mocks.failures.delete('lan_discovery')
+    await lan.setDiscovery(true)
+    expect(sent()).toEqual([true, false, true])
+    expect(lan.discovering).toBe(true)
   })
 
   it('shows the host presentation to members and the playing track before the queue arrives', async () => {

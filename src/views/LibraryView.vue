@@ -13,12 +13,11 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import M3Dialog from '@/components/ui/M3Dialog.vue'
 import M3Input from '@/components/ui/M3Input.vue'
-import ContextMenu from '@/components/ui/ContextMenu.vue'
+import ModContextMenu from '@/components/mods/app/ModContextMenu.vue'
 import CollectionContextMenu from '@/components/CollectionContextMenu.vue'
 import BilibiliCoverImage from '@/components/BilibiliCoverImage.vue'
 import { collectionWebUrl } from '@/utils/collectionLinks'
 import {
-  ARTIST_FAVORITE_SOURCES,
   favoriteKey,
   type ArtistFavoriteSource,
   type FavoritePlaylist,
@@ -38,7 +37,15 @@ import { biliPlaylistRoute, type BiliPlaylistKind } from '@/modules/library/bili
 import { biliLibraryCategoryOf, biliPlaylistKindOf, type BiliLibraryCategory } from '@/modules/library/biliLibraryPlaylists'
 import type { PlaylistInfo } from '@/stores/recommend'
 import { platformPlaylistFavoriteTarget } from '@/modules/library/playlistFavorite'
+import { localArtist, localPlaylist, savedCollection } from '@/modules/mods/app/collections'
+import { collectionSubject } from '@/stores/mods/app/menu'
 import { usePlatformPlaylistSync } from '@/components/library/usePlatformPlaylistSync'
+import ServerLibraryPane from '@/components/server/ServerLibraryPane.vue'
+import ModIconView from '@/components/mods/ModIconView.vue'
+import ModBarButtons from '@/components/mods/places/ModBarButtons.vue'
+import ModPlaceCards from '@/components/mods/places/ModPlaceCards.vue'
+import ModLibraryPane from '@/components/mods/source/ModLibraryPane.vue'
+import { useServerStore } from '@/stores/server'
 import { useBiliWatchLaterEntry } from '@/components/library/useBiliWatchLaterEntry'
 
 const router = useRouter()
@@ -58,7 +65,8 @@ const libraryIpc = {
   importFollowedArtists: (source: ArtistFavoriteSource) => invoke<number>('import_followed_artists', { source }),
 }
 
-const { tabs, neteaseCategory, activeTab, tabQuery } = useLibraryTabs()
+const { tabs, neteaseCategory, activeTab, tabQuery, modTab } = useLibraryTabs()
+const servers = useServerStore()
 
 // 本地歌单：列表、多选与拖拽排序
 const playlistListRef = ref<HTMLElement | null>(null)
@@ -118,6 +126,10 @@ const {
   pickPlaylistFiles,
 } = usePlaylistActions({ ipc: libraryIpc, local: localPlaylists, createInputRef: inputRef, renameInputRef })
 
+const playlistMenuSubject = computed(() => {
+  const { playlist } = contextMenu.value
+  return collectionSubject(playlist && localPlaylist(playlist, displayName(playlist)))
+})
 const collectionMenuRef = ref<InstanceType<typeof CollectionContextMenu> | null>(null)
 
 // 本地库分类：歌单 / 歌手 / 本地文件
@@ -153,6 +165,7 @@ const tabSearchModel = computed({
 const tabSearchHint = computed(() =>
   isLocalArtistSearch.value ? t('library.local_artist_search_hint')
   : activeTab.value === 'local' && localCategory.value === 'files' ? t('library.local_scan_search')
+  : activeTab.value === 'my_music' ? t(`server.search_${servers.libraryCategory === 'favorites' ? 'songs' : servers.libraryCategory}_hint`)
   : activeTab.value === 'downloads' ? t('library.download_search_hint')
   : t('library.tab_search_hint'),
 )
@@ -167,7 +180,9 @@ const {
   artistFavorites,
   filteredFavoritePlaylists,
   visibleFavoritePlaylists,
-  favoriteSourceLabel,
+  favoriteArtistSources,
+  favoriteMeta,
+  modFavoriteLabel,
   favoriteArtistPlatformLabel,
   loadFavorites,
   cancelPendingFavoritesLoad,
@@ -209,7 +224,7 @@ function openFavorite(fpl: FavoritePlaylist) {
 function openFavoriteMenu(event: MouseEvent, fpl: FavoritePlaylist) {
   const target = favoriteRoute(fpl)
   if (!target) return
-  collectionMenuRef.value?.open(event, { route: target, webUrl: favoriteWebUrl(fpl) })
+  collectionMenuRef.value?.open(event, { route: target, webUrl: favoriteWebUrl(fpl), subject: savedCollection(fpl) ?? undefined })
 }
 
 onMounted(loadPlaylists)
@@ -309,6 +324,7 @@ onUnmounted(() => {
     <header class="lib-header">
       <h1 class="page-title">{{ t('library.title') }}</h1>
       <div class="header-actions">
+        <ModBarButtons v-if="!isMultiSelectMode" place="library.top" />
         <button
           v-if="!isMultiSelectMode"
           class="header-action"
@@ -351,6 +367,7 @@ onUnmounted(() => {
         @click="activeTab = tab.key"
       >
         <span v-if="tab.brandIcon" class="tab-brand-icon" :style="{ maskImage: `url('${tab.brandIcon}')` }" aria-hidden="true" />
+        <ModIconView v-else-if="tab.modIcon" :icon="tab.modIcon" :selected="activeTab === tab.key" :size="18" />
         <span v-else class="material-symbols-rounded" :class="{ filled: activeTab === tab.key }" style="font-size: 18px">{{ tab.icon }}</span>
         <span>{{ tab.label }}</span>
       </button>
@@ -379,6 +396,8 @@ onUnmounted(() => {
           </div>
         </div>
       </div>
+
+    <ModPlaceCards place="library.top" />
 
     <!-- tab 内容整体用统一的 fade 过渡（复用 global.scss 的 fade 类），
          避免 v-if 直切导致整页闪变 -->
@@ -457,7 +476,7 @@ onUnmounted(() => {
             role="button"
             tabindex="0"
             @click="openLocalArtist(artist)"
-            @contextmenu="collectionMenuRef?.open($event, { route: { name: 'local-artist', params: { name: artist.name } } })"
+            @contextmenu="collectionMenuRef?.open($event, { route: { name: 'local-artist', params: { name: artist.name } }, subject: localArtist(artist.name, artist.tracks.length) })"
             @keydown.enter="openLocalArtist(artist)"
             @keydown.space.prevent="openLocalArtist(artist)"
           >
@@ -640,7 +659,7 @@ onUnmounted(() => {
         </div>
         <div class="favorite-artist-platforms" role="group" :aria-label="t('library.artist_following')">
           <button
-            v-for="source in ARTIST_FAVORITE_SOURCES"
+            v-for="source in favoriteArtistSources"
             :key="source"
             :class="{ active: favoriteArtistSource === source }"
             :aria-pressed="favoriteArtistSource === source"
@@ -651,7 +670,7 @@ onUnmounted(() => {
           </button>
         </div>
         <button
-          v-if="favoriteArtistSource !== 'biliArtist'"
+          v-if="favoriteArtistSource !== 'biliArtist' && favoriteArtistSource !== 'mod'"
           class="favorite-artist-import"
           :disabled="importingArtists"
           @click="importFollowedArtists"
@@ -732,8 +751,8 @@ onUnmounted(() => {
           </div>
           <div class="pl-info">
             <div class="pl-name">{{ fpl.name }}</div>
-            <div class="pl-count" v-if="favoriteCategory === 'artists'">{{ fpl.subtitle || favoriteArtistPlatformLabel(fpl.source) }}</div>
-            <div class="pl-count" v-else>{{ t('player.track_count', { count: fpl.trackCount }) }} · {{ favoriteSourceLabel(fpl.source) }}</div>
+            <div class="pl-count" v-if="favoriteCategory === 'artists'">{{ fpl.subtitle || modFavoriteLabel(fpl) || favoriteArtistPlatformLabel(fpl.source) }}</div>
+            <div class="pl-count" v-else>{{ favoriteMeta(fpl) }}</div>
           </div>
           <span class="material-symbols-rounded" style="font-size: 18px; opacity: 0.3">chevron_right</span>
         </div>
@@ -760,7 +779,12 @@ onUnmounted(() => {
       >{{ t('player.artist_load_more') }}</button>
     </div>
 
+    <!-- Tab: 模组音源和模组页面 -->
+    <ModLibraryPane v-else-if="modTab" :key="`tab-${modTab.key}`" :tab="modTab" :search-query="tabQuery" />
+
     <!-- Tab: 下载 -->
+    <ServerLibraryPane v-else-if="activeTab === 'my_music'" key="tab-servers" :search-query="tabQuery" />
+
     <DownloadsView v-else-if="activeTab === 'downloads'" key="tab-downloads" embedded :search-query="tabQuery" />
 
     <!-- Tab: 网易云-歌单 -->
@@ -1155,11 +1179,12 @@ onUnmounted(() => {
       />
     </M3Dialog>
 
-    <ContextMenu
+    <ModContextMenu
       :open="contextMenu.show"
       :x="contextMenu.x"
       :y="contextMenu.y"
       :items="playlistMenuItems"
+      :subject="playlistMenuSubject"
       @update:open="contextMenu.show = $event"
       @click="handlePlaylistMenuClick"
     />

@@ -4,13 +4,13 @@ import type { CommentTarget } from '@/modules/playback/commentTarget'
 import type { useAudioQuality } from './useAudioQuality'
 
 /** 按曲目 ID 前缀判定的播放来源，未识别的一律视为本地 */
-export type PlaybackSource = 'netease' | 'qq' | 'bilibili' | 'youtube' | 'local'
+export type PlaybackSource = 'netease' | 'qq' | 'bilibili' | 'youtube' | 'subsonic' | 'local'
 
 /** 更多选项面板的子视图 */
 export type MoreSheetView =
   | 'main' | 'offset' | 'fontsize' | 'effects' | 'search' | 'editinfo'
   | 'quality' | 'lyrics-editor' | 'lyrics-fill' | 'track-detail' | 'bili-subtitles' | 'encyclopedia'
-  | 'netease-playlist' | 'dislike-artists' | 'roaming'
+  | 'netease-playlist' | 'dislike-artists' | 'playback-stats' | 'roaming' | 'karaoke'
 
 export type InfoSearchPlatform = 'netease' | 'bilibili' | 'youtube' | 'qq'
 

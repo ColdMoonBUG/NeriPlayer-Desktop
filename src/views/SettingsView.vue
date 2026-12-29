@@ -39,9 +39,16 @@ import LibraryTabOrderSetting from '@/components/library/LibraryTabOrderSetting.
 import HomeLayoutSetting from '@/components/settings/appearance/HomeLayoutSetting.vue'
 import ThemeAppearanceSettings from '@/components/settings/appearance/ThemeAppearanceSettings.vue'
 import PlayHistorySyncSettings from '@/components/settings/accounts/PlayHistorySyncSettings.vue'
+import ServerAccountSettings from '@/components/settings/accounts/ServerAccountSettings.vue'
+import GitHubProxySettings from '@/components/settings/update/GitHubProxySettings.vue'
+import ModAccountRows from '@/components/mods/login/ModAccountRows.vue'
+import ModHomeOwner from '@/components/mods/manage/ModHomeOwner.vue'
+import ModQualityRows from '@/components/mods/manage/ModQualityRows.vue'
+import ModSettingsSection from '@/components/mods/manage/ModSettingsSection.vue'
 import YouTubeContentSettings from '@/components/settings/content/YouTubeContentSettings.vue'
 import FontFamilyControl from '@/components/settings/FontFamilyControl.vue'
 import AudioEffectsSettings from '@/components/settings/AudioEffectsSettings.vue'
+import KaraokeSetting from '@/components/settings/neural/KaraokeSetting.vue'
 import SettingsSidebar from '@/components/settings/SettingsSidebar.vue'
 import LyricsSettingsPanels from '@/components/settings/LyricsSettingsPanels.vue'
 import SettingsDialogs from '@/components/settings/SettingsDialogs.vue'
@@ -67,6 +74,7 @@ import { appIconUrl } from '@/modules/settings/appIcon'
 import { uiScaleSupported, uiScaleError, uiScaleMax } from '@/modules/settings/uiScale'
 import { normalizeInsightSource } from '@/modules/insight/musicMood'
 import { applyNetworkEndpoints } from '@/modules/settings/networkRoute'
+import { persistUserData } from '@/modules/persistence/userData'
 import { useEscapeClose } from '@/composables/useEscapeClose'
 
 const { t, locale } = useI18n()
@@ -112,7 +120,8 @@ const settingsIpc: SettingsIpc = {
   getDefaultDownloadDir: () => invoke<string>('get_default_download_dir'),
   setDownloadDir: path => invoke<string>('set_download_dir', { path }),
   getStorageUsage: dir => invoke('get_storage_usage', { downloadDir: dir }),
-  clearStorageCache: (options, dir) => invoke('clear_storage_cache', { options, downloadDir: dir }),
+  // 与缓存写入同一个队列：清理之前已经排队的写入先落库，不会在清理之后又冒出来
+  clearStorageCache: (options, dir) => persistUserData('clear_storage_cache', { options, downloadDir: dir }),
   probePlatformConnectivity: platform => invoke<boolean>('probe_platform_connectivity', { platform }),
   importBackgroundImage: source => invoke<string>('import_background_image', { source }),
   clearBackgroundImages: () => invoke('clear_background_images'),
@@ -320,8 +329,10 @@ for (const dialog of [
 
           <!-- 首页与内容 -->
           <div v-if="activeSettingsSection === 'home'" class="settings-section-panel" data-section="home">
-            <div class="section-label">{{ t('settings.group_home') }}</div>
-            <HomeLayoutSetting />
+            <ModHomeOwner with-settings>
+              <div class="section-label">{{ t('settings.group_home') }}</div>
+              <HomeLayoutSetting />
+            </ModHomeOwner>
             <LibraryTabOrderSetting />
 
             <div class="section-label">{{ t('settings.group_content') }}</div>
@@ -356,6 +367,11 @@ for (const dialog of [
           <!-- 快捷键 -->
           <div v-if="activeSettingsSection === 'shortcuts'" class="settings-section-panel" data-section="shortcuts">
             <ShortcutSettings />
+          </div>
+
+          <!-- 模组 -->
+          <div v-if="activeSettingsSection === 'mods'" class="settings-section-panel" data-section="mods">
+            <ModSettingsSection />
           </div>
 
           <!-- 外观 -->
@@ -839,6 +855,7 @@ for (const dialog of [
                 </div>
               </div>
             </div>
+            <ModQualityRows />
 
             <div class="section-label">{{ t('settings.group_playback_source') }}</div>
             <div class="setting-card setting-card--select">
@@ -947,6 +964,7 @@ for (const dialog of [
               </div>
               <label class="m3-switch"><input type="checkbox" v-model="multichannelDrc" /><span class="track"><span class="thumb"><span v-if="multichannelDrc" class="material-symbols-rounded" style="font-size: 14px">check</span></span></span></label>
             </div>
+            <KaraokeSetting />
           </div>
 
           <!-- 音效 -->
@@ -1038,6 +1056,8 @@ for (const dialog of [
                 @click="cookieLoginPlatform = account.key; showCookieLogin = true"
               >{{ t('settings.cookie_login') }}</button>
             </div>
+            <ServerAccountSettings />
+            <ModAccountRows />
             <PlayHistorySyncSettings />
           </div>
 
@@ -1394,6 +1414,7 @@ for (const dialog of [
                 <div class="setting-info"><div class="setting-title">{{ t('settings.bili_quality') }}</div></div>
                 <CustomSelect v-model="downloadBiliQuality" :options="biliQualityOptions" :label="t('settings.bili_quality')" />
               </div>
+              <ModQualityRows download />
             </SettingReveal>
             <div class="setting-card" style="cursor: pointer" @click="openDownloadTemplateDialog">
               <div class="setting-icon-wrap"><span class="material-symbols-rounded">text_fields</span></div>
@@ -1603,6 +1624,7 @@ for (const dialog of [
               </div>
               <label class="m3-switch"><input type="checkbox" :aria-label="t('settings.auto_check_updates')" :checked="updateStore.autoCheck" @change="updateStore.setAutoCheck(($event.target as HTMLInputElement).checked)" /><span class="track"><span class="thumb"><span v-if="updateStore.autoCheck" class="material-symbols-rounded" style="font-size: 14px">check</span></span></span></label>
             </div>
+            <GitHubProxySettings />
 
             <div class="section-label">{{ t('settings.group_links') }}</div>
             <div class="setting-card" style="cursor: pointer" @click="openExternalUrl(PROJECT_REPOSITORY_URL)">

@@ -12,8 +12,8 @@
 
 - NeriPlayer Desktop 是基于 **Tauri 2、Vue 3 与 Rust** 的桌面音频播放器，
   面向 Windows、macOS 和 Linux。
-- 在线内容接入网易云音乐、QQ 音乐、Bilibili 与 YouTube Music，
-  各来源的账号、搜索、取流和元数据能力并不完全相同。
+- 在线内容接入网易云音乐、QQ 音乐、Bilibili、YouTube Music，以及用户自建的 Navidrome / OpenSubsonic 服务器；
+  别的来源由用户自己装的模组提供。各来源的账号、搜索、取流和元数据能力并不完全相同。
 - Rust 原生后端负责音频和系统操作，Vue WebView 负责界面与状态编排；
   浏览器预览不能替代桌面运行验证。
 - 数据默认保存在本地。GitHub / WebDAV 同步是可选能力，
@@ -29,15 +29,21 @@
 维护文档时建议按用途拆开看：
 
 - [README.md](README.md) / [README_EN.md](README_EN.md)
-  - 面向用户和新贡献者，说明项目定位、能力边界、安装、同步与隐私。
+  - 面向用户，说明能做什么、怎么安装、怎么开始用。配图由 `docs/images/readme/` 里的 `draw.py` 和 `compose.py` 生成。
+- [docs/user-guide.md](docs/user-guide.md) / [docs/user-guide_EN.md](docs/user-guide_EN.md)
+  - 面向用户，说明每项功能的细节、限制、同步与隐私，以及打不开时的排查方法。
 - [CONTRIBUTING.md](CONTRIBUTING.md) / [CONTRIBUTING_EN.md](CONTRIBUTING_EN.md)
   - 面向开发者，说明环境、模块、扩展方式、验证和提交要求。
+- [src-tauri/crates/neri-neural/README.md](src-tauri/crates/neri-neural/README.md)
+  - 卡拉 OK 与逐字对齐的推理运行库：构建、加载、打包与真模型测试。
 - [src-tauri/crates/neri-playback/native/ffmpeg/README.md](src-tauri/crates/neri-playback/native/ffmpeg/README.md)
   - 说明共享库准备、运行时加载、安装包配置、解码测试与分发许可。
 - [src-tauri/crates/neri-playback/native/dsp/README.md](src-tauri/crates/neri-playback/native/dsp/README.md)
-  - 说明 Android DSP 来源、桌面桥接、参数兼容与原生测试。
-- [src-tauri/crates/neri-library/src/sync/archive/fixtures/README.md](src-tauri/crates/neri-library/src/sync/archive/fixtures/README.md)
-  - 说明同步归档夹具及其验证范围。
+  - 说明音效引擎的桌面接口、参数用法与原生测试。
+- [src-tauri/crates/neri-mod/README.md](src-tauri/crates/neri-mod/README.md)
+  - 模组系统的内部结构与约束。写模组的文档在 Android 仓库的 [docs/mod](https://github.com/cwuom/NeriPlayer/tree/master/docs/mod)。
+- [NeriPlayer-Core](https://github.com/cwuom/NeriPlayer-Core)（子模块 `vendor/NeriPlayer-Core`）
+  - 与手机端共用的 C++ 实现、模组脚本、同步字段编号和测试样本。
 - [.github/workflows/](.github/workflows/)、[PR 模板](.github/PULL_REQUEST_TEMPLATE.md)
   - 说明实际 CI、测试包、发布入口和审查所需信息。
 - [docs/implementation.md](docs/implementation.md) / [docs/implementation_EN.md](docs/implementation_EN.md)
@@ -66,6 +72,9 @@
 - **pnpm**：9.15.9，由 `packageManager` 固定。
 - **Rust**：1.95.0，由 `rust-toolchain.toml` 固定，使用 `minimal` profile。
 - **前端**：Vue 3、Vite 6、TypeScript 5，通过项目依赖安装。
+- **依赖更新**：由 Renovate 提出，规则在 `.github/renovate.json5`，三个仓库通用的部分和用法见
+  [NeriPlayer-Core](https://github.com/cwuom/NeriPlayer-Core/blob/main/renovate/README_ZH.md)。
+  新增的依赖如果必须和 Tauri 或 CPAL 用同一版本，在规则里写明。
 - **原生构建**：Tauri 2、C++17 编译器与各平台开发库。
   无需全局安装 Tauri CLI，也不要求为编译安装系统 FFmpeg 开发包。
 
@@ -108,8 +117,14 @@ rustup component add clippy rustfmt
   设置、凭据、媒体与文件夹索引仍有独立存储边界，不能按普通缓存清除。
 - **平台 API**：保留各平台请求、签名、认证与客户端选择语义。
   mock 测试不能证明真实平台登录、搜索或取流可用。
+- **旧系统的 WebKit**：macOS 的界面由系统 WebKit 渲染，10.15 只有 Safari 13。语法和 `color-mix` 由
+  `tools/vite/oldWebKit.ts` 在构建时处理，样式里较新的写法由 `tools/vite/oldWebKitCss.ts` 补上旧写法，缺少的接口由 `public/webkit-compat.js` 补上；
+  `webviewSyntax.test.ts` 会拦下源码里直接使用的较新接口，需要时在 `src/utils/compat/` 提供替代。
 - **歌词与界面**：保护匹配结果、翻译 / 罗马字、逐字时间、偏移、点击跳转和窗口生命周期。
   复用已有菜单、快捷键、动画、封面缓存和事件清理方式。
+- **界面开销**：播放时会一直运行的界面不能每帧触发排版。循环动画只改 `transform` 和 `opacity`（`styleContracts.test.ts` 会检查）；
+  会和迷你播放器同时出现、又要显示播放位置的界面，用播放器的 `addPositionView` 登记下一次变化的位置，
+  时钟只在那时醒来（`src/stores/player/positionFrames.ts`）；没有登记的界面单独出现时仍逐帧更新。
 - **音频与系统集成**：保留解码回退、输出设备、DSP 参数和实时回调约束。
   托盘、媒体键、桌面歌词、多窗口与 IME 输入需要原生环境验收。
 - **同步与一起听**：保留 ProtoBuf 字段号、三路合并、因果 token、删除记录、远端并发保护、
@@ -132,7 +147,9 @@ rustup component add clippy rustfmt
    ```
 
    已有克隆缺少子模块时，运行 `git submodule update --init --recursive`。
-   Vite 直接引用 `vendor/applemusic-like-lyrics` 的 core 源码，缺少它会使构建失败。
+   Vite 直接引用 `vendor/applemusic-like-lyrics` 的 core 源码，Rust 和前端都引用 `vendor/NeriPlayer-Core`，缺少它们会使构建失败。
+   `vendor/NeriPlayer-Core` 里的内容要先在 [NeriPlayer-Core](https://github.com/cwuom/NeriPlayer-Core) 提 PR，合并后再把子模块移到它的 `main` 上的新提交。
+   路径由 `.cargo/config.toml` 的 `NERI_CORE_DIR` 统一给出。要试还没合并的改动，直接在 `vendor/NeriPlayer-Core` 里检出那个分支，不要提交指向它的指针。
 
 2. 使用固定版本的 pnpm 安装依赖：
 
@@ -174,27 +191,29 @@ rustup component add clippy rustfmt
 pnpm tauri build -- --locked
 ```
 
-该命令构建原生应用和安装包，**不会自动下载或打包 FFmpeg 共享库**。
+该命令构建原生应用和安装包，**不会自动下载或打包 FFmpeg 共享库与推理运行库**。
 构建 C++ 垫片只需要仓库头文件；实际 FFmpeg 解码依赖运行时的匹配共享库。
 缺库时会尝试 Symphonia 回退，不能据此保证全部格式可播放。
+缺推理运行库时，卡拉 OK 与自动对齐逐字歌词的入口不显示，其他功能照常。
 
-分发完整解码包时：
+分发完整功能的安装包时：
 
 1. 按 [FFmpeg 构建说明](src-tauri/crates/neri-playback/native/ffmpeg/README.md)构建共享库，
    或从本仓库可信工作流取得匹配的 `ffmpeg-<目标>` artifact。
 2. 将四个共享库、`LICENSE.txt` 与 `BUILDINFO.txt` 放入 `.cache/ffmpeg-build/<目标>/`。
    不混合不同架构或来源的库。
+   推理运行库同样处理：`scripts/neural/build-runtime.sh` 构建，或取 `neural-<目标>` artifact，放入 `.cache/neural-build/<目标>/`。
 3. 生成资源配置并传给 Tauri。Windows x64 示例：
 
    ```powershell
-   node scripts/ffmpeg/bundle-config.mjs windows-x86_64
-   pnpm tauri build --config .cache/ffmpeg-build/windows-x86_64/tauri.bundle.json -- --locked
+   node scripts/native/bundle-config.mjs windows-x86_64
+   pnpm tauri build --config .cache/native-bundle/windows-x86_64.json -- --locked
    ```
 
-配置生成器会核对 `BUILDINFO.txt` 与库文件哈希。`NERI_FFMPEG_DIR` 只控制运行时查找，
-不会把文件加入安装包。完整 Linux / macOS 命令见 FFmpeg 文档。
+配置生成器会核对 `BUILDINFO.txt` 与库文件哈希；只有其中一个组件时在目标后面写上 `ffmpeg` 或 `neural`。
+`NERI_FFMPEG_DIR`、`NERI_NEURAL_DIR` 只控制运行时查找，不会把文件加入安装包。完整 Linux / macOS 命令见 FFmpeg 文档。
 
-| 平台 | Rust 目标 | FFmpeg 目标 | Release 产物 |
+| 平台 | Rust 目标 | 动态库目标 | Release 产物 |
 | --- | --- | --- | --- |
 | Windows x64 | `x86_64-pc-windows-msvc` | `windows-x86_64` | NSIS `.exe` |
 | macOS Apple Silicon | `aarch64-apple-darwin` | `macos-aarch64` | `.dmg`，最低系统配置 11.0 |
@@ -207,7 +226,7 @@ Linux 本地生成 `.AppImage`，工作流上传时压为 `.tar.gz`。
 
 Linux 产物会把 glibc 符号版本钉在构建机上：滚动发行版本机编出的包在 Debian / Ubuntu LTS 上会报
 `GLIBC_2.xx not found`。Release 与 Artifacts 工作流在 `ubuntu:22.04` 容器里构建，下限固定为 glibc 2.35，
-并用 `scripts/linux/check-glibc.sh` 校验主程序与随包 FFmpeg，用 `scripts/linux/check-appimage-tray.sh` 确认 AppImage 里的托盘库及其依赖都从包内加载。要把本地测试包发给别人时，用 Docker 或
+并用 `scripts/linux/check-glibc.sh` 校验主程序与随包动态库，用 `scripts/linux/check-appimage-tray.sh` 确认 AppImage 里的托盘库及其依赖都从包内加载。要把本地测试包发给别人时，用 Docker 或
 Podman 运行 `scripts/linux/build-in-container.sh`，产物在 `src-tauri/target/linux-glibc-2.35/`，结束时会打印所需的最高 GLIBC 版本。
 
 Flatpak 是可选渠道：`packaging/flatpak/` 把 `.deb` 重新打包进固定的 GNOME 51 运行时（WebKitGTK 版本随之固定），
@@ -250,13 +269,14 @@ macOS 使用 ad-hoc 签名，未经 Apple 公证。Release 检查 dylib 架构�
   - `events.rs`、`platform_webview/`、`sync_state.rs`：为领域 crate 注入的宿主能力（事件、WebView 令牌、同步状态）。
 - `src-tauri/crates/`（领域 crate，均不依赖 Tauri，依赖方向见 [实现概览](docs/implementation.md)）
   - `neri-playback`：CPAL 输出、Symphonia / FFmpeg 解码、Range / HLS、缓冲、队列、DSP、变速与媒体会话；
-    `native/ffmpeg/`、`native/dsp/` 的 C++17 代码由该 crate 的 `build.rs` 编译。
+    `native/` 和共用仓库 `native/dsp` 的 C++17 代码由该 crate 的 `build.rs` 编译。
+  - `neri-neural`：设备端推理（卡拉 OK 人声分离、歌词逐字对齐）、模型下载与缓存；算法的 C++ 在共用仓库 `native/`。
   - `neri-platform`：平台请求、授权、元数据与 Cookie Jar；不在前端复制平台签名或凭据逻辑。
   - `neri-library`：数据库、本地扫描与标签、歌单、歌词解析 / 匹配、统计、下载元数据与云同步。
   - `neri-listentogether`：一起听协议、会话与 WebSocket；前端部分在 `src/stores/listenTogether/`。
   - `neri-common`、`neri-model`：错误、原子写入、凭据存储、配置备份编解码与共享数据模型。
 - `scripts/`、`tools/quality/`、`.github/workflows/`
-  - 前端回归、开发启动、FFmpeg 构建、跨端辅助检查、质量门禁与 CI / 发布。
+  - 前端回归、开发启动、FFmpeg 与推理运行库构建、跨端辅助检查、质量门禁与 CI / 发布。
 
 新增 IPC 时，需要实现 `commands/` 入口（业务逻辑放进对应 crate）、在 `ipc_registry.rs` 的 `generate_handler!` 注册，
 并同步前端命令、参数和返回类型；新的 `invoke()` 放在 stores / modules，不放进组件和页面。JavaScript 参数与 Rust / serde 命名保持一致。
@@ -300,13 +320,17 @@ macOS 使用 ad-hoc 签名，未经 Apple 公证。Release 检查 dylib 架构�
 
 ### 常见扩展路径 / Extension Paths
 
-#### 1. 新增平台或搜索来源
+#### 1. 修改平台或搜索来源
+
+应用本身不再接入新的平台，新的来源请写成模组。下面说的是已经接入的这些。
 
 1. 先检查 `neri-platform` 的 `api/`、`auth/`，以及 `commands/discover/search_cmd.rs`、
    `commands/discover/explore_cmd.rs` 与 `commands/settings_cmd.rs` 中已有请求和取流入口。
-2. 明确新来源承担搜索、元数据补全还是实际播放，保留原始曲目身份与最终播放来源的区别。
+2. 明确改的是搜索、元数据补全还是实际播放，保留原始曲目身份与最终播放来源的区别。
 3. 同步前端来源模型、搜索状态、路由、登录、封面、歌词、下载和统计身份。
 4. 添加解析 / 签名回归，并单独记录真实平台请求验证；不要提交账号凭据或签名 URL。
+5. 自建服务器（`neri-platform` 的 `api/subsonic/`）的播放、下载和封面都经 `resource::get` 签名后发出，
+   歌曲引用与封面指纹要与 Android 逐字节一致；界面代码在 `src/modules/server/`、`src/stores/server/` 与 `src/components/server/`。
 
 #### 2. 修改播放、队列或音效
 
@@ -315,14 +339,14 @@ macOS 使用 ad-hoc 签名，未经 Apple 公证。Release 检查 dylib 架构�
 2. 同时检查取消、快速切歌、seek、预取、失败回退、续播与音频信息更新。
    保留 generation 校验和来源 / 客户端相关缓存身份。
 3. DSP 变更还需检查 `src/modules/audioEffects/`、`neri-playback` 的 `processing/dsp.rs`、`processing/dsp_settings.rs`
-   及 `native/dsp/` 的参数布局和来源说明；不在实时音频回调中引入配置、锁等待或堆分配。
+   及 `vendor/NeriPlayer-Core/native/dsp` 的参数布局；不在实时音频回调中引入配置、锁等待或堆分配。
 4. 逻辑测试外，在原生应用验证实际播放、输出设备切换和参数变化，记录系统与设备环境。
 
 #### 3. 修改下载、本地音乐或标签
 
 1. 查看 `src/modules/download/`、`src/stores/download.ts` 与
-   `commands/download_cmd/`（`mod.rs`、`catalog.rs`、`recovery.rs`、`validation.rs`、`artwork.rs`），以及 `neri-library` 的
-   `download_metadata.rs`、`downloads.rs`。
+   `commands/download_cmd/`（`mod.rs`、`publish.rs`、`sidecars.rs`、`handover.rs`、`catalog.rs`、`recovery.rs`、
+   `validation.rs`、`artwork.rs`），以及 `neri-library` 的 `download_metadata.rs`、`downloads.rs`。
 2. 修改扫描和标签时检查 `commands/local_files_cmd.rs`，以及 `neri-library` 的 `library/local_index.rs`
    与 `library/local_file_tags.rs`，区分索引、歌单记录和真实文件。
 3. 保留任务取消、恢复、sidecar 与清单一致性；使用测试文件验证失败 / 取消不会破坏原文件。
@@ -384,6 +408,16 @@ Bilibili CC 字幕移植依据 Android PR #575，参考提交 `43cf89ae2e331f80e
 2. 保留单实例、窗口状态、事件清理、IME 输入与全局快捷键边界；不要扩大不必要的 Tauri 权限。
 3. 在实际 WebView 环境检查主窗口、托盘弹窗、桌面歌词、媒体键和退出路径。
    涉及平台分支时，明确记录已验证平台与未验证平台。
+
+#### 9. 修改模组系统
+
+1. 同一个模组两边都要能跑。运行库脚本只有一份，在 `vendor/NeriPlayer-Core/mod`，
+   新接口先在共用仓库定下来，再移动子模块。
+2. 新增一个请求要在 `neri-mod` 的 `broker/table.rs` 写明权限和次数，再在前端用 `registerModOperations` 登记执行的函数。
+   电脑上做不到的能力加进运行库启动时给的缺席名单，让 `neri.has()` 如实回答，不要让它报错。
+3. 隔离进程发来的内容、模组返回的列表和地址都当作不可信输入，数量和长度都要有上限；模组的文字只当纯文字显示。
+4. 没有装模组的人不能因此变慢：播放、切歌和列表里的接入点先判断有没有模组订阅。
+5. 跑 `cargo test -p neri-mod` 和 `cargo test --test mod_sandbox`，后者用真的可执行文件启动隔离进程。
 
 ---
 
@@ -498,7 +532,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked --workspace
 | 音效 | `pnpm test:audio-effects-model`、`pnpm test:audio-effects-store`、`pnpm test:audio-effects-ui` |
 | 同步与分 P 规则 | `pnpm test:sync-protocol-upgrade`、`pnpm test:history-sync`、`pnpm test:bili-video-skip` |
 | 一起听 | `pnpm test:listen-together-protocol`、`pnpm test:listen-together-queue`、`pnpm test:listen-together-reconnect` |
-| 原生界面与打包配置 | `pnpm test:tray-popup`、`pnpm test:title-bar-window-state`、`pnpm test:ffmpeg-bundle` |
+| 原生界面与打包配置 | `pnpm test:tray-popup`、`pnpm test:title-bar-window-state`、`pnpm test:native-bundle` |
 
 完整清单以 `package.json` 为准。Rust 可以按 crate 和模块过滤：
 
@@ -508,7 +542,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked -p neri-listentogether
 cargo test --manifest-path src-tauri/Cargo.toml --locked -p neri-library --lib library::local_file_tags::tests
 ```
 
-FFmpeg 配置测试使用模拟库；实际解码测试还需匹配共享库。
+动态库打包配置测试使用模拟库；实际解码测试还需匹配共享库。
 未设置 `NERI_REQUIRE_FFMPEG=1` 时，部分测试缺库会跳过。
 按 [FFmpeg 文档](src-tauri/crates/neri-playback/native/ffmpeg/README.md)设置 `NERI_FFMPEG_DIR` 和该变量后运行解码测试，
 再单独验证安装包内资源与安装后播放。
@@ -538,17 +572,20 @@ node -p "typeof require('node:zlib').zstdDecompressSync"
 - **CI / `build.yml`**：main / master 推送、PR 或手动触发，运行前端类型检查、ESLint、回归脚本与 Vitest
   （含覆盖率摘要）和构建；质量门禁（模块边界、IPC 契约及其自测）；Linux 上的 rustfmt 与 debug / release
   Clippy、完整 workspace 测试与 Rust 覆盖率（`cargo llvm-cov`）；四目标 Rust locked check 与部分测试；
-  以及 Windows x64、macOS arm64、Linux x64 随包 FFmpeg 解码检查。
+  以及 Windows x64、macOS arm64、Linux x64 上随包 FFmpeg 的解码检查和推理运行库的真模型检查。
 - **Artifacts / `artifacts.yml`**：main / master 推送或手动触发，生成四目标测试包；
   安装包保留 3 天、构建元数据保留 14 天，不发布 GitHub Release。
+- **启动冒烟测试 / `scripts/smoke/`**：Artifacts 和 Release 都会把刚打好的安装包装上并启动一次，
+  等到界面就绪、保持运行、第二次启动交给已有窗口且没有崩溃报告才算通过。脚本只在 CI 里运行，不会动本机安装的应用。
 - **FFmpeg / `ffmpeg.yml`**：手动或被其他工作流调用，生成四份 `ffmpeg-<目标>` artifact。
+- **Neural runtime / `neural.yml`**：同上，生成四份 `neural-<目标>` artifact。
 - **Release / `release.yml`**：`v*` 标签或手动指定 `target_ref`，独立构建并检查安装包。
   手动路径生成构建版本标签；标签触发且标签含连字符时标记 prerelease。
   Release 附 FFmpeg 源码、构建脚本、macOS 安装说明与 `SHA256SUMS.txt`。
 
 门禁规则与基线说明见 [tools/quality/README.md](tools/quality/README.md)，可维护性度量可用 `python3 -B tools/quality/maintainability.py --run` 复现。
 CI 和 Artifacts 对纯文档、许可证和模板变更设有路径忽略；没有运行记录不等于检查通过。
-工作流检查包内容不替代安装后的原生验收。
+冒烟测试只证明安装包能启动，不替代安装后的原生验收。
 
 ---
 
@@ -561,8 +598,7 @@ CI 和 Artifacts 对纯文档、许可证和模板变更设有路径忽略；没
 - `vendor/applemusic-like-lyrics` 按自身 AGPL-3.0 许可分发。
   FFmpeg 共享库未启用 GPL / nonfree 组件，按 LGPL-2.1-or-later 分发，
   需要保留许可、构建信息、对应源码和构建脚本。
-- Android DSP 移植来源及 GPL-3.0 文本见 [native/dsp](src-tauri/crates/neri-playback/native/dsp/README.md)；
-  桌面 DSP 不采用 Android USB 路径的替代授权。
+- `vendor/NeriPlayer-Core` 按 GPL-3.0 分发，不采用 Android USB 路径的替代授权。
 - 移植 Android 或其他项目实现时，保留版权和许可声明，在提交正文注明来源及对照版本。
   不提交或公开 Cookie、Token、密码、完整配置导出、私有曲库、数据库或敏感日志。
 

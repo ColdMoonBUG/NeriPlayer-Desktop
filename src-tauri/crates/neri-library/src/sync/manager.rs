@@ -8,7 +8,7 @@ use super::serializer;
 use super::state_store::{SyncStateStore, CAUSAL_COUNTER_KEY, DEVICE_ID_KEY};
 use crate::library::playlist::{self, Playlist, PlaylistStore};
 use neri_common::error::{AppError, AppResult};
-use neri_model::{TrackInfo, TrackSource};
+use neri_model::{ModSongRef, ServerSongRef, TrackInfo, TrackSource};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
@@ -134,7 +134,8 @@ pub fn complete_cloud_sync(
 ) -> AppResult<SyncOutcome> {
     let bili_video_skip_rules =
         crate::library::bili_video_skip::rules_from_extensions(&completed.merged.extensions)?;
-    let lyric_offsets = apply_cloud_sync_locally(&completed.merged, &completed.scope, epoch)?;
+    let lyric_offsets =
+        apply_cloud_sync_locally(local, &completed.merged, &completed.scope, epoch)?;
     let previous_playlists = completed
         .remote
         .as_ref()
@@ -191,14 +192,15 @@ pub fn complete_cloud_sync(
 ///
 /// 返回校正后的歌词偏移映射（没有改动时为 None）
 fn apply_cloud_sync_locally(
+    local: &SyncData,
     merged: &SyncData,
     scope: &str,
     epoch: u64,
 ) -> AppResult<Option<std::collections::BTreeMap<String, i64>>> {
     let _guard = playlist::lock_io();
     ensure_local_playlist_epoch(epoch)?;
-    let store = merged_playlist_store(merged)?;
-    let synced_offsets = synced_lyric_offsets(merged);
+    let store = merged_playlist_store(merged, PlaylistStore::load()?, &HashMap::new());
+    let synced_offsets = synced_lyric_offsets(local, merged);
     let lyric_offsets = crate::db::user_db()?.write(|transaction| {
         super::storage::save_archive_metadata(transaction, merged)?;
         store.save_into(transaction)?;
@@ -211,24 +213,51 @@ fn apply_cloud_sync_locally(
     Ok(lyric_offsets)
 }
 
-/// 合并后各歌单副本里出现过的非 0 逐曲歌词偏移，按桌面曲目 id 汇总
+/// 合并后各歌单副本里出现过的非 0 逐曲歌词偏移，按桌面曲目 id 汇总；别的设备恢复了默认的歌只有一个 0
 ///
 /// 只看本地歌单：Android 改偏移时会写回所有包含该曲的本地歌单，收藏的在线歌单只是快照
-fn synced_lyric_offsets(merged: &SyncData) -> HashMap<String, Vec<i64>> {
+fn synced_lyric_offsets(local: &SyncData, merged: &SyncData) -> HashMap<String, Vec<i64>> {
     let mut offsets: HashMap<String, Vec<i64>> = HashMap::new();
-    let songs = merged
-        .playlists
-        .iter()
-        .filter(|playlist| !playlist.is_deleted)
-        .flat_map(|playlist| playlist.songs.iter())
-        .filter(|song| song.user_lyric_offset_ms != 0);
-    for song in songs {
+    for (_, song) in live_playlist_songs(merged).filter(|(_, song)| song.user_lyric_offset_ms != 0)
+    {
         let values = offsets.entry(sync_song_to_track(song).id).or_default();
         if !values.contains(&song.user_lyric_offset_ms) {
             values.push(song.user_lyric_offset_ms);
         }
     }
+    for song in songs_reset_to_default(local, merged) {
+        offsets
+            .entry(sync_song_to_track(song).id)
+            .or_insert_with(|| vec![0]);
+    }
     offsets
+}
+
+/// 同一个歌单里的这首歌原来有偏移、合并后成了 0，才是别的设备恢复了默认。
+/// 歌单里本来就是 0 的不算：那首歌可能是加进歌单之前在本机调的，只有本机记着
+fn songs_reset_to_default<'a>(local: &SyncData, merged: &'a SyncData) -> Vec<&'a SyncSong> {
+    let adjusted: HashSet<(&str, String)> = live_playlist_songs(local)
+        .filter(|(_, song)| song.user_lyric_offset_ms != 0)
+        .map(|(playlist, song)| (playlist, song.identity().stable_key()))
+        .collect();
+    if adjusted.is_empty() {
+        return Vec::new();
+    }
+    live_playlist_songs(merged)
+        .filter(|(_, song)| song.user_lyric_offset_ms == 0)
+        .filter(|(playlist, song)| adjusted.contains(&(*playlist, song.identity().stable_key())))
+        .map(|(_, song)| song)
+        .collect()
+}
+
+fn live_playlist_songs(data: &SyncData) -> impl Iterator<Item = (&str, &SyncSong)> {
+    data.playlists
+        .iter()
+        .filter(|playlist| !playlist.is_deleted)
+        .flat_map(|playlist| {
+            let id = playlist.id.as_str();
+            playlist.songs.iter().map(move |song| (id, song))
+        })
 }
 
 /// 读取旧版同步侧车里的统计来源（仅供旧版统计导入使用）
@@ -253,12 +282,15 @@ pub fn build_local_sync_data(
     let hostname = whoami::fallible::hostname().unwrap_or_else(|_| "Desktop".into());
 
     // 歌单、删除墓碑、收藏与同步元数据来自同一次读取，不能读到前后不一致的库
-    let (store, favorites, stored, metadata) = crate::db::user_db()?.read(|connection| {
+    let (store, favorites, stored, metadata, moods) = crate::db::user_db()?.read(|connection| {
         Ok((
             PlaylistStore::load_from(connection)?,
             crate::library::favorites::load_from(connection, true)?,
             super::storage::load_recent_play_history(connection)?,
             super::storage::load_archive_metadata(connection)?,
+            stats
+                .as_ref()
+                .map(|_| crate::insight::known_moods(connection)),
         ))
     })?;
     let mut recent_plays = history_entries
@@ -271,7 +303,15 @@ pub fn build_local_sync_data(
         merge::merge_recent_play_deletions(&recent_play_deletions, &stored.recent_play_deletions);
     recent_plays =
         merge::merge_recent_plays(&recent_plays, &stored.recent_plays, &recent_play_deletions);
-    let stats = stats.unwrap_or_default();
+    let mut stats = stats.unwrap_or_default();
+    match moods {
+        Some(Ok(moods)) => attach_moods(&mut stats.stats, moods),
+        // 情绪读不出来时照样同步统计
+        Some(Err(error)) => {
+            log::warn!(target: "sync", "moods found on this device are left out: {error}")
+        }
+        None => {}
+    }
     let cleared_at = stats.cleared_at.max(metadata.playback_stats_cleared_at);
     let buckets =
         merge::merge_stat_buckets(&stats.buckets, &metadata.playback_stat_buckets, cleared_at);
@@ -294,6 +334,14 @@ pub fn build_local_sync_data(
         playlist_song_deletions: local_playlist_song_deletions(&store),
         extensions: metadata.extensions,
     })
+}
+
+fn attach_moods(stats: &mut [SyncTrackStat], mut moods: HashMap<String, Vec<SyncTrackMood>>) {
+    for stat in stats {
+        if let Some(own) = moods.remove(&stat.identity_key) {
+            stat.moods = own;
+        }
+    }
 }
 
 /// 前端历史转成同步条目
@@ -524,8 +572,10 @@ pub fn track_to_playlist_song_deletion_pub(
 
 fn song_deletion_identity(song: &SyncSong) -> SongIdentity {
     let identity = song.identity();
-    // 旧 B 站载荷的 album 可能为空，墓碑使用分 P 身份以匹配回填前后的记录
-    if identity.album == "bilibili" {
+    // 旧 B 站载荷的 album 可能为空，墓碑使用分 P 身份以匹配回填前后的记录；
+    // 服务器和模组歌曲各端存的专辑名不一样，墓碑与 Android 一样写完整引用
+    let by_reference = song.server_song().is_some() || song.mod_song().is_some();
+    if by_reference || identity.album == "bilibili" {
         identity
     } else {
         song.raw_identity()
@@ -536,6 +586,10 @@ fn song_deletion_identity(song: &SyncSong) -> SongIdentity {
 pub fn track_to_sync_song(track: &TrackInfo) -> SyncSong {
     if let Some(payload) = &track.sync_payload {
         let mut preserved = payload.normalized_for_sync();
+        fill_missing_identity(track, &mut preserved);
+        if preserved.name.trim().is_empty() {
+            fill_missing_display_info(track, &mut preserved);
+        }
         if track.source == TrackSource::Bilibili
             || track.id.starts_with("bilibili:")
             || trimmed_text(preserved.channel_id.as_deref())
@@ -597,20 +651,100 @@ pub fn track_to_sync_song(track: &TrackInfo) -> SyncSong {
     }
 }
 
-fn fill_bilibili_sync_metadata(track: &TrackInfo, song: &mut SyncSong) {
-    // 分 P 曲目的载荷可能只有平台身份，显示信息仍在外层曲目上
-    if song.name.trim().is_empty() {
-        song.name.clone_from(&track.title);
+/// 搜索和在线歌单里的歌没有载荷，播放时调了歌词偏移或改了歌曲信息，载荷里就只有改动的几项。
+/// 不补上身份的话，这些歌会变成同一首没有歌名的歌，合并时只剩一首。
+/// 认得出平台的载荷不动：云端的删除记录按它原来的编号和专辑匹配
+fn fill_missing_identity(track: &TrackInfo, song: &mut SyncSong) {
+    let has_id = !song.id.is_empty() && song.id != "0";
+    let identified = has_id || song.audio_id.is_some() || !song.media_uri.is_empty();
+    if identified || track.source == TrackSource::Local {
+        return;
     }
-    if song.artist.trim().is_empty() {
-        song.artist.clone_from(&track.artist);
+    let platform = sync_platform_identity(track);
+    song.id = platform.id;
+    song.channel_id = platform.channel_id;
+    song.audio_id = platform.audio_id;
+    song.sub_audio_id = song.sub_audio_id.take().or(platform.sub_audio_id);
+    song.media_uri = platform.media_uri.unwrap_or_default();
+    if song.album.trim().is_empty() {
+        song.album.clone_from(&track.album);
     }
-    if song.cover_url.trim().is_empty() {
-        song.cover_url = track.cover_url.clone().unwrap_or_default();
-    }
+}
+
+/// 外层曲目显示的可能是用户改过的名字和封面，记着原来的就用原来的
+fn fill_missing_display_info(track: &TrackInfo, song: &mut SyncSong) {
+    let fill = |value: &mut String, original: &Option<String>, shown: &str| {
+        if value.trim().is_empty() {
+            *value = original.clone().unwrap_or_else(|| shown.to_string());
+        }
+    };
+    let cover = track.cover_url.as_deref().unwrap_or_default();
+    fill(&mut song.name, &song.original_name, &track.title);
+    fill(&mut song.artist, &song.original_artist, &track.artist);
+    fill(&mut song.cover_url, &song.original_cover_url, cover);
     if song.duration_ms <= 0 {
         song.duration_ms = track.duration_ms.try_into().unwrap_or(i64::MAX);
     }
+}
+
+/// 歌单里的一首歌编辑后的载荷。`edited` 是界面送来的原文
+///
+/// 编辑不会换歌：身份、令牌和加入时间都以已存的为准。同一首歌在别的歌单里另有一份令牌，
+/// 混用的话移出后同步又会回来；B 站整集也不能变成正在播放的那个分 P。从这里读出去的载荷总有 `addedAt`，按完整内容替换；
+/// 界面自己拼的没有，只取其中编辑的几项，其余沿用已存的
+pub fn edited_sync_payload(
+    stored: &TrackInfo,
+    edited: &serde_json::Map<String, serde_json::Value>,
+) -> AppResult<SyncSong> {
+    let membership = track_to_sync_song(stored);
+    let mut payload: SyncSong = if edited.contains_key("addedAt") {
+        serde_json::from_value(edited.clone().into())?
+    } else {
+        let before = serde_json::to_value(&membership)?;
+        let mut merged = before.clone();
+        for (key, value) in edited.iter().filter(|(key, _)| is_user_edit(key)) {
+            merged[key] = value.clone();
+        }
+        super::edited_info::keep_own_originals(stored, &before, edited, &mut merged);
+        serde_json::from_value(merged)?
+    };
+    payload.id = membership.id;
+    payload.album = membership.album;
+    payload.media_uri = membership.media_uri;
+    payload.channel_id = membership.channel_id;
+    payload.audio_id = membership.audio_id;
+    payload.sub_audio_id = membership.sub_audio_id;
+    payload.sync_membership_tokens = membership.sync_membership_tokens;
+    payload.legacy_added_at = membership.legacy_added_at;
+    payload.sync_metadata_version = payload
+        .sync_metadata_version
+        .max(CURRENT_SYNC_METADATA_VERSION);
+    Ok(payload)
+}
+
+fn is_user_edit(field: &str) -> bool {
+    field == "userLyricOffsetMs"
+        || ["custom", "original", "matched", "lyricSync"]
+            .iter()
+            .any(|prefix| field.starts_with(prefix))
+}
+
+/// 同一个视频的两个不同分 P：同步回来的曲目 id 里没有 cid，只比 id 会当成同一首
+pub fn are_different_video_parts(left: &TrackInfo, right: &TrackInfo) -> bool {
+    matches!((video_part(left), video_part(right)), (Some(left), Some(right)) if left != right)
+}
+
+/// B 站视频的哪一个分 P；还不知道时为 None
+pub fn video_part(track: &TrackInfo) -> Option<&str> {
+    let song = track.sync_payload.as_ref();
+    song.and_then(|song| trimmed_text(song.sub_audio_id.as_deref()))
+        .or_else(|| song.and_then(|song| bilibili_cid_from_album(&song.album)))
+        .or_else(|| bilibili_cid_from_album(&track.album))
+}
+
+fn fill_bilibili_sync_metadata(track: &TrackInfo, song: &mut SyncSong) {
+    // 分 P 曲目的载荷可能只有平台身份，显示信息仍在外层曲目上
+    fill_missing_display_info(track, song);
     if song.album.trim().is_empty() {
         song.album.clone_from(&track.album);
     }
@@ -644,6 +778,26 @@ struct SyncPlatformIdentity {
 }
 
 fn sync_platform_identity(track: &TrackInfo) -> SyncPlatformIdentity {
+    if let Some(server) = ServerSongRef::from_track_id(&track.id) {
+        return SyncPlatformIdentity {
+            id: server.numeric_id().to_string(),
+            media_uri: Some(server.media_uri()),
+            channel_id: Some(ServerSongRef::CHANNEL.into()),
+            audio_id: Some(server.audio_id()),
+            sub_audio_id: None,
+        };
+    }
+
+    if let Some(song) = ModSongRef::from_track_id(&track.id) {
+        return SyncPlatformIdentity {
+            id: song.numeric_id().to_string(),
+            media_uri: Some(song.media_uri()),
+            channel_id: Some(ModSongRef::CHANNEL.into()),
+            audio_id: Some(song.audio_id()),
+            sub_audio_id: None,
+        };
+    }
+
     if let Some(nid) = track.id.strip_prefix("netease:") {
         return SyncPlatformIdentity {
             id: nid.to_string(),
@@ -745,6 +899,24 @@ pub fn sync_song_to_track_pub(song: &SyncSong) -> TrackInfo {
     sync_song_to_track(song)
 }
 
+/// 不认识模组或服务器歌曲的旧版把同步来的歌存成了本地歌曲；认得出引用的换回本来的来源，其余返回 None
+pub(crate) fn recognize_synced_track(track: &TrackInfo) -> Option<TrackInfo> {
+    let song = track
+        .sync_payload
+        .as_ref()
+        .filter(|_| track.source == TrackSource::Local)?;
+    if song.server_song().is_none() && song.mod_song().is_none() {
+        return None;
+    }
+    let known = sync_song_to_track(song);
+    Some(TrackInfo {
+        id: known.id,
+        source: known.source,
+        playlist_key: known.playlist_key,
+        ..track.clone()
+    })
+}
+
 fn sync_song_to_track(song: &SyncSong) -> TrackInfo {
     use neri_model::TrackSource;
 
@@ -760,7 +932,11 @@ fn sync_song_to_track(song: &SyncSong) -> TrackInfo {
     let is_qq = channel == "qq";
     let is_netease = channel == "netease" || (!song.id.is_empty() && song.media_uri.is_empty());
 
-    let (full_id, source) = if is_youtube {
+    let (full_id, source) = if let Some(server) = song.server_song() {
+        (server.track_id(), TrackSource::Subsonic)
+    } else if let Some(song) = song.mod_song() {
+        (song.track_id(), TrackSource::Mod)
+    } else if is_youtube {
         // ytmusic://video/{videoId}?playlistId=... -> 提取 videoId
         let video_id = audio_id
             .or_else(|| song.media_uri.strip_prefix("ytmusic://video/"))
@@ -872,7 +1048,7 @@ fn local_sync_playlists(store: &PlaylistStore) -> Vec<SyncPlaylist> {
     playlists
 }
 
-fn sync_playlist_id(id: i64, name: &str) -> String {
+pub fn sync_playlist_id(id: i64, name: &str) -> String {
     system_playlist_id(id, name).unwrap_or(id).to_string()
 }
 
@@ -960,10 +1136,16 @@ fn resolve_system_id(sp_id: &str, sp_name: &str) -> i64 {
     0 // 需要分配新 ID
 }
 
-/// 将同步合并后的歌单回写到本地存储（对齐 Android applyMergedDataToLocal）
-pub fn save_synced_playlists(merged: &SyncData) -> AppResult<()> {
+/// 在同一把歌单锁内读取本地快照、修改并写回：快照在锁外取的话，期间的本地编辑会被旧快照覆盖。
+/// `edit` 返回换了 id 的歌单（新 id → 被它取代的本地 id），本地文件和封面照样从原来那份接过来
+pub fn update_synced_playlists(
+    state: &dyn SyncStateStore,
+    edit: impl FnOnce(&mut SyncData) -> HashMap<String, String>,
+) -> AppResult<()> {
     let _guard = playlist::lock_io();
-    save_synced_playlists_locked(merged)
+    let mut data = build_local_sync_data(state, None, None, None)?;
+    let replaced = edit(&mut data);
+    save_synced_playlists_locked(&data, &replaced)
 }
 
 const LOCAL_CHANGED_DURING_SYNC: &str =
@@ -985,8 +1167,12 @@ pub fn is_local_change_conflict(error: &AppError) -> bool {
     matches!(error, AppError::Other(message) if message == LOCAL_CHANGED_DURING_SYNC)
 }
 
-fn save_synced_playlists_locked(merged: &SyncData) -> AppResult<()> {
-    let store = merged_playlist_store(merged)?;
+/// 将同步合并后的歌单回写到本地存储（对齐 Android applyMergedDataToLocal），调用方持有歌单锁
+fn save_synced_playlists_locked(
+    merged: &SyncData,
+    replaced: &HashMap<String, String>,
+) -> AppResult<()> {
+    let store = merged_playlist_store(merged, PlaylistStore::load()?, replaced);
     // 歌单与收藏（含删除墓碑）在同一事务里落库，不会出现只写了一半的同步结果；
     // 写失败必须上抛，静默吞掉会让用户以为已同步
     crate::db::user_db()?.write(|transaction| {
@@ -997,10 +1183,13 @@ fn save_synced_playlists_locked(merged: &SyncData) -> AppResult<()> {
     Ok(())
 }
 
-/// 以本地歌单库为基底构建合并后的歌单库（保留本地 ID 映射与本地文件曲目）
-fn merged_playlist_store(merged: &SyncData) -> AppResult<PlaylistStore> {
-    // 读取失败时中止回写：在空库上重建会把用户本地独有的歌单 ID 映射全部丢弃
-    let mut store = PlaylistStore::load()?;
+/// 以本地歌单库为基底构建合并后的歌单库（保留本地 ID 映射与本地文件曲目）。
+/// 本地库读取失败时调用方必须中止回写：在空库上重建会把用户本地独有的歌单 ID 映射全部丢弃
+fn merged_playlist_store(
+    merged: &SyncData,
+    mut store: PlaylistStore,
+    replaced: &HashMap<String, String>,
+) -> PlaylistStore {
     let existing_playlists = store.playlists.clone();
 
     let mut new_playlists: Vec<Playlist> = Vec::new();
@@ -1048,8 +1237,9 @@ fn merged_playlist_store(merged: &SyncData) -> AppResult<PlaylistStore> {
         }
         active_ids.insert(local_id);
 
+        let previous_id = replaced.get(&playlist.id).unwrap_or(&playlist.id);
         let current_playlist = existing_playlists.iter().find(|current| {
-            current.id == local_id || sync_playlist_id(current.id, &current.name) == playlist.id
+            current.id == local_id || sync_playlist_id(current.id, &current.name) == *previous_id
         });
         let mut seen_song_keys = HashSet::new();
         let mut tracks: Vec<TrackInfo> = playlist
@@ -1119,7 +1309,7 @@ fn merged_playlist_store(merged: &SyncData) -> AppResult<PlaylistStore> {
         })
         .collect();
     store.fix_next_id();
-    Ok(store)
+    store
 }
 
 /// 本地文件不参与同步，回写时仍跟在原来的前一首后面，不能每轮同步都被挤到歌单末尾；
@@ -1129,6 +1319,17 @@ fn keep_local_tracks_in_place(synced: Vec<TrackInfo>, current: &[TrackInfo]) -> 
     for (index, track) in synced.iter().enumerate() {
         positions.entry(track.id.as_str()).or_insert(index);
     }
+    // 旧版认不出来源的歌也存成了本地歌曲，新版认出来后同步的就是它，留着会变成两首
+    let synced_keys: HashSet<&str> = synced
+        .iter()
+        .filter_map(|track| track.playlist_key.as_deref())
+        .collect();
+    let is_synced = |track: &TrackInfo| {
+        track
+            .sync_payload
+            .as_ref()
+            .is_some_and(|song| synced_keys.contains(song.identity().stable_key().as_str()))
+    };
     let mut known = HashSet::new();
     let mut placed = HashSet::new();
     // 第 0 组排在最前，第 n 组跟在 synced 的第 n 首后面
@@ -1138,7 +1339,10 @@ fn keep_local_tracks_in_place(synced: Vec<TrackInfo>, current: &[TrackInfo]) -> 
         if let Some(index) = positions.get(track.id.as_str()) {
             known.insert(*index);
             group = index + 1;
-        } else if track.source == TrackSource::Local && placed.insert(track.id.as_str()) {
+        } else if track.source == TrackSource::Local
+            && !is_synced(track)
+            && placed.insert(track.id.as_str())
+        {
             groups[group].push(track.clone());
         }
     }
@@ -1232,9 +1436,28 @@ fn local_playlist_song_deletions(store: &PlaylistStore) -> Vec<SyncPlaylistSongD
         .collect()
 }
 
-/// 加载上次同步后每个歌单的歌曲 stable_key 集合（三方歌曲合并的删除检测基线）
-pub fn load_base_snapshot(scope: &str) -> AppResult<HashMap<String, HashSet<String>>> {
+/// 加载这个同步目标上次同步后的歌单先后和每个歌单里的歌（三方合并的基线）
+pub fn load_base_snapshot(scope: &str) -> AppResult<merge::SyncBase> {
     crate::db::user_db()?.read(|connection| super::storage::load_base_snapshot(connection, scope))
+}
+
+pub(super) fn note_publishing(
+    local: &SyncData,
+    published: &SyncData,
+    scope: &str,
+) -> AppResult<()> {
+    crate::db::user_db()?
+        .write(|transaction| super::storage::note_publishing(transaction, local, published, scope))
+}
+
+pub(super) fn confirm_published(
+    local: &SyncData,
+    published: &SyncData,
+    scope: &str,
+) -> AppResult<()> {
+    crate::db::user_db()?.write(|transaction| {
+        super::storage::confirm_published(transaction, local, published, scope)
+    })
 }
 
 /// 读取可选 JSON 文件：不存在表示首次运行，损坏则隔离现场并失败。
@@ -1329,6 +1552,58 @@ mod tests {
         );
     }
 
+    /// 记录取自合并结果，下次却拿本机歌单库读出来的去比：没有人动过时两者必须一样，
+    /// 否则每个歌单都会被当成本机改过
+    #[test]
+    fn an_untouched_playlist_still_matches_its_record_after_the_local_library() {
+        let song = |id: &str, album: &str, channel: Option<&str>, uri: &str, added_at| SyncSong {
+            id: id.into(),
+            name: "Song".into(),
+            album: album.into(),
+            media_uri: uri.into(),
+            channel_id: channel.map(String::from),
+            added_at,
+            ..Default::default()
+        };
+        let songs = vec![
+            song("5", "Album", None, "", 60),
+            song("4", "Bilibili|7|BV1xx", None, "", 50),
+            song("3", "Bilibili", Some("bilibili"), "", 40),
+            song("0", "Album", None, "ytmusic://video/abc?playlistId=p", 30),
+            SyncSong {
+                audio_id: Some("mid".into()),
+                ..song("2", "Album", Some("qq"), "", 20)
+            },
+            song("1", "netease", Some("netease"), "", 0),
+        ];
+        let playlist = SyncPlaylist {
+            id: "7".into(),
+            name: " 歌单 ".into(),
+            songs,
+            created_at: 7,
+            modified_at: 60,
+            is_deleted: false,
+            song_order_version: DISPLAY_ORDER_SONG_ORDER_VERSION,
+        };
+        let data = SyncData {
+            playlists: vec![playlist],
+            ..Default::default()
+        };
+        let merged = merge::three_way_merge(&data, &data, 0, &Default::default());
+
+        let database = crate::db::UserDatabase::open_in_memory().unwrap();
+        let store = merged_playlist_store(&merged, PlaylistStore::default(), &HashMap::new());
+        database
+            .write(|transaction| store.save_into(transaction))
+            .unwrap();
+        let stored = database.read(PlaylistStore::load_from).unwrap();
+
+        assert_eq!(
+            merge::record_playlists(&local_sync_playlists(&stored), Default::default()),
+            merge::record_playlists(&merged.playlists, Default::default())
+        );
+    }
+
     #[test]
     fn tombstones_keep_their_deletion_time_across_snapshots() {
         let mut store = playlist::PlaylistStore::default();
@@ -1408,7 +1683,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let offsets = synced_lyric_offsets(&data);
+        let offsets = synced_lyric_offsets(&data, &data);
         assert_eq!(offsets.get("netease:100"), Some(&vec![-200, 300]));
         assert!(
             !offsets.contains_key("netease:101"),
@@ -1417,6 +1692,50 @@ mod tests {
         assert!(
             !offsets.contains_key("netease:102"),
             "deleted playlists do not count"
+        );
+    }
+
+    #[test]
+    fn only_an_offset_that_this_sync_cleared_counts_as_reset() {
+        let song = |id: &str, offset| SyncSong {
+            id: id.into(),
+            name: "Song".into(),
+            user_lyric_offset_ms: offset,
+            ..Default::default()
+        };
+        let data = |playlists: Vec<(&str, Vec<SyncSong>)>| SyncData {
+            playlists: playlists
+                .into_iter()
+                .map(|(id, songs)| crate::sync::models::SyncPlaylist {
+                    id: id.into(),
+                    name: id.into(),
+                    songs,
+                    created_at: 1,
+                    modified_at: 1,
+                    is_deleted: false,
+                    song_order_version: 0,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let local = data(vec![
+            ("1", vec![song("reset", 500), song("kept", 500)]),
+            ("2", vec![song("kept", 500), song("never", 0)]),
+            ("3", vec![song("moved", 500)]),
+            ("4", vec![song("moved", 0)]),
+        ]);
+        let merged = data(vec![
+            ("1", vec![song("reset", 0), song("kept", 0)]),
+            ("2", vec![song("kept", 500), song("never", 0)]),
+            // 有偏移的那一份移出了歌单，剩下的一份本来就是 0
+            ("3", vec![]),
+            ("4", vec![song("moved", 0)]),
+        ]);
+        let expected = [("netease:reset", vec![0]), ("netease:kept", vec![500])]
+            .map(|(id, values)| (id.to_string(), values));
+        assert_eq!(
+            synced_lyric_offsets(&local, &merged),
+            HashMap::from(expected)
         );
     }
 
@@ -1531,6 +1850,134 @@ mod tests {
                 (position, device)
             );
         }
+    }
+
+    /// 回归：导入的歌单按名字取代本地那个并换了 id，回写时找不到原歌单，里面的本地文件丢失
+    #[test]
+    fn a_playlist_replaced_under_another_id_keeps_its_local_files() {
+        let track = |id: &str, source| TrackInfo {
+            id: id.into(),
+            title: id.into(),
+            artist: String::new(),
+            album: String::new(),
+            duration_ms: 1_000,
+            source,
+            url: String::new(),
+            cover_url: None,
+            added_at: 1,
+            sync_payload: None,
+            playlist_key: None,
+        };
+        let store = || {
+            let mut store = PlaylistStore::default();
+            store.playlists = vec![Playlist {
+                id: 2,
+                name: "Mix".into(),
+                tracks: vec![track("local:song", TrackSource::Local)],
+                modified_at: 30,
+            }];
+            store
+        };
+        let merged = SyncData {
+            playlists: vec![SyncPlaylist {
+                id: "10".into(),
+                name: "Mix".into(),
+                songs: Vec::new(),
+                created_at: 1,
+                modified_at: 10,
+                is_deleted: false,
+                song_order_version: 1,
+            }],
+            ..SyncData::default()
+        };
+        let written = |replaced: &[(&str, &str)]| {
+            let replaced = replaced
+                .iter()
+                .map(|(new, old)| (new.to_string(), old.to_string()))
+                .collect();
+            merged_playlist_store(&merged, store(), &replaced)
+                .playlists
+                .into_iter()
+                .map(|playlist| (playlist.id, playlist.tracks.len()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(written(&[("10", "2")]), [(10, 1)]);
+        // 普通同步里的同名歌单互不相干
+        assert_eq!(written(&[]), [(10, 0)]);
+    }
+
+    /// 不认识模组歌曲的旧版存下的样子：来源是本地，编号是纯数字，键和现在算的不同
+    fn stored_by_an_older_release(song: &SyncSong) -> TrackInfo {
+        TrackInfo {
+            id: song.id.clone(),
+            source: TrackSource::Local,
+            playlist_key: Some("1|mod|".into()),
+            ..sync_song_to_track(song)
+        }
+    }
+
+    fn mod_track(song_id: &str, added_at: i64) -> TrackInfo {
+        let mut song = track(&format!("mod:v1:com.example.radio:{song_id}"), added_at);
+        song.source = TrackSource::Mod;
+        song
+    }
+
+    /// 回归：旧版把模组歌曲存成本地歌曲，更新后同步又加了一份，歌单里同一首歌出现两次
+    #[test]
+    fn a_song_an_older_release_took_for_a_local_file_is_not_doubled_by_the_next_sync() {
+        let song = track_to_sync_song(&mod_track("U29uZw", 7));
+        let local_file = TrackInfo {
+            source: TrackSource::Local,
+            ..track("local:song", 3)
+        };
+        let mut store = PlaylistStore::default();
+        store.ensure_system_playlist(SYSTEM_FAVORITES_ID, "我喜欢的音乐");
+        store.playlists[0].tracks = vec![stored_by_an_older_release(&song), local_file];
+        let merged = SyncData {
+            playlists: vec![SyncPlaylist {
+                id: SYSTEM_FAVORITES_ID.to_string(),
+                name: "我喜欢的音乐".into(),
+                songs: vec![song],
+                created_at: 1,
+                modified_at: 10,
+                is_deleted: false,
+                song_order_version: 1,
+            }],
+            ..SyncData::default()
+        };
+
+        let written = merged_playlist_store(&merged, store, &HashMap::new());
+        let ids: Vec<&str> = written.playlists[0]
+            .tracks
+            .iter()
+            .map(|track| track.id.as_str())
+            .collect();
+        assert_eq!(ids, ["mod:v1:com.example.radio:U29uZw", "local:song"]);
+    }
+
+    #[test]
+    fn only_songs_with_a_known_reference_leave_the_local_source() {
+        let song = track_to_sync_song(&mod_track("U29uZw", 7));
+        let stored = TrackInfo {
+            title: "Renamed".into(),
+            added_at: 9,
+            ..stored_by_an_older_release(&song)
+        };
+        let found = recognize_synced_track(&stored).unwrap();
+        assert_eq!(found.id, "mod:v1:com.example.radio:U29uZw");
+        assert_eq!(found.source, TrackSource::Mod);
+        assert_eq!((found.title.as_str(), found.added_at), ("Renamed", 9));
+        assert_eq!(
+            found.playlist_key,
+            Some(playlist_track_identity_key_pub(&found))
+        );
+        assert!(recognize_synced_track(&found).is_none());
+
+        let mut local_file = track("local:song", 3);
+        local_file.source = TrackSource::Local;
+        assert!(recognize_synced_track(&local_file).is_none());
+        local_file.sync_payload = Some(track_to_sync_song(&local_file));
+        assert!(recognize_synced_track(&local_file).is_none());
     }
 
     #[test]
@@ -1739,6 +2186,140 @@ mod tests {
         assert_eq!(roundtrip[0].added_at, 777);
     }
 
+    fn with_payload(id: &str, payload: serde_json::Value) -> TrackInfo {
+        TrackInfo {
+            source: match id.split(':').next() {
+                Some("qq") => TrackSource::Qq,
+                Some("youtube") => TrackSource::Youtube,
+                Some("bilibili") => TrackSource::Bilibili,
+                _ => TrackSource::Netease,
+            },
+            sync_payload: serde_json::from_value(payload).unwrap(),
+            ..track(id, 123)
+        }
+    }
+
+    #[test]
+    fn a_payload_with_only_edits_keeps_the_song_it_belongs_to() {
+        for id in ["netease:1", "qq:mid", "youtube:abc", "bilibili:170001"] {
+            let untouched = track_to_sync_song(&with_payload(id, serde_json::Value::Null));
+            let edited = track_to_sync_song(&with_payload(
+                id,
+                serde_json::json!({ "userLyricOffsetMs": 500, "syncMetadataVersion": 1 }),
+            ));
+            assert_eq!(edited.identity(), untouched.identity(), "{id}");
+            assert_eq!(edited.raw_identity(), untouched.raw_identity(), "{id}");
+            assert_eq!(
+                (&edited.name, &edited.artist, &edited.cover_url),
+                (&untouched.name, &untouched.artist, &untouched.cover_url),
+                "{id}"
+            );
+            assert_eq!(edited.user_lyric_offset_ms, 500);
+        }
+    }
+
+    /// 云端的删除记录按这些载荷原来的编号和专辑匹配，补上别的就删不掉了
+    #[test]
+    fn a_payload_that_names_its_platform_keeps_its_own_identity() {
+        for (id, payload) in [
+            (
+                "youtube:abc",
+                serde_json::json!({ "id": "0", "name": "Song", "mediaUri": "ytmusic://video/abc",
+                    "channelId": "youtube_music", "audioId": "abc" }),
+            ),
+            (
+                "netease:1",
+                serde_json::json!({ "channelId": "netease", "audioId": "1" }),
+            ),
+        ] {
+            let track = with_payload(id, payload);
+            let song = track_to_sync_song(&track);
+            let sent = track.sync_payload.unwrap();
+            assert_eq!(song.raw_identity(), sent.raw_identity(), "{id}");
+            assert_eq!(song.identity(), sent.identity(), "{id}");
+            assert!(!song.name.is_empty(), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_renamed_song_without_its_own_details_is_not_given_the_new_name_as_its_own() {
+        let mut renamed = with_payload(
+            "netease:1",
+            serde_json::json!({ "customName": "Mine", "originalName": "Theirs" }),
+        );
+        renamed.title = "Mine".into();
+        let song = track_to_sync_song(&renamed);
+        assert_eq!(song.name, "Theirs");
+        assert_eq!(song.custom_name.as_deref(), Some("Mine"));
+    }
+
+    #[test]
+    fn a_complete_payload_is_not_touched_by_what_the_track_shows() {
+        let payload = serde_json::json!({
+            "id": 7, "name": "Song", "artist": "", "album": "Album", "coverUrl": "",
+            "channelId": "netease", "audioId": "7",
+        });
+        let song = track_to_sync_song(&with_payload("netease:7", payload));
+        assert_eq!(
+            (
+                song.name.as_str(),
+                song.artist.as_str(),
+                song.cover_url.as_str()
+            ),
+            ("Song", "", "")
+        );
+    }
+
+    #[test]
+    fn an_edit_keeps_the_membership_and_everything_it_did_not_change() {
+        let token = |counter| SyncCausalToken {
+            device_id: "desktop".into(),
+            counter,
+        };
+        let mut stored = with_payload(
+            "netease:1",
+            serde_json::json!({
+                "id": 1, "name": "Song", "matchedLyric": "[00:01]词", "customName": "Mine",
+                "legacyAddedAt": 5,
+            }),
+        );
+        stored.sync_payload.as_mut().unwrap().sync_membership_tokens = vec![token(1)];
+        let edit = |payload: serde_json::Value| {
+            edited_sync_payload(&stored, payload.as_object().unwrap()).unwrap()
+        };
+
+        let partial = edit(serde_json::json!({ "userLyricOffsetMs": 500 }));
+        assert_eq!(partial.user_lyric_offset_ms, 500);
+        assert_eq!(partial.matched_lyric.as_deref(), Some("[00:01]词"));
+        assert_eq!(partial.custom_name.as_deref(), Some("Mine"));
+        assert_eq!((partial.id.as_str(), partial.name.as_str()), ("1", "Song"));
+
+        let cleared = edit(serde_json::json!({ "matchedLyric": "" }));
+        assert_eq!(cleared.matched_lyric.as_deref(), Some(""));
+
+        // 从别的歌单播放的同一首歌带着那边的令牌；载荷完整时没有的项就是已经去掉的
+        let complete = edit(serde_json::json!({
+            "id": 1, "name": "Song", "addedAt": 3, "syncMembershipTokens": [token(2)],
+            "legacyAddedAt": 9, "channelId": "bilibili", "audioId": "170001", "subAudioId": "2",
+        }));
+        assert_eq!(complete.custom_name, None);
+        assert_eq!(complete.identity(), partial.identity());
+        assert_eq!(complete.sub_audio_id, None);
+
+        // YouTube 和一起听的载荷由界面拼出，有编号也不完整
+        let online = edit(serde_json::json!({
+            "id": "abc", "name": "Other", "audioId": "abc", "customArtist": "Me",
+        }));
+        assert_eq!((online.id.as_str(), online.name.as_str()), ("1", "Song"));
+        assert_eq!(online.custom_artist.as_deref(), Some("Me"));
+        assert_eq!(online.matched_lyric.as_deref(), Some("[00:01]词"));
+        for song in [partial, cleared, complete, online] {
+            assert_eq!(song.sync_membership_tokens, [token(1)]);
+            assert_eq!(song.legacy_added_at, Some(5));
+            assert_eq!(song.sync_metadata_version, CURRENT_SYNC_METADATA_VERSION);
+        }
+    }
+
     /// 载荷原样保留首尾空白，播放标识不能带上它，也不能因此认错平台
     #[test]
     fn padded_platform_fields_still_select_the_right_source() {
@@ -1854,6 +2435,126 @@ mod tests {
             playlist_track_identity_key_pub(&imported),
             playlist_track_identity_key_pub(&fresh)
         );
+    }
+
+    /// 与 Android 互通：编号区分大小写，任何一步转成小写都会变成另一首歌
+    #[test]
+    fn server_songs_survive_a_sync_round_trip_with_their_exact_reference() {
+        const PROFILE: &str = "0f5a9f0e-3c52-4f0b-9a36-0b6c1b6f0c11";
+        let mut original = track(&format!("subsonic:v1:{PROFILE}:QWJDZA"), 7);
+        original.source = TrackSource::Subsonic;
+
+        let song = track_to_sync_song(&original);
+        assert_eq!(song.channel_id.as_deref(), Some("subsonic"));
+        assert_eq!(
+            song.audio_id.as_deref(),
+            Some(&*format!("v1:{PROFILE}:QWJDZA"))
+        );
+        assert_eq!(
+            song.media_uri,
+            format!("neri-server://{PROFILE}/song/QWJDZA")
+        );
+        assert!(song.id.parse::<i64>().unwrap() < 0);
+
+        let restored = sync_song_to_track(&song);
+        assert_eq!(restored.id, original.id);
+        assert_eq!(restored.source, TrackSource::Subsonic);
+        assert!(restored.url.is_empty());
+        assert_eq!(
+            playlist_track_identity_key_pub(&restored),
+            playlist_track_identity_key_pub(&original)
+        );
+        let other = track(&format!("subsonic:v1:{PROFILE}:qwjdza"), 7);
+        assert_ne!(
+            playlist_track_identity_key_pub(&other),
+            playlist_track_identity_key_pub(&original)
+        );
+    }
+
+    #[test]
+    fn mod_songs_survive_a_sync_round_trip_with_their_exact_reference() {
+        let reference = "com.example.my_mod:5q2MIC8gMT8mOnt9";
+        let mut original = track(&format!("mod:v1:{reference}"), 7);
+        original.source = TrackSource::Mod;
+
+        let song = track_to_sync_song(&original);
+        assert_eq!(song.channel_id.as_deref(), Some("mod"));
+        assert_eq!(song.audio_id.as_deref(), Some(&*format!("v1:{reference}")));
+        assert_eq!(
+            song.media_uri,
+            "neri-mod://com.example.my_mod/song/5q2MIC8gMT8mOnt9"
+        );
+        assert!(song.id.parse::<i64>().unwrap() < 0);
+
+        let restored = sync_song_to_track(&song);
+        assert_eq!(restored.id, original.id);
+        assert_eq!(restored.source, TrackSource::Mod);
+        assert_eq!(
+            playlist_track_identity_key_pub(&restored),
+            playlist_track_identity_key_pub(&original)
+        );
+    }
+
+    /// 回归：删除记录写了丢过精度的编号和专辑名，手机按编号找不到那首歌，删掉的歌又回来
+    #[test]
+    fn deleting_a_mod_song_names_it_the_way_android_does() {
+        let mut played = mod_track("U29uZw", 7);
+        let exact = track_to_sync_song(&played);
+        let rounded = (exact.id.parse::<i64>().unwrap() as f64) as i64;
+        assert_ne!(rounded.to_string(), exact.id);
+        played.sync_payload = Some(SyncSong {
+            id: rounded.to_string(),
+            sync_membership_tokens: vec![SyncCausalToken {
+                device_id: "phone".into(),
+                counter: 3,
+            }],
+            ..exact.clone()
+        });
+
+        let deletion = track_to_playlist_song_deletion_pub(17, &played, "desktop".into());
+        assert_eq!(deletion.song_id, exact.id);
+        assert_eq!(deletion.album, "mod");
+        assert_eq!(
+            deletion.media_uri.as_deref(),
+            Some("neri-mod://com.example.radio/song/U29uZw")
+        );
+        assert_eq!(deletion.removed_membership_tokens.len(), 1);
+        assert_eq!(track_to_sync_song(&played).id, exact.id);
+    }
+
+    /// 回归：编号经过网页端会丢精度，删除记录因此对不上存档里的那首，下次同步又冒出来
+    #[test]
+    fn a_server_song_deleted_from_history_stays_deleted_after_its_id_lost_precision() {
+        const PROFILE: &str = "0f5a9f0e-3c52-4f0b-9a36-0b6c1b6f0c11";
+        let mut played = track(&format!("subsonic:v1:{PROFILE}:QWJDZA"), 7);
+        played.source = TrackSource::Subsonic;
+        let exact = track_to_sync_song(&played);
+        let rounded = (exact.id.parse::<i64>().unwrap() as f64) as i64;
+        assert_ne!(rounded.to_string(), exact.id);
+        played.sync_payload = Some(SyncSong {
+            id: rounded.to_string(),
+            ..exact.clone()
+        });
+
+        let deletions = history_deletions_to_sync(
+            &[SyncHistoryDeletion {
+                track: played.clone(),
+                deleted_at: 500,
+            }],
+            "desktop",
+        );
+        assert_eq!(deletions[0].song_id, exact.id);
+        let membership = track_to_playlist_song_deletion_pub(17, &played, "desktop".into());
+        assert!(membership.matches_song("17", &exact));
+
+        let archived = SyncRecentPlay {
+            song_id: exact.id.clone(),
+            song: exact,
+            played_at: 400,
+            device_id: "android".into(),
+            resume_position_ms: 0,
+        };
+        assert!(crate::sync::merge::merge_recent_plays(&[archived], &[], &deletions).is_empty());
     }
 
     #[test]

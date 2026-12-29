@@ -4,6 +4,8 @@ import * as vue from 'vue'
 import * as pinia from 'pinia'
 import ts from 'typescript'
 import { loadAudioEffectsModel, loadListeningTuning } from './audio-effects-model-loader.mjs'
+import { loadServerModules } from './server-module-loader.mjs'
+import { loadSourceModules } from './source-module-loader.mjs'
 
 const audioEffectsModel = await loadAudioEffectsModel()
 const listeningTuning = await loadListeningTuning()
@@ -72,7 +74,7 @@ const metadataText = await readFile(new URL('modules/playback/playbackAudioInfo.
 const noEvents = { listen: async () => () => {} }
 const trackModelText = await readFile(new URL('modules/playback/trackModel.ts', root), 'utf8')
 const localInfoText = await readFile(new URL('modules/playback/localAudioInfo.ts', root), 'utf8')
-const failure = await load(await readFile(new URL('modules/playback/playbackFailure.ts', root), 'utf8'))
+const failure = await load(await readFile(new URL('modules/playback/playbackFailure.ts', root), 'utf8'), loadServerModules())
 const longForm = await load(await readFile(new URL('modules/playback/longFormProgress.ts', root), 'utf8'))
 const heartbeat = await load(await readFile(new URL('modules/playback/heartbeat.ts', root), 'utf8'))
 const biliVideoSkip = await load(await readFile(new URL('modules/playback/biliVideoSkip.ts', root), 'utf8'))
@@ -115,7 +117,17 @@ async function runtime(options = {}) {
     return undefined
   }
   const core = { invoke }
+  const serverModules = loadServerModules(core)
+  // 没有装模组时的样子：都是真的模块，只是谁也没有接上
+  const modModules = loadSourceModules([
+    './mods/modAudio', '@/modules/playback/mods/modAudio', '@/modules/playback/mods/modDecisions',
+    '@/modules/playback/mods/failureText',
+    '@/modules/mods/source/cacheKey', '@/modules/mods/songRef', '@/modules/mods/hooks', '@/modules/mods/app/labels',
+    '@/modules/mods/app/sameSong', '@/modules/lyrics/customInfo',
+  ], { '@tauri-apps/api/core': core, '@/modules/playback/playbackFailure': failure }, '@/modules/playback/playbackSource')
   const playback = await load(sourceText, {
+    ...serverModules,
+    ...modModules,
     '@tauri-apps/api/core': core,
     './streamTrust': { trustedInboundStreamUrls: () => [] },
     '@/modules/playback/biliVideoSkip': biliVideoSkip,
@@ -153,6 +165,8 @@ async function runtime(options = {}) {
     './listenTogether': { useListenTogetherStore: () => options.listenTogether ?? { isConnected: false } },
     './biliVideoSkip': { useBiliVideoSkipStore: () => ({ rules: options.biliRules ?? [] }) },
     '@/i18n': { default: { global: { t: key => key } } },
+    ...serverModules,
+    ...modModules,
     '@/modules/playback/playbackSource': playback,
     '@/modules/playback/biliVideoSkip': biliVideoSkip,
     '@/modules/playback/playbackFailure': failure,
@@ -170,6 +184,7 @@ async function runtime(options = {}) {
     '@/modules/playback/playbackRequest': request,
     '@/modules/playback/playerState': state,
     '@/utils/logger': { createLogger: () => ({ info() {}, warn() {}, error() {} }) },
+    '@/utils/compat/uuid': { randomUuid: () => crypto.randomUUID() },
     '@/modules/persistence/pageWork': {
       runPageWork: async work => {
         pageWork.running++
@@ -205,6 +220,7 @@ async function runtime(options = {}) {
   for (const name of ['history', 'toast', 'settings', 'download', 'listenTogether']) {
     dependencies[`@/stores/${name}`] = dependencies[`./${name}`]
   }
+  Object.assign(dependencies, loadSourceModules(['@/stores/mods/app/gates', './mods/app/gates'], dependencies, '@/stores/player'))
   dependencies['@/modules/playback/audioQualityLabels'] = await load(qualityLabelsText, { './playbackSource': playback })
   // trace 被其它切片引用，先加载；切片之间用 ./name，player.ts 用 ./player/name
   for (const name of ['trace', ...Object.keys(playerModuleSources).filter(name => name !== 'trace')]) {

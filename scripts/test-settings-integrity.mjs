@@ -44,6 +44,7 @@ function load(source, dependencies = {}) {
 }
 
 const settingsModule = load(await read('../src/stores/settings.ts'), {
+  '@/modules/neural/karaoke': load(await read('../src/modules/neural/karaoke.ts'), { '@tauri-apps/api/core': bridge }),
   '@/modules/audioEffects/model': await loadAudioEffectsModel(),
   pinia,
   vue,
@@ -177,8 +178,8 @@ await regression('library interaction preferences survive hydration, IPC save an
 await regression('library tab order keeps known tabs and survives hydration and IPC save', async store => {
   store.applySnapshot({})
   assert.deepEqual(store.libraryTabOrder, [])
-  store.applySnapshot({ libraryTabOrder: [' favorite ', 'my_music', 'bilibili', 'favorite', 3] })
-  assert.deepEqual(store.libraryTabOrder, ['favorite', 'bilibili'])
+  store.applySnapshot({ libraryTabOrder: [' favorite ', 'my_music', 'tab_from_a_newer_version', 'bilibili', 'favorite', 3] })
+  assert.deepEqual(store.libraryTabOrder, ['favorite', 'my_music', 'bilibili'])
   for (const malformed of ['favorite,local', { 0: 'favorite' }, null, 7]) {
     store.applySnapshot({ libraryTabOrder: malformed, defaultScreen: 'library' })
     assert.deepEqual(store.libraryTabOrder, [], JSON.stringify(malformed))
@@ -204,7 +205,7 @@ await regression('library tab order keeps known tabs and survives hydration and 
     pinia.disposePinia(reloadedInstance)
   }
   // 排回默认顺序后存空数组，表示跟随默认
-  store.libraryTabOrder = ['local', 'favorite', 'downloads', 'netease', 'bilibili', 'youtube_music']
+  store.libraryTabOrder = ['local', 'favorite', 'my_music', 'downloads', 'netease', 'bilibili', 'youtube_music']
   await flushPersist()
   assert.deepEqual(saved.at(-1).libraryTabOrder, [])
 })

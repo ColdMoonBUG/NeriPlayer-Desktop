@@ -12,7 +12,8 @@ Use recoverable copies of your data for development and testing.
 
 - NeriPlayer Desktop is a desktop audio player built with **Tauri 2, Vue 3, and Rust**,
   targeting Windows, macOS, and Linux.
-- Online integrations include NetEase Cloud Music, QQ Music, Bilibili, and YouTube Music.
+- Online integrations include NetEase Cloud Music, QQ Music, Bilibili, YouTube Music, and users' own
+  Navidrome / OpenSubsonic servers. Any other source comes from mods that users install themselves.
   Account, search, stream resolution, and metadata capabilities differ between sources.
 - The Rust backend handles audio and native operations; the Vue WebView handles UI and state orchestration.
   Browser previews cannot replace desktop runtime validation.
@@ -29,15 +30,21 @@ Use recoverable copies of your data for development and testing.
 Use the documents according to their purpose:
 
 - [README_EN.md](README_EN.md) / [README.md](README.md)
-  - Project scope, capabilities, installation, sync, and privacy for users and new contributors.
+  - For users: what the app does, how to install it, and where to start. `draw.py` and `compose.py` in `docs/images/readme/` produce the pictures.
+- [docs/user-guide_EN.md](docs/user-guide_EN.md) / [docs/user-guide.md](docs/user-guide.md)
+  - For users: details and limits of every feature, sync, privacy, and what to do when the app does not open.
 - [CONTRIBUTING_EN.md](CONTRIBUTING_EN.md) / [CONTRIBUTING.md](CONTRIBUTING.md)
   - Development environment, modules, extension paths, validation, and contribution requirements.
+- [src-tauri/crates/neri-neural/README.md](src-tauri/crates/neri-neural/README.md)
+  - Inference runtime for karaoke and word alignment: building, loading, bundling, and tests with the real models.
 - [src-tauri/crates/neri-playback/native/ffmpeg/README.md](src-tauri/crates/neri-playback/native/ffmpeg/README.md)
   - Shared libraries, runtime loading, bundle configuration, decoder testing, and distribution licensing.
 - [src-tauri/crates/neri-playback/native/dsp/README.md](src-tauri/crates/neri-playback/native/dsp/README.md)
-  - Android DSP provenance, desktop bridging, parameter compatibility, and native tests.
-- [src-tauri/crates/neri-library/src/sync/archive/fixtures/README.md](src-tauri/crates/neri-library/src/sync/archive/fixtures/README.md)
-  - Sync archive fixtures and their validation scope.
+  - The desktop interface of the sound engine, how parameters are used, and native tests.
+- [src-tauri/crates/neri-mod/README.md](src-tauri/crates/neri-mod/README.md)
+  - Internals and constraints of the mod system. The docs for mod authors are in the Android repository under [docs/mod](https://github.com/cwuom/NeriPlayer/tree/master/docs/mod).
+- [NeriPlayer-Core](https://github.com/cwuom/NeriPlayer-Core) (submodule `vendor/NeriPlayer-Core`)
+  - C++ code, mod scripts, field numbers of sync, and test vectors shared with the phone app.
 - [.github/workflows/](.github/workflows/), [PR template](.github/PULL_REQUEST_TEMPLATE.md)
   - Actual CI, test package, release entry points, and review information.
 - [docs/implementation_EN.md](docs/implementation_EN.md) / [docs/implementation.md](docs/implementation.md)
@@ -67,6 +74,10 @@ module boundaries, protocols, tests, or releases change. Do not describe planned
 - **pnpm**: 9.15.9, pinned by `packageManager`.
 - **Rust**: 1.95.0, pinned by `rust-toolchain.toml` with the `minimal` profile.
 - **Frontend**: Vue 3, Vite 6, and TypeScript 5, installed through project dependencies.
+- **Dependency updates**: proposed by Renovate. The rules are in `.github/renovate.json5`; the part shared by the three
+  repositories and how to use it are described in
+  [NeriPlayer-Core](https://github.com/cwuom/NeriPlayer-Core/blob/main/renovate/README.md).
+  When a new dependency has to stay on the same version as Tauri or CPAL, say so in the rules.
 - **Native build**: Tauri 2, a C++17 compiler, and platform development libraries.
   A global Tauri CLI and system FFmpeg development package are not required for compilation.
 
@@ -113,8 +124,15 @@ Protect these flows when making changes:
   and must not be removed as ordinary cache.
 - **Platform APIs**: preserve platform-specific requests, signatures, authentication, and client selection.
   Mock tests do not establish real login, search, or stream availability.
+- **Old system WebKit**: on macOS the interface runs in the system WebKit, which on 10.15 is only Safari 13.
+  `tools/vite/oldWebKit.ts` handles syntax and `color-mix` at build time, `tools/vite/oldWebKitCss.ts` adds older equivalents for newer CSS, and `public/webkit-compat.js` fills in missing APIs.
+  `webviewSyntax.test.ts` rejects newer APIs used directly in the sources; add a replacement under `src/utils/compat/` instead.
 - **Lyrics and UI**: preserve matches, translation / romanization, word timing, offsets, seeking,
   and window lifecycles. Reuse menu, shortcut, animation, cover-cache, and event cleanup patterns.
+- **Rendering cost**: interface that keeps running during playback must not trigger layout on every frame.
+  Looping animations change only `transform` and `opacity` (`styleContracts.test.ts` checks this). Interface that shows the playback
+  position alongside the mini player registers its next change through the player's `addPositionView`, so the clock wakes only then
+  (`src/stores/player/positionFrames.ts`); interface that never registers still updates every frame when shown on its own.
 - **Audio and system integration**: preserve decoder fallback, output devices, DSP parameters,
   and realtime callback constraints. Tray, media keys, desktop lyrics, multiple windows,
   and IME input need native validation.
@@ -131,15 +149,19 @@ Start with nearby tests and add coverage that reproduces the issue. Match valida
 
 ### Quick Start
 
-1. Clone with the submodule:
+1. Clone with the submodules:
 
    ```bash
    git clone --recursive https://github.com/cwuom/NeriPlayer-Desktop.git
    cd NeriPlayer-Desktop
    ```
 
-   For an existing clone without its submodule, run `git submodule update --init --recursive`.
-   Vite references the core source in `vendor/applemusic-like-lyrics` directly; missing files break builds.
+   For an existing clone without its submodules, run `git submodule update --init --recursive`.
+   Vite references the core source in `vendor/applemusic-like-lyrics` directly, and both Rust and the frontend use
+   `vendor/NeriPlayer-Core`; missing files break builds.
+   Changes to `vendor/NeriPlayer-Core` start as a pull request in [NeriPlayer-Core](https://github.com/cwuom/NeriPlayer-Core). After the merge, move the
+   submodule to the new commit on its `main`. `NERI_CORE_DIR` in `.cargo/config.toml` is the one place that holds the path.
+   To try a change before it is merged, check out its branch inside `vendor/NeriPlayer-Core`, and do not commit a pointer to it.
 
 2. Install dependencies with the pinned pnpm version:
 
@@ -185,27 +207,30 @@ pnpm tauri build -- --locked
 ```
 
 This builds the native application and installers, but **does not automatically download or bundle
-FFmpeg shared libraries**. Compiling the C++ shim only needs repository headers;
+the FFmpeg shared libraries or the inference runtime**. Compiling the C++ shim only needs repository headers;
 actual FFmpeg decoding requires matching libraries at runtime. Missing libraries trigger an attempt
-to use Symphonia, without guaranteeing every format remains playable.
+to use Symphonia, without guaranteeing every format remains playable. Without the inference runtime, the entry
+points for karaoke and automatic word timing are hidden and everything else keeps working.
 
-To distribute the full decoder package:
+To distribute a package with every feature:
 
 1. Build libraries using the [FFmpeg guide](src-tauri/crates/neri-playback/native/ffmpeg/README.md),
    or obtain matching `ffmpeg-<target>` artifacts from trusted workflows in this repository.
 2. Place the four libraries, `LICENSE.txt`, and `BUILDINFO.txt` in `.cache/ffmpeg-build/<target>/`.
    Do not mix architectures or library sources.
+   Do the same for the inference runtime: build it with `scripts/neural/build-runtime.sh` or take the `neural-<target>`
+   artifact, and place it in `.cache/neural-build/<target>/`.
 3. Generate resource configuration and pass it to Tauri. For Windows x64:
 
    ```powershell
-   node scripts/ffmpeg/bundle-config.mjs windows-x86_64
-   pnpm tauri build --config .cache/ffmpeg-build/windows-x86_64/tauri.bundle.json -- --locked
+   node scripts/native/bundle-config.mjs windows-x86_64
+   pnpm tauri build --config .cache/native-bundle/windows-x86_64.json -- --locked
    ```
 
-The generator checks `BUILDINFO.txt` and library hashes. `NERI_FFMPEG_DIR` only controls runtime lookup;
-it does not add files to installers. See the FFmpeg guide for full Linux / macOS commands.
+The generator checks `BUILDINFO.txt` and library hashes; with only one component, name it (`ffmpeg` or `neural`) after
+the target. `NERI_FFMPEG_DIR` and `NERI_NEURAL_DIR` only control runtime lookup; they do not add files to installers. See the FFmpeg guide for full Linux / macOS commands.
 
-| Platform | Rust target | FFmpeg target | Release assets |
+| Platform | Rust target | Library target | Release assets |
 | --- | --- | --- | --- |
 | Windows x64 | `x86_64-pc-windows-msvc` | `windows-x86_64` | NSIS `.exe` |
 | macOS Apple Silicon | `aarch64-apple-darwin` | `macos-aarch64` | `.dmg`, minimum system setting 11.0 |
@@ -218,7 +243,7 @@ Linux builds `.AppImage` locally; workflows compress it as `.tar.gz` for upload.
 
 Linux binaries pin glibc symbol versions to the build machine: a package built on a rolling distribution fails on
 Debian / Ubuntu LTS with `GLIBC_2.xx not found`. The Release and Artifacts workflows build inside an `ubuntu:22.04`
-container, fixing the floor at glibc 2.35, `scripts/linux/check-glibc.sh` verifies the main binary and bundled FFmpeg, and `scripts/linux/check-appimage-tray.sh` confirms the AppImage loads its tray library and that library's dependencies from inside the package.
+container, fixing the floor at glibc 2.35, `scripts/linux/check-glibc.sh` verifies the main binary and the bundled libraries, and `scripts/linux/check-appimage-tray.sh` confirms the AppImage loads its tray library and that library's dependencies from inside the package.
 To share a local test build, run `scripts/linux/build-in-container.sh` with Docker or Podman; output goes to
 `src-tauri/target/linux-glibc-2.35/`, and the script prints the highest GLIBC version required.
 
@@ -267,7 +292,9 @@ The `1.0.0` in package / Cargo metadata is packaging metadata, unrelated to the 
     (events, WebView tokens, sync state).
 - `src-tauri/crates/` (Tauri-free domain crates; see the [implementation overview](docs/implementation_EN.md) for dependency rules)
   - `neri-playback`: CPAL output, Symphonia / FFmpeg decoding, Range / HLS, buffering, queues, DSP, speed, and
-    media sessions; the C++17 code in `native/ffmpeg/` and `native/dsp/` is compiled by this crate's `build.rs`.
+    media sessions; the C++17 code in `native/` and in `native/dsp` of the shared core is compiled by this crate's `build.rs`.
+  - `neri-neural`: on-device inference (vocal separation for karaoke, word timing for lyrics), model downloads and caches;
+    the C++ of the algorithms is in `native/` of the shared core.
   - `neri-platform`: platform requests, authentication, metadata, and the cookie jar.
     Do not duplicate platform signatures or credential logic in the frontend.
   - `neri-library`: database, local scans and tags, playlists, lyric parsing / matching, statistics,
@@ -276,7 +303,7 @@ The `1.0.0` in package / Cargo metadata is packaging metadata, unrelated to the 
     `src/stores/listenTogether/`.
   - `neri-common`, `neri-model`: errors, atomic writes, credential storage, config backup codec, and shared models.
 - `scripts/`, `tools/quality/`, `.github/workflows/`
-  - Frontend regressions, development startup, FFmpeg builds, interoperability helpers, quality gates, CI, and releases.
+  - Frontend regressions, development startup, FFmpeg and inference runtime builds, interoperability helpers, quality gates, CI, and releases.
 
 Adding IPC requires an implementation in `commands/` (with business logic in the matching crate), registration in
 `ipc_registry.rs` through `generate_handler!`, and aligned frontend command names, arguments, and return types.
@@ -330,15 +357,20 @@ reuse `neri_common::fsutil` and existing atomic replacement procedures for file 
 
 ### Extension Paths
 
-#### 1. Add a platform or search source
+#### 1. Modify a platform or search source
+
+The app itself takes no new platforms; write a mod for a new source. This section covers the ones already integrated.
 
 1. Inspect existing requests and stream entry points in `api/` and `auth/` of `neri-platform`,
    `commands/discover/search_cmd.rs`, `commands/discover/explore_cmd.rs`, and `commands/settings_cmd.rs`.
-2. Decide whether the source provides search, metadata completion, or playback;
+2. Be clear whether the change concerns search, metadata completion, or playback;
    retain the distinction between original track identity and the resolved playback source.
 3. Update frontend source models, search state, routes, login, covers, lyrics, downloads, and statistics identity.
 4. Add parser / signature regressions and separately record real platform request validation.
    Do not commit account credentials or signed URLs.
+5. For self-hosted servers (`api/subsonic/` in `neri-platform`), playback, downloads, and covers are signed and sent through
+   `resource::get`, and song references and cover fingerprints must match Android byte for byte. The interface lives in
+   `src/modules/server/`, `src/stores/server/`, and `src/components/server/`.
 
 #### 2. Modify playback, queues, or audio effects
 
@@ -347,15 +379,16 @@ reuse `neri_common::fsutil` and existing atomic replacement procedures for file 
 2. Check cancellation, rapid track changes, seek, prefetch, fallback, resume, and audio information together.
    Preserve generation checks and source / client-dependent cache identity.
 3. DSP changes also require `src/modules/audioEffects/`, `processing/dsp.rs` and `processing/dsp_settings.rs` in `neri-playback`,
-   and parameter layouts / provenance in `native/dsp/`. Do not introduce configuration,
+   and the parameter layout in `vendor/NeriPlayer-Core/native/dsp`. Do not introduce configuration,
    lock waits, or heap allocations into realtime audio callbacks.
 4. Beyond logic tests, verify playback, output device switching, and parameter changes in the native app.
    Record the operating system and device environment.
 
 #### 3. Modify downloads, local music, or tags
 
-1. Inspect `src/modules/download/`, `src/stores/download.ts`, `commands/download_cmd/` (`mod.rs`, `catalog.rs`,
-   `recovery.rs`, `validation.rs`, `artwork.rs`), and `download_metadata.rs` / `downloads.rs` in `neri-library`.
+1. Inspect `src/modules/download/`, `src/stores/download.ts`, `commands/download_cmd/` (`mod.rs`, `publish.rs`,
+   `sidecars.rs`, `handover.rs`, `catalog.rs`, `recovery.rs`, `validation.rs`, `artwork.rs`), and
+   `download_metadata.rs` / `downloads.rs` in `neri-library`.
 2. For scans and tags, inspect `commands/local_files_cmd.rs` plus `library/local_index.rs`
    and `library/local_file_tags.rs` in `neri-library`. Distinguish indexes, playlist entries, and actual files.
 3. Preserve cancellation, recovery, sidecars, and catalog consistency.
@@ -430,6 +463,17 @@ authenticated video requests and desktop window rendering still require native v
    Avoid unnecessary expansion of Tauri permissions.
 3. Check the main window, tray popup, desktop lyrics, media keys, and exit paths in the actual WebView runtime.
    Clearly record tested and untested platforms when changing platform branches.
+
+#### 9. Modify the mod system
+
+1. The same mod must run on both apps. There is one copy of the runtime scripts, in `vendor/NeriPlayer-Core/mod`.
+   Settle a new interface in the shared core first, then move the submodule.
+2. A new request needs its permission and budget in `broker/table.rs` of `neri-mod`, and a function registered with `registerModOperations` in the front end.
+   Add abilities a computer lacks to the list of absent features handed to the runtime, so that `neri.has()` answers truthfully instead of the call failing.
+3. Treat everything from the isolated process, and every list and address a mod returns, as untrusted input with limits on count and length.
+   Show text from mods as plain text only.
+4. People without mods must not pay for them: in playback, track changes, and lists, check for a subscriber first.
+5. Run `cargo test -p neri-mod` and `cargo test --test mod_sandbox`; the latter starts the isolated process with the real executable.
 
 ---
 
@@ -558,7 +602,7 @@ Examples of targeted checks:
 | Audio effects | `pnpm test:audio-effects-model`, `pnpm test:audio-effects-store`, `pnpm test:audio-effects-ui` |
 | Sync and per-part rules | `pnpm test:sync-protocol-upgrade`, `pnpm test:history-sync`, `pnpm test:bili-video-skip` |
 | Listen Together | `pnpm test:listen-together-protocol`, `pnpm test:listen-together-queue`, `pnpm test:listen-together-reconnect` |
-| Native UI and bundle configuration | `pnpm test:tray-popup`, `pnpm test:title-bar-window-state`, `pnpm test:ffmpeg-bundle` |
+| Native UI and bundle configuration | `pnpm test:tray-popup`, `pnpm test:title-bar-window-state`, `pnpm test:native-bundle` |
 
 See `package.json` for the full list. Rust supports crate and module filters:
 
@@ -568,7 +612,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked -p neri-listentogether
 cargo test --manifest-path src-tauri/Cargo.toml --locked -p neri-library --lib library::local_file_tags::tests
 ```
 
-FFmpeg configuration tests use mock libraries; actual decoder tests require matching shared libraries.
+Library bundle configuration tests use mock libraries; actual decoder tests require matching shared libraries.
 Without `NERI_REQUIRE_FFMPEG=1`, some tests skip when libraries are missing.
 Set `NERI_FFMPEG_DIR` and that variable as described in the [FFmpeg guide](src-tauri/crates/neri-playback/native/ffmpeg/README.md),
 then separately verify packaged resources and playback after installation.
@@ -605,14 +649,18 @@ Current workflow boundaries:
   FFmpeg decoder checks on Windows x64, macOS arm64, and Linux x64.
 - **Artifacts / `artifacts.yml`**: main / master pushes or manual dispatch. Produces four-target test packages,
   retaining installers for 3 days and metadata for 14 days, without publishing a GitHub Release.
+- **Launch smoke test / `scripts/smoke/`**: Artifacts and Release install and start every freshly built package once. It passes when
+  the interface becomes ready, the app stays alive, a second launch hands over to the first window, and no crash report appears.
+  The scripts only run in CI and never touch an app installed on your computer.
 - **FFmpeg / `ffmpeg.yml`**: manual or reusable workflow producing four `ffmpeg-<target>` artifacts.
+- **Neural runtime / `neural.yml`**: the same for four `neural-<target>` artifacts.
 - **Release / `release.yml`**: `v*` tags or manual `target_ref`, building and inspecting packages independently.
   Manual runs generate a build-version tag; tag-triggered releases with hyphenated tags are marked prerelease.
   Attachments include FFmpeg source, build scripts, macOS installation notes, and `SHA256SUMS.txt`.
 
 Gate rules and baselines are described in [tools/quality/README_EN.md](tools/quality/README_EN.md); the maintainability metrics can be reproduced with `python3 -B tools/quality/maintainability.py --run`.
 CI and Artifacts ignore documentation-only, license, and template changes; missing runs do not mean checks passed.
-Workflow package inspection does not replace native acceptance after installation.
+The smoke test only shows that a package starts; it does not replace native acceptance after installation.
 
 ---
 
@@ -625,8 +673,7 @@ Workflow package inspection does not replace native acceptance after installatio
 - `vendor/applemusic-like-lyrics` is distributed under its own AGPL-3.0 license.
   FFmpeg libraries are built without GPL / nonfree components and distributed under LGPL-2.1-or-later;
   preserve licensing, build information, corresponding source, and build scripts.
-- See [native/dsp](src-tauri/crates/neri-playback/native/dsp/README.md) for Android DSP provenance and its GPL-3.0 text.
-  Desktop DSP does not use the alternative license offered for Android USB paths.
+- `vendor/NeriPlayer-Core` is distributed under GPL-3.0, without the alternative license offered for Android USB paths.
 - Retain copyright and license notices when porting Android or other code;
   identify sources and reference revisions in the commit body. Never commit or publish cookies, tokens,
   passwords, full configuration exports, private libraries, databases, or sensitive logs.

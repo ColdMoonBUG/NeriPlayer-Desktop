@@ -42,6 +42,11 @@ pub struct QqSearchResult {
     pub album_mid: Option<String>,
     pub singer_mid: Option<String>,
     pub duration_ms: u64,
+    /// 数字编号和文件编号，洛雪音源的脚本要用
+    #[serde(default)]
+    pub song_id: Option<u64>,
+    #[serde(default)]
+    pub media_mid: Option<String>,
 }
 
 impl QqSearchResult {
@@ -120,6 +125,8 @@ impl QqMusicClient {
                 },
                 album_mid: Some(song.album.mid).filter(|mid| !mid.is_empty()),
                 duration_ms: song.interval.max(0) as u64 * 1000,
+                song_id: u64::try_from(song.id).ok().filter(|&id| id > 0),
+                media_mid: Some(song.file.media_mid).filter(|mid| !mid.is_empty()),
             })
             .collect())
     }

@@ -50,11 +50,18 @@ panels.forEach((panel, i) => {
 // 拆成子组件的设置项同样要能搜到；反过来，索引里的标题也必须在某个分区的模板里真实存在，
 // 否则搜得到却定位不到
 const childFiles = {
+  accounts: ['settings/accounts/ServerAccountSettings'],
   home: ['settings/appearance/HomeLayoutSetting', 'library/LibraryTabOrderSetting', 'settings/content/YouTubeContentSettings'],
   appearance: ['settings/appearance/ThemeAppearanceSettings', 'settings/appearance/AppIconSetting'],
   storage: ['settings/CacheLocationSetting'],
   performance: ['graphics/GraphicsModeSetting', 'graphics/HighRefreshRateSetting'],
+  audio: ['settings/neural/KaraokeSetting'],
+  lyrics: ['settings/neural/WordAlignmentSetting'],
+  mods: ['mods/manage/ModList'],
+  about: ['settings/update/GitHubProxySettings'],
 }
+// 模组页的一行是 ModCard，标题从属性传进去
+const childTitle = /(?:class="setting-title"[^>]*>\s*\{\{ |<ModCard [^>]*?:title=")t\('([\w.]+)'\)/g
 const rendered = new Set()
 panels.forEach((panel, i) => {
   const body = template.slice(panel.index, panels[i + 1]?.index ?? template.length)
@@ -63,7 +70,7 @@ panels.forEach((panel, i) => {
 for (const [section, files] of Object.entries(childFiles)) {
   for (const file of files) {
     const source = await read(`../src/components/${file}.vue`)
-    const titles = [...source.matchAll(/class="setting-title"[^>]*>\s*\{\{ t\('([\w.]+)'\) \}\}/g)].map(match => match[1])
+    const titles = [...source.matchAll(childTitle)].map(match => match[1])
     assert.ok(titles.length > 0, `${file} renders setting titles`)
     for (const title of titles) {
       rendered.add(`${section}:${title}`)
@@ -217,7 +224,8 @@ const historyCompiled = ts.transpileModule(historyScript.content, {
 const historyDependencies = {
   vue, pinia: { storeToRefs: vue.toRefs }, 'vue-i18n': { useI18n: () => ({ t: key => key }) },
   '@/stores/auth': { useAuthStore: () => ({ netease: { loggedIn: true }, bilibili: { loggedIn: true } }) },
-  '@/stores/settings': { useSettingsStore: () => vue.reactive({ neteasePlayHistorySyncEnabled: false, biliPlayHistorySyncEnabled: false }) },
+  '@/stores/server': { useServerStore: () => ({ hasServers: true }) },
+  '@/stores/settings': { useSettingsStore: () => vue.reactive({ neteasePlayHistorySyncEnabled: false, biliPlayHistorySyncEnabled: false, serverPlayHistorySyncEnabled: false }) },
 }
 const historyComponent = new Function('require', 'exports', `${historyCompiled}\nreturn component`)(name => {
   assert.ok(name in historyDependencies, name); return historyDependencies[name]
@@ -228,7 +236,7 @@ const focusAccounts = new Function('settingsContentRef', 'audioEffectsSettingsRe
   { value: null }, key => key, (callback, delay) => accountsTimers.push({ callback, delay }),
 )
 const historyEntries = index.filter(entry => entry.section === 'accounts' && entry.title.startsWith('settings.play_history_sync'))
-assert.equal(historyEntries.length, 3, 'the group heading and both platform switches are searchable')
+assert.equal(historyEntries.length, 4, 'the group heading and every sync switch are searchable')
 const historyApp = renderer.createApp(historyComponent)
 historyApp.mount(accountsRoot)
 try {

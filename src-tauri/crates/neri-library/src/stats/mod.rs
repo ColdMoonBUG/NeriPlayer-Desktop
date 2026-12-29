@@ -17,8 +17,10 @@ use crate::sync::models::{
     SyncData, SyncPlaybackCounterShard, SyncPlaybackStatBucket, SyncTrackStat,
 };
 
+mod history;
 mod hours;
 mod storage;
+pub use history::{HistoryRow, PlaybackHistory};
 pub(crate) use storage::{import_legacy_json, LEGACY_IMPORT_KEY};
 
 /// 一次收听增量上报，由前端 PlaybackStatsTracker 产出
@@ -426,9 +428,14 @@ impl StatsStore {
             playback_stats_cleared_at: cleared_at,
             ..Default::default()
         };
-        let merged = crate::sync::merge::three_way_merge(&current, &incoming, 0, &HashMap::new());
+        let merged =
+            crate::sync::merge::three_way_merge(&current, &incoming, 0, &Default::default());
         self.cleared_at = merged.playback_stats_cleared_at;
         self.stats = merged.playback_stats;
+        // 情绪以 track_insight 表为准，同步时再带上，统计里不留第二份
+        for stat in &mut self.stats {
+            stat.moods = Vec::new();
+        }
         self.buckets = merged.playback_stat_buckets;
         self.track_shards = self
             .stats
@@ -477,6 +484,14 @@ impl StatsStore {
             key.split_once('|')
                 .is_none_or(|(_, identity)| !removed.contains(identity))
         });
+    }
+
+    /// 一首歌从开始记录至今的累计；没听过时为 None
+    pub fn track_total(&self, identity_key: &str) -> Option<&SyncTrackStat> {
+        self.stats
+            .iter()
+            .find(|stat| stat.identity_key == identity_key)
+            .filter(|stat| stat.play_count > 0 || stat.total_listen_ms > 0)
     }
 
     /// 区间聚合
@@ -532,22 +547,22 @@ impl StatsStore {
             total_listen_ms: items.iter().map(|stat| stat.total_listen_ms).sum(),
             track_count: items.len(),
             items,
-            hour_listen_ms: self.hour_listen_ms(period_start_at(period, now_ms)),
+            hour_listen_ms: {
+                let start = period_start_at(period, now_ms).unwrap_or(i64::MIN);
+                self.hours_where(|hour_start_at| hour_start_at >= start)
+            },
         }
     }
 
     /// 按本地小时汇总小时数据；小时起点是绝对时刻，跨时区同步来的记录也能按区间筛选
-    fn hour_listen_ms(&self, start: Option<i64>) -> Vec<i64> {
+    fn hours_where(&self, wanted: impl Fn(i64) -> bool) -> Vec<i64> {
         let mut hours = vec![0_i64; 24];
         for bucket in &self.buckets {
             for hour in &bucket.hourly_totals {
                 let Ok(slot) = usize::try_from(hour.local_hour) else {
                     continue;
                 };
-                if slot < hours.len()
-                    && hour.total_listen_ms > 0
-                    && start.is_none_or(|start| hour.hour_start_at >= start)
-                {
+                if slot < hours.len() && hour.total_listen_ms > 0 && wanted(hour.hour_start_at) {
                     hours[slot] = hours[slot].saturating_add(hour.total_listen_ms);
                 }
             }
@@ -658,6 +673,7 @@ fn bucket_to_stat(bucket: &SyncPlaybackStatBucket) -> SyncTrackStat {
         counter_base_listen_ms: 0,
         counter_base_play_count: 0,
         counter_shards: Vec::new(),
+        moods: Vec::new(),
     }
 }
 
@@ -1026,6 +1042,26 @@ mod tests {
     }
 
     #[test]
+    fn track_total_covers_every_listen_and_skips_songs_never_heard() {
+        let mut store = StatsStore::default();
+        let now = day_start_at(chrono::Utc::now().timestamp_millis()) + 3_600_000;
+        let first = now - 500 * MILLIS_PER_DAY;
+        store.record(&session("k", 30_000, 1), "desktop", first);
+        store.record(&session("k", 45_000, 1), "desktop", now);
+        store.record(&session("other", 5_000, 0), "desktop", now);
+        store.stats.push(SyncTrackStat {
+            identity_key: "silent".into(),
+            ..Default::default()
+        });
+
+        let total = store.track_total("k").unwrap();
+        assert_eq!((total.play_count, total.total_listen_ms), (2, 75_000));
+        assert_eq!(total.first_played_at, first);
+        assert!(store.track_total("silent").is_none());
+        assert!(store.track_total("missing").is_none());
+    }
+
+    #[test]
     fn recording_accumulates_aggregate_bucket_and_shard_consistently() {
         let mut store = StatsStore::default();
         let now = day_start_at(chrono::Utc::now().timestamp_millis()) + 3_600_000;
@@ -1083,10 +1119,16 @@ mod tests {
             ..Default::default()
         });
         stats[0].play_count = 4;
+        stats[0].moods = vec![crate::sync::models::SyncTrackMood {
+            source: "local".into(),
+            moods: "happy,1000".into(),
+            ..Default::default()
+        }];
 
         store.apply_merged(&stats, &buckets, cleared_at, "desktop");
 
         assert_eq!(store.stats[0].play_count, 4);
+        assert!(store.stats[0].moods.is_empty());
         // 只留本机分片，否则下轮上传会把他机增量重复累加
         let shards = &store.track_shards["k"];
         assert_eq!(shards.len(), 1);
@@ -1211,7 +1253,7 @@ mod tests {
                 ..Default::default()
             },
             0,
-            &HashMap::new(),
+            &Default::default(),
         );
         store.apply_merged(
             &merged.playback_stats,

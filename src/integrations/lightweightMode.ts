@@ -5,7 +5,7 @@ import type { PageReloadSession } from '@/modules/persistence/pageReload'
 import { preloadedUserData } from '@/modules/persistence/userData'
 import type { TrayWindowSnapshot } from '@/modules/playback/playerState'
 import { loadedPlaybackTrackKey } from '@/modules/playback/playbackRequest'
-import { isMacPlatform } from '@/modules/shortcuts/platform'
+import { isLinuxPlatform, isMacPlatform } from '@/modules/shortcuts/platform'
 import { effectiveShortcuts, toAccelerator } from '@/modules/shortcuts/bindings'
 import type { AutoSyncDeadlines } from '@/modules/sync/autoSyncTimers'
 import { useAuthStore } from '@/stores/auth'
@@ -25,6 +25,8 @@ import { hasPageWork } from '@/modules/persistence/pageWork'
 const log = createLogger('tray')
 // 合并快速重开和连续的托盘操作，也给托盘快照的防抖发布留出时间。
 const RELEASE_DELAY_MS = 750
+// WebKitGTK 销毁窗口后仍可能保留旧渲染进程。连续播放复用隐藏页，短暂停顿也不重建。
+const LINUX_PLAYBACK_IDLE_MS = 60_000
 // 设置或播放状态没保存成功时不释放；按退避重试，一次临时失败不会让页面一直留在内存里。
 const RETRY_DELAYS_MS = [2_000, 5_000, 15_000, 60_000]
 
@@ -34,6 +36,7 @@ export interface LightweightModeSources {
   view: () => ViewState
   /** 平台听歌记录当前这首已累计的收听，没有开启同步时为 null */
   playHistoryListenedMs: () => number | null
+  playHistoryStartedAtMs: () => number | null
   /** 自动同步没到期的延时任务。页面释放后计时器随之消失，交给原生端带到重建的页面 */
   syncDeadlines: () => AutoSyncDeadlines
   /** B 站听歌记录的进度心跳只在页面里发送 */
@@ -58,6 +61,7 @@ function needsPlaybackController(sources: LightweightModeSources) {
   const settings = useSettingsStore()
   const player = usePlayerStore()
   if (player.isLoadingAudio || player.sleepTimerMode) return true
+  if (isLinuxPlatform && player.isPlaying) return true
   // 起播看门狗、B 站自动跳过只在页面里运行
   if (player.needsPageForPlayback() || sources.playHistoryNeedsPage()) return true
   // 删除当前队列项后，选中项已经改变，原生引擎可能还在播放上一首。
@@ -87,6 +91,7 @@ function windowSnapshot(sources: LightweightModeSources, msUntilPlayCount: numbe
     msUntilPlayCount,
     statsSettledAtMs: Date.now(),
     playHistoryListenedMs: sources.playHistoryListenedMs(),
+    playHistoryStartedAtMs: sources.playHistoryStartedAtMs(),
     syncDeadlines: sources.syncDeadlines(),
     longFormTrack: useSettingsStore().rememberLongFormProgress ? player.currentTrack : null,
     stagedUpdate: useUpdateStore().stagedForTray(),
@@ -162,7 +167,7 @@ export function useLightweightMode(sources: LightweightModeSources) {
           .catch(error => log.warn('main window release failed:', error))
       }, delayMs)
     }
-    attempt(0, RELEASE_DELAY_MS)
+    attempt(0, isLinuxPlatform && usePlayerStore().currentTrack ? LINUX_PLAYBACK_IDLE_MS : RELEASE_DELAY_MS)
     onCleanup(() => {
       cancelled = true
       clearTimeout(timer)

@@ -7,7 +7,7 @@ export interface SettingsSearchEntry {
   desc?: string
   /** 额外检索词（同义词、平台名），不显示 */
   keywords?: string[]
-  /** 标题本身是分组标题、不在设置卡片里时，打开结果定位到这张卡片（文案键） */
+  /** 标题本身是分组标题、不在设置卡片里，或者这一行要打开上级开关才出现时，打开结果定位到这张卡片（文案键） */
   focus?: string
   macOnly?: boolean
   windowsOnly?: boolean
@@ -17,9 +17,12 @@ export interface SettingsSearchEntry {
 
 export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   { section: 'accounts', title: 'settings.accounts', desc: 'settings.accounts_desc', keywords: ['NetEase', '网易云', 'QQ', '微信', 'WeChat', 'Bilibili', 'B站', '哔哩哔哩', 'YouTube', 'login', '登录', 'Cookie'] },
+  { section: 'accounts', title: 'server.title', desc: 'server.settings_desc', keywords: ['Navidrome', 'Subsonic', 'OpenSubsonic', 'NAS', '自建', '服务器', 'server', 'サーバー'], focus: 'server.add' },
+  { section: 'accounts', title: 'server.add', desc: 'server.address_help', keywords: ['Navidrome', 'Subsonic', 'NAS', '自建'] },
   { section: 'accounts', title: 'settings.play_history_sync_title', desc: 'settings.play_history_sync_desc', keywords: ['scrobble', '听歌排行', '最近播放', '历史记录', 'history'], focus: 'settings.play_history_sync_netease' },
   { section: 'accounts', title: 'settings.play_history_sync_netease', desc: 'settings.play_history_sync_netease_desc', keywords: ['NetEase', '网易云', 'scrobble', '听歌排行'] },
   { section: 'accounts', title: 'settings.play_history_sync_bili', desc: 'settings.play_history_sync_bili_desc', keywords: ['Bilibili', 'B站', '哔哩哔哩', '观看历史', 'history'] },
+  { section: 'accounts', title: 'settings.play_history_sync_server', desc: 'settings.play_history_sync_server_desc', keywords: ['Navidrome', 'Subsonic', 'scrobble', '听歌排行', '最近播放'] },
   { section: 'general', title: 'settings.default_screen', keywords: ['启动', '打开', 'startup', 'launch'] },
   { section: 'home', title: 'settings.home_layout', desc: 'settings.home_layout_desc', keywords: ['首页', '栏目', '分区', '排序', '隐藏', '每日推荐', '漫游', '榜单', 'home', 'section', 'order', 'hide', 'ホーム'] },
   { section: 'home', title: 'settings.library_tab_order', desc: 'settings.library_tab_order_desc', keywords: ['媒体库', '标签', '排序', '顺序', '默认打开', 'library', 'tab', 'order', 'reorder', 'sort'] },
@@ -57,6 +60,7 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   { section: 'audio', title: 'settings.normalize', desc: 'settings.normalize_desc', keywords: ['响度', '忽大忽小', 'loudness', 'ReplayGain'] },
   { section: 'audio', title: 'settings.volume_balance' },
   { section: 'audio', title: 'settings.multichannel_drc', desc: 'settings.multichannel_drc_desc' },
+  { section: 'audio', title: 'karaoke.title', desc: 'karaoke.desc', keywords: ['卡拉OK', '伴奏', '人声', '消音', '分离', '唱歌', 'karaoke', 'vocal', 'instrumental', 'カラオケ'] },
   { section: 'audio_effects', title: 'player.playback_speed', desc: 'settings.audio_effects_speed_desc', keywords: ['倍速', '速度', 'speed', 'tempo', 'rate'] },
   { section: 'audio_effects', title: 'player.pitch', desc: 'settings.audio_effects_pitch_desc', keywords: ['音调', '音高', '变调', 'pitch', 'semitone'] },
   { section: 'audio_effects', title: 'player.loudness_gain', desc: 'settings.audio_effects_gain_desc', keywords: ['增益', '响度', 'gain', 'loudness', 'dB'] },
@@ -164,6 +168,7 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   { section: 'lyrics', title: 'settings.show_translation', desc: 'settings.show_translation_desc', keywords: ['翻译', '翻譯', 'translation', '翻訳'] },
   { section: 'lyrics', title: 'settings.show_romanization', desc: 'settings.show_romanization_desc', keywords: ['罗马音', '拼音', '注音', 'romaji', 'romanization'] },
   { section: 'lyrics', title: 'settings.prefer_word_timed_lyrics', desc: 'settings.prefer_word_timed_lyrics_desc', keywords: ['逐字', '卡拉OK', 'karaoke', 'word by word'] },
+  { section: 'lyrics', title: 'word_alignment.title', desc: 'word_alignment.summary', keywords: ['逐字', '对齐', '同步', '校准', 'word by word', 'align', 'sync', 'AI'] },
   { section: 'lyrics', title: 'settings.default_lyric_source', desc: 'settings.default_lyric_source_desc', keywords: ['LRCLIB', '酷狗', 'QQ音乐', 'AMLL', '来源', 'source'] },
   { section: 'lyrics', title: 'bili_subtitle.title', desc: 'bili_subtitle.description', keywords: ['Bilibili', 'CC', '字幕', 'subtitles'] },
   { section: 'lyrics', title: 'bili_subtitle.language' },
@@ -233,6 +238,8 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   { section: 'about', title: 'settings.build_time' },
   { section: 'about', title: 'settings.software_update', desc: 'settings.software_update_desc', keywords: ['update', '更新', '升级', '新版本', 'upgrade', 'version', 'アップデート'] },
   { section: 'about', title: 'settings.auto_check_updates', desc: 'settings.auto_check_updates_desc' },
+  { section: 'about', title: 'settings.github_proxy', desc: 'settings.github_proxy_desc', keywords: ['proxy', '代理', '加速', '镜像', '鏡像', 'mirror', 'プロキシ', 'ミラー'] },
+  { section: 'about', title: 'settings.github_proxy_address', focus: 'settings.github_proxy', keywords: ['gh-proxy', 'GitHub', '自定义', '自訂', 'custom', 'カスタム'] },
   { section: 'about', title: 'settings.github', desc: 'settings.github_desc' },
   { section: 'about', title: 'settings.ffmpeg_component' },
   { section: 'now_playing', title: 'settings.audio_bitrate', desc: 'settings.audio_bitrate_desc' },
@@ -240,6 +247,11 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   { section: 'now_playing', title: 'settings.audio_channels', desc: 'settings.audio_channels_desc' },
   { section: 'now_playing', title: 'settings.audio_sample_rate', desc: 'settings.audio_sample_rate_desc' },
   { section: 'now_playing', title: 'settings.audio_bit_depth', desc: 'settings.audio_bit_depth_desc' },
+  { section: 'mods', title: 'mods.install_file', desc: 'mods.install_file_desc', keywords: ['插件', '扩展', '脚本', '洛雪', 'mod', 'plugin', 'extension', 'zip', 'プラグイン'] },
+  { section: 'mods', title: 'mods.install_url', desc: 'mods.install_url_desc', keywords: ['插件', '扩展', '洛雪', '音源', 'mod', 'plugin', 'https'] },
+  { section: 'mods', title: 'mods.create_paste', desc: 'mods.install_text_desc', keywords: ['脚本', '代码', 'script', 'code', 'mod'] },
+  { section: 'mods', title: 'mods.disable_all', desc: 'mods.disable_all_desc', keywords: ['插件', '停用', '关闭', 'mod', 'plugin', 'disable'] },
+  { section: 'mods', title: 'mods.documentation', desc: 'mods.documentation_desc', keywords: ['开发', '文档', 'docs', 'API', 'mod'] },
   { section: 'shortcuts', title: 'shortcuts.global_enable', desc: 'shortcuts.global_enable_desc', keywords: ['hotkey', '热键', 'keyboard', '键盘'] },
   ...['toggle_play', 'previous', 'next', 'seek_back', 'seek_forward', 'volume_up', 'volume_down', 'mute', 'shuffle', 'repeat', 'like', 'desktop_lyrics', 'now_playing', 'search', 'show_window']
     .map(id => ({ section: 'shortcuts', title: `shortcuts.${id}`, keywords: ['shortcut', '快捷键'] })),

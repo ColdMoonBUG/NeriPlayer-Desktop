@@ -1,4 +1,4 @@
-// ProtoBuf 消息定义：与 Android 端 SyncDataModels.kt 的 @ProtoNumber 对齐
+// ProtoBuf 消息定义：编号以 vendor/NeriPlayer-Core/protocol/sync_data.proto 为准
 // 用于省流模式 (backup.bin: ProtoBuf + GZIP + Base64)
 
 /// SyncData 根容器
@@ -239,6 +239,25 @@ pub struct ProtoSyncTrackStat {
     pub counter_base_play_count: i32,
     #[prost(message, repeated, tag = "16")]
     pub counter_shards: Vec<ProtoSyncPlaybackCounterShard>,
+    #[prost(message, repeated, tag = "17")]
+    pub moods: Vec<ProtoSyncTrackMood>,
+}
+
+/// 一首歌在某个来源下的情绪
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ProtoSyncTrackMood {
+    #[prost(string, tag = "1")]
+    pub source: String,
+    #[prost(string, tag = "2")]
+    pub moods: String,
+    #[prost(string, tag = "3")]
+    pub tags: String,
+    #[prost(int32, optional, tag = "4")]
+    pub bpm: Option<i32>,
+    #[prost(string, optional, tag = "5")]
+    pub subject: Option<String>,
+    #[prost(int32, tag = "6")]
+    pub revision: i32,
 }
 
 /// 播放计数分片：每设备独立计数，避免并发冲突

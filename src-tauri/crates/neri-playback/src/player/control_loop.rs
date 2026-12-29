@@ -90,6 +90,33 @@ pub(super) fn record_output_removed_pause(
     });
 }
 
+/// 换设备时旧流已让出设备、新旧设备又都没打开：会话只剩空壳，留着会一直显示播放中却没有声音。
+/// 丢掉它，并像设备丢失后重建失败那样上报
+pub(super) fn drop_released_session(
+    current: &mut Option<PlaybackSession>,
+    playback_generation: &AtomicU64,
+    output_session_lost: &OutputSessionLostSignal,
+) {
+    let Some(mut session) = current.take_if(|session| session.stream.is_released()) else {
+        return;
+    };
+    session.stop();
+    let generation = session.playback_generation;
+    log::error!(
+        target: "cpal-output",
+        "output device change left no usable output generation={generation}, session dropped",
+    );
+    if ensure_generation(playback_generation, generation).is_ok() {
+        record_session_lost(output_session_lost, generation);
+    }
+}
+
+fn record_session_lost(output_session_lost: &OutputSessionLostSignal, generation: u64) {
+    *output_session_lost
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(generation);
+}
+
 /// 控制线程与引擎共享的状态
 struct ControlLoopShared {
     shared_level: Arc<Mutex<SharedAudioLevel>>,
@@ -161,14 +188,14 @@ fn audio_control_loop(
             .is_some_and(|session| !session.shared.paused.load(Ordering::Acquire));
         if output_in_use != output_was_in_use {
             if let Some(watch) = &output_watch {
-                let _ = watch.send(output_in_use);
+                watch.set_playing(output_in_use);
             }
             output_was_in_use = output_in_use;
         }
         let idle_wait = if reporter.has_pending_probes() {
             metrics::PROBE_POLL_INTERVAL
         } else {
-            OUTPUT_DEVICE_POLL_INTERVAL
+            CONTROL_IDLE_WAIT
         };
         let command = match deferred.pop_front() {
             Some(command) => Some(command),
@@ -227,19 +254,22 @@ fn audio_control_loop(
                 ) else {
                     continue;
                 };
-                // 兜底：流错误回调没报（或还没报）设备丢失时，从枚举结果判断正在用的设备已经没了。
-                // 独占流不走这里：被自己独占的设备可能枚举不到，真拔出时独占流会报端点失效
-                if !current
-                    .as_ref()
-                    .is_some_and(PlaybackSession::holds_output_exclusively)
-                    && output_device_removed(
-                        output_profile
-                            .profile
-                            .as_ref()
-                            .map(|profile| profile.name.as_str()),
-                        &available,
-                    )
-                {
+                // 兜底：流错误回调没报（或还没报）设备丢失时，从枚举结果判断正在用的设备已经没了
+                if output_device_removed(
+                    output_profile
+                        .profile
+                        .as_ref()
+                        .map(|profile| profile.name.as_str()),
+                    &available,
+                ) {
+                    // 被自己独占的设备可能枚举不到，说不准是不是拔了。真拔出时独占流会报端点失效，
+                    // 由那边先暂停再换设备；这里抢先换过去，声音会接着从扬声器放出来
+                    if current.as_ref().is_some_and(|session| {
+                        session.holds_output_exclusively()
+                            && !session.shared.paused.load(Ordering::Acquire)
+                    }) {
+                        continue;
+                    }
                     pause_for_removed_output(
                         current.as_ref(),
                         &transition_generation,
@@ -266,6 +296,7 @@ fn audio_control_loop(
                     }
                 } else if let Err(error) = result {
                     log::warn!(target: "cpal-output", "output device change deferred: {error}");
+                    drop_released_session(&mut current, &playback_generation, &output_session_lost);
                 }
             }
             AudioCmd::Play {
@@ -303,6 +334,10 @@ fn audio_control_loop(
                         previous.stop();
                     }
                 }
+                let sound_by = current
+                    .as_ref()
+                    .and_then(|previous| transition.sounds_within(previous.shared.audible_left()))
+                    .map(|within| command_started + within);
                 let prepared = (|| {
                     if prepare_cancel.load(Ordering::Acquire) {
                         return Err("Timed out waiting for decoded audio".into());
@@ -324,6 +359,7 @@ fn audio_control_loop(
                         output,
                         Arc::clone(&prepare_cancel),
                         &loopback_tx,
+                        sound_by,
                     )
                 })();
                 if prepared
@@ -398,7 +434,7 @@ fn audio_control_loop(
                         .and_then(PlaybackSession::live_output_format),
                 );
                 if let Some(watch) = &output_watch {
-                    let _ = watch.send(true);
+                    watch.set_playing(true);
                 }
                 output_was_in_use = true;
                 log::info!(
@@ -510,27 +546,27 @@ fn audio_control_loop(
                     if cancel.load(Ordering::Acquire) {
                         return Err("Audio output change cancelled".into());
                     }
-                    if !force
-                        && output_profile
-                            .profile
-                            .as_ref()
-                            .is_some_and(|profile| profile.name == candidate.name)
-                    {
-                        Ok(())
-                    } else {
-                        switch_output_device_in_place(
-                            &mut current,
-                            candidate,
-                            &mut output_profile,
-                            volume,
-                            speed,
-                            &shared_level,
-                            &effects,
-                            &playback_generation,
-                            &loopback_tx,
-                            cancel,
-                        )
+                    let unchanged = output_profile
+                        .profile
+                        .as_mut()
+                        .filter(|profile| !force && profile.name == candidate.name);
+                    if let Some(profile) = unchanged {
+                        // 还是这台设备，但「跟随系统」与点名选它之间换了，下次开流要按新的来
+                        profile.follows_default = candidate.follows_default;
+                        return Ok(());
                     }
+                    switch_output_device_in_place(
+                        &mut current,
+                        candidate,
+                        &mut output_profile,
+                        volume,
+                        speed,
+                        &shared_level,
+                        &effects,
+                        &playback_generation,
+                        &loopback_tx,
+                        cancel,
+                    )
                 });
                 if result.is_ok() {
                     output_profile.preferred_name = name;
@@ -544,6 +580,8 @@ fn audio_control_loop(
                     if let Some(dsp_name) = dsp_name {
                         effects.dsp.select_output(dsp_name);
                     }
+                } else {
+                    drop_released_session(&mut current, &playback_generation, &output_session_lost);
                 }
                 // 设置页收到答复就会读输出格式，要在答复前换成重建后的会话
                 publish_output_format(
@@ -555,6 +593,7 @@ fn audio_control_loop(
             }
             AudioCmd::SetSpeed(next_speed) => {
                 speed = next_speed.clamp(0.1, 4.0);
+                effects.karaoke.set_playback_speed(speed);
                 // 输出端的变速器在下一跳（约 15 ms 内）就按新倍速、保持音调地播放，
                 // ring 里的内容与倍速无关，不用停下会话重新解码
                 if let Some(session) = &current {
@@ -691,6 +730,7 @@ fn audio_control_loop(
                             output,
                             Arc::new(AtomicBool::new(false)),
                             &loopback_tx,
+                            None,
                         )
                     })();
                     if prepared
@@ -713,8 +753,7 @@ fn audio_control_loop(
                                 continue;
                             }
                             if paused {
-                                // 暂停态 seek：新会话默认非暂停且输出流在跑，
-                                // 必须显式暂停，否则 UI 显示暂停但歌曲已出声
+                                // 新会话还没放行，不会出声；这里停掉已经在回调的输出流
                                 next.pause();
                             } else {
                                 if let Err(error) = next.play() {
@@ -899,9 +938,7 @@ fn audio_control_loop(
                     );
                     // 引擎若处于暂停（拔出暂停或用户暂停），ticker 的卡死恢复不会检查，
                     // 记下来让前端把曲目标记为待重新装载，下次继续时重建而不自动开播
-                    *output_session_lost
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner) = Some(lost_generation);
+                    record_session_lost(&output_session_lost, lost_generation);
                 }
             }
         }

@@ -8,6 +8,7 @@ import { useToastStore } from '@/stores/toast'
 import { useCurrentLyricsStore } from '@/stores/currentLyrics'
 import { useAuthStore } from '@/stores/auth'
 import { useRoamingStore } from '@/stores/roaming'
+import { useKaraokeStore } from '@/stores/neural/karaoke'
 import { AUDIO_EFFECT_PRESETS } from '@/modules/audioEffects/model'
 import { biliSubtitleTarget } from '@/modules/lyrics/biliSubtitle'
 import { formatLyricOffsetMs, LYRIC_OFFSET_STEP_MS } from '@/modules/lyrics/lyricOffset'
@@ -27,12 +28,16 @@ import NowPlayingFontScaleView from './NowPlayingFontScaleView.vue'
 import NowPlayingNeteasePlaylist from './NowPlayingNeteasePlaylist.vue'
 import NowPlayingRoaming from '../roaming/NowPlayingRoaming.vue'
 import NowPlayingTrackDetail from './NowPlayingTrackDetail.vue'
+import KaraokePanel from './karaoke/KaraokePanel.vue'
+import WordAlignmentToggle from './karaoke/WordAlignmentToggle.vue'
 import NowPlayingDislikeArtists from './sheet/NowPlayingDislikeArtists.vue'
+import NowPlayingPlaybackStats from './sheet/NowPlayingPlaybackStats.vue'
 import { platformLabel } from './nowPlayingHelpers'
 import { useNowPlayingSheetContext } from './sheetContext'
 import { useCurrentTrackDownload } from './useCurrentTrackDownload'
 import { useLyricOffsetControls } from './useLyricOffsetControls'
 import { useLyricsEditing } from './useLyricsEditing'
+import { useSheetResize } from './sheet/useSheetResize'
 import { useTrackInfoEditing } from './useTrackInfoEditing'
 import { useTrackNavigation } from './useTrackNavigation'
 import { useArtistDislike } from './sheet/useArtistDislike'
@@ -47,6 +52,7 @@ const toast = useToastStore()
 const currentLyrics = useCurrentLyricsStore()
 const auth = useAuthStore()
 const roaming = useRoamingStore()
+const karaoke = useKaraokeStore()
 const { collecting: neteaseCollecting, currentSong: neteaseCollectSong } = useNeteasePlaylistCollection()
 const { canDislike, dislikeLabel, toggleDislike, isDisliked } = useHeartbeatDislike()
 const { t } = useI18n()
@@ -69,26 +75,14 @@ function scrollSheetToTop() {
 }
 
 // 进出子视图时菜单从原来的大小长到新的大小；宽度跟着正在显示的内容走，旧内容离场途中不会突然变宽
-const RESIZE_MS = 340
+const { beforeSwitch: measureSheet, afterSwitch, touched: onSheetTouched } = useSheetResize(sheetRef)
 const settledView = ref(moreSheetView.value)
 watch(showMoreSheet, open => { if (open) void nextTick(() => { settledView.value = moreSheetView.value }) })
-let previousSize: { width: number; height: number } | null = null
 
-function measureSheet() {
-  const sheet = sheetRef.value
-  previousSize = sheet && { width: sheet.offsetWidth, height: sheet.offsetHeight }
-}
-
-async function growSheet() {
-  const sheet = sheetRef.value
-  const from = previousSize
+async function growSheet(content: Element) {
   settledView.value = moreSheetView.value
   await nextTick()
-  if (!sheet || !from || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
-  sheet.animate([
-    { width: `${from.width}px`, height: `${from.height}px`, overflow: 'hidden' },
-    { width: `${sheet.offsetWidth}px`, height: `${sheet.offsetHeight}px`, overflow: 'hidden' },
-  ], { duration: RESIZE_MS, easing: getComputedStyle(sheet).getPropertyValue('--spring-soft').trim() || 'ease-out' })
+  afterSwitch(content as HTMLElement)
 }
 
 function onMoreOverlayClick() {
@@ -234,6 +228,8 @@ async function switchQuality(key: string) {
         :aria-label="t('player.more_options')"
         :class="{ 'np-more-sheet--nudge': sheetNudge, 'np-more-sheet--menu': settledView === 'main', 'np-more-sheet--wide': PERSISTENT_SHEET_VIEWS.has(settledView) }"
         @click.stop
+        @pointerdown.capture="onSheetTouched"
+        @keydown.capture="onSheetTouched"
         @animationend.self="sheetNudge = false"
       >
         <button
@@ -289,6 +285,13 @@ async function switchQuality(key: string) {
               <span class="material-symbols-rounded">menu_book</span>
               <div class="np-more-list-info">
                 <span class="np-more-list-headline">{{ t('player.encyclopedia') }}</span>
+              </div>
+              <span class="material-symbols-rounded np-more-chevron">chevron_right</span>
+            </button>
+            <button class="np-more-list-item" @click="goToSubView('playback-stats')">
+              <span class="material-symbols-rounded">bar_chart</span>
+              <div class="np-more-list-info">
+                <span class="np-more-list-headline">{{ t('stats.title') }}</span>
               </div>
               <span class="material-symbols-rounded np-more-chevron">chevron_right</span>
             </button>
@@ -354,6 +357,13 @@ async function switchQuality(key: string) {
               </div>
               <span class="material-symbols-rounded np-more-chevron">chevron_right</span>
             </button>
+            <button v-if="karaoke.supported" class="np-more-list-item" :class="{ active: karaoke.enabled }" :title="t('karaoke.desc')" @click="goToSubView('karaoke')">
+              <span class="material-symbols-rounded">mic_external_on</span>
+              <div class="np-more-list-info">
+                <span class="np-more-list-headline">{{ t('karaoke.title') }}</span>
+              </div>
+              <span class="material-symbols-rounded np-more-chevron">chevron_right</span>
+            </button>
           </div>
 
           <!-- 歌词 -->
@@ -408,6 +418,7 @@ async function switchQuality(key: string) {
                 </button>
               </div>
             </div>
+            <WordAlignmentToggle />
             <button class="np-more-list-item" :class="{ active: desktopLyricsOpen }" @click="toggleDesktopLyrics">
               <span class="material-symbols-rounded">picture_in_picture_alt</span>
               <div class="np-more-list-info">
@@ -546,6 +557,16 @@ async function switchQuality(key: string) {
             <h4 class="np-more-title">{{ t('player.audio_effects') }}</h4>
           </div>
           <AudioEffectsPanel class="np-more-effects" @details="openAudioEffectsSettings" />
+        </template>
+
+        <template v-else-if="moreSheetView === 'karaoke'">
+          <div class="np-more-sub-header">
+            <button class="np-more-back" :aria-label="t('common.back')" @click="goBackToMain()">
+              <span class="material-symbols-rounded">arrow_back</span>
+            </button>
+            <h4 class="np-more-title">{{ t('karaoke.title') }}</h4>
+          </div>
+          <KaraokePanel class="np-more-effects" />
         </template>
 
         <!-- 子视图：获取歌曲信息 -->
@@ -707,6 +728,11 @@ async function switchQuality(key: string) {
         <!-- 子视图：私人漫游，与首页卡片的「全部场景」是同一个面板 -->
         <template v-else-if="moreSheetView === 'roaming'">
           <NowPlayingRoaming />
+        </template>
+
+        <!-- 子视图：这首歌的播放统计 -->
+        <template v-else-if="moreSheetView === 'playback-stats'">
+          <NowPlayingPlaybackStats />
         </template>
 
         <template v-else-if="moreSheetView === 'netease-playlist'">

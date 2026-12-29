@@ -3,6 +3,8 @@ import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
 import * as pinia from 'pinia'
 import ts from 'typescript'
+import { loadServerModules } from './server-module-loader.mjs'
+import { loadSourceModules } from './source-module-loader.mjs'
 import * as vue from 'vue'
 
 const source = await readFile(new URL('../src/components/NowPlaying.vue', import.meta.url), 'utf8')
@@ -52,7 +54,7 @@ function loadModule(source, dependencies = {}) {
   return exports
 }
 const videoSkip = loadModule(await readFile(new URL('../src/modules/playback/biliVideoSkip.ts', import.meta.url), 'utf8'))
-const covers = loadModule(await readFile(new URL('../src/utils/trackCover.ts', import.meta.url), 'utf8'))
+const covers = loadModule(await readFile(new URL('../src/utils/trackCover.ts', import.meta.url), 'utf8'), loadServerModules())
 const navigationSource = await readFile(new URL('../src/modules/library/artistTrackNavigation.ts', import.meta.url), 'utf8')
 const artistNavigation = loadModule(await readFile(new URL('../src/modules/library/artistNavigation.ts', import.meta.url), 'utf8'))
 const playbackSource = await readFile(new URL('../src/modules/playback/playbackSource.ts', import.meta.url), 'utf8')
@@ -95,6 +97,8 @@ function artistPage(track, options = {}) {
       '@/modules/playback/biliVideoSkip': videoSkip,
       '@/modules/playback/playbackSource': playbackIdentity,
       '@/utils/trackCover': covers,
+      ...loadServerModules(),
+      ...loadSourceModules(['@/modules/mods/lx/platforms', '@/modules/mods/songRef']),
     }),
     player: { currentTrack: track },
     artistLinksLoading: { value: false },
@@ -400,6 +404,7 @@ await test('stale Bilibili owner absence does not report unavailable for the edi
 const format = loadModule(await readFile(new URL('../src/modules/lyrics/lyricsFormat.ts', import.meta.url), 'utf8'))
 const matchSource = await readFile(new URL('../src/modules/lyrics/lyricMatch.ts', import.meta.url), 'utf8')
 const searchTitle = loadModule(await readFile(new URL('../src/modules/lyrics/lyricSearchTitle.ts', import.meta.url), 'utf8'))
+const customInfo = loadModule(await readFile(new URL('../src/modules/lyrics/customInfo.ts', import.meta.url), 'utf8'), loadSourceModules(['@/modules/mods/app/labels']))
 const syncSource = await readFile(new URL('../src/modules/lyrics/syncTrackPayload.ts', import.meta.url), 'utf8')
 const offsetSource = await readFile(new URL('../src/modules/lyrics/lyricOffset.ts', import.meta.url), 'utf8')
 const offsetStoreSource = await readFile(new URL('../src/stores/lyricOffset.ts', import.meta.url), 'utf8')
@@ -432,7 +437,10 @@ async function lyricActions(fields, {
       syncPayload: { channelId: 'bilibili', audioId: '123', matchedLyric: '[00:01.00]旧歌词' },
     },
     patchCurrentTrackSyncPayload(payload) { this.currentTrack = { ...this.currentTrack, syncPayload: payload } },
-    updateCurrentTrackInfo(patch) { this.currentTrack = { ...this.currentTrack, ...patch } },
+    saveCustomTrackInfo({ matchedSongId, ...labels }) {
+      const syncPayload = customInfo.withUpdatedCustomInfoPayload(this.currentTrack.syncPayload, { ...labels, matchedSongId }, this.currentTrack)
+      this.currentTrack = { ...this.currentTrack, ...labels, syncPayload }
+    },
   }
   const invoke = async (command, args) => {
     if (command === 'load_user_data_snapshot') {
@@ -456,6 +464,7 @@ async function lyricActions(fields, {
   const sync = loadModule(syncSource, {
     '@tauri-apps/api/core': { invoke }, '@/utils/logger': { createLogger: () => log },
     '@/modules/persistence/userData': userData,
+    ...loadSourceModules(['@/modules/mods/app/labels']),
   })
   const match = loadModule(matchSource, { '@tauri-apps/api/core': { invoke }, './lyricsFormat': format, './lyricSearchTitle': searchTitle })
   const settings = {
@@ -492,6 +501,8 @@ async function lyricActions(fields, {
       toastErrors.push(message)
     } }, t: key => key,
     lyricMatchTarget: { value: 'track' },
+    persistInfo: async fields => await sync.persistTrackSyncPayload(customInfo.customInfoOnly(player.currentTrack, fields)) !== null,
+    reportSaved: saved => assert.ok(saved),
     runPageWork: work => work(), editTargetChanged: () => false,
     infoApplyCandidate: { value: result }, applyInfoFields: { value: fields }, isApplyingInfo: { value: false },
     settings: { preferWordTimedLyrics: preferWordTimed }, trackSwitches,
@@ -546,7 +557,7 @@ await test('selecting Kugou after adjusting NetEase lyrics resets to the configu
   assert.equal(offsetStore.offsetSourceFor(player.currentTrack), 'kugou')
   assert.equal(offsetStore.effectiveOffsetMs(player.currentTrack), 150)
   assert.equal(offsetStore.getUserOffsetMs(player.currentTrack), 0)
-  assert.equal(offsetStore.offsets[player.currentTrack.id], undefined)
+  assert.equal(offsetStore.offsets[player.currentTrack.id], 0)
   assert.equal(player.currentTrack.syncPayload.matchedLyricSource, 'KUGOU')
   assert.equal(player.currentTrack.syncPayload.userLyricOffsetMs, 0)
   assert.deepEqual(stored.filter(entry => entry.command === 'set_lyric_offset').map(entry => entry.offsetMs), [-1200, 0])

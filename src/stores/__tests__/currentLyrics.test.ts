@@ -1,9 +1,10 @@
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { reactive } from 'vue'
+import { nextTick, reactive, ref } from 'vue'
 import type { LyricLine, TrackInfo } from '@/types/track'
 import { lyricSourceOf, rememberLyricSource } from '@/modules/lyrics/lyricSource'
 import { autoSearchTitleOf } from '@/modules/lyrics/autoLyricConfirm'
+import { setModLyrics } from '@/modules/lyrics/modLyrics'
 import { useCurrentLyricsStore } from '@/stores/currentLyrics'
 import { createInvokeRouter, deferred, flushPromises } from './storeTestUtils'
 
@@ -162,6 +163,63 @@ describe('currentLyrics store', () => {
       ['baseline', { preferWordTimed: false }],
       ['baseline', { preferWordTimed: true }],
     ])
+  })
+
+  it('is pending from the moment it is asked, before the cache answers', async () => {
+    playing(track('netease:1'))
+    const store = useCurrentLyricsStore()
+    store.acquire()
+    expect([store.pending, store.loading]).toEqual([true, false])
+    await flushPromises()
+    expect([store.pending, texts(store)]).toEqual([false, ['auto netease:1']])
+
+    // 用户自己换上的歌词不用再等
+    playing(track('netease:2'))
+    await nextTick()
+    expect(store.pending).toBe(true)
+    store.replace(lines('mine'))
+    await flushPromises()
+    expect([store.pending, texts(store)]).toEqual([false, ['mine']])
+  })
+
+  it('follows the mods that change lyrics while a song plays', async () => {
+    const changers = ref('')
+    let mark = '!'
+    const change = vi.fn(async (_: unknown, source: readonly LyricLine[]) => source.map(item => ({ ...item, text: item.text + mark })))
+    setModLyrics({ fetch: async () => null, change, changers: () => changers.value })
+    playing(track('netease:1'))
+    const store = useCurrentLyricsStore()
+    store.acquire()
+    await flushPromises()
+    expect(texts(store)).toEqual(['auto netease:1'])
+    expect(change).not.toHaveBeenCalled()
+
+    // 歌词取好以后才打开模组
+    changers.value = 'a/1/1'
+    await flushPromises()
+    expect(texts(store)).toEqual(['auto netease:1!'])
+
+    // 改了设置要重新问，答不上来就用原来的
+    mark = '?'
+    changers.value = 'a/1/2'
+    await flushPromises()
+    expect(texts(store)).toEqual(['auto netease:1?'])
+    change.mockRejectedValueOnce(new Error('broken'))
+    changers.value = 'a/1/3'
+    await flushPromises()
+    expect(texts(store)).toEqual(['auto netease:1'])
+
+    // 还没答完就关掉了，晚到的回答不算
+    const late = deferred<LyricLine[]>()
+    change.mockReturnValueOnce(late.promise)
+    changers.value = 'a/1/4'
+    await flushPromises()
+    changers.value = ''
+    await flushPromises()
+    late.resolve(lines('late'))
+    await flushPromises()
+    expect(texts(store)).toEqual(['auto netease:1'])
+    setModLyrics(null)
   })
 
   it('stays empty without a playback session', async () => {
@@ -331,6 +389,98 @@ describe('currentLyrics store', () => {
     expect(store.loading).toBe(false)
   })
 
+  it('shows cached server lyrics first and then checks the server for changes', async () => {
+    const song = track('subsonic:v1:11111111-1111-4111-8111-111111111111:QWJD')
+    rememberLyricSource(song, 'subsonic')
+    mocks.cached = [() => lines('old copy')]
+    const pending = deferred<Fetched>()
+    mocks.automatic = () => pending.promise
+    playing(song)
+    const store = useCurrentLyricsStore()
+    store.acquire()
+    await flushPromises()
+    expect(texts(store)).toEqual(['old copy'])
+
+    pending.resolve({ lines: lines('edited on the server'), source: 'subsonic' })
+    await flushPromises()
+    expect(texts(store)).toEqual(['edited on the server'])
+  })
+
+  it('reads the lyrics saved with a downloaded server song while the server is unreachable', async () => {
+    const song = track('subsonic:v1:11111111-1111-4111-8111-111111111111:QWJD', { audioUrl: '' })
+    player.downloadedTrackForPlayback = () => ({ filePath: '/dl/song.flac' })
+    router.on('load_local_lyrics', () => [{ start_ms: 0, duration_ms: 1000, text: 'saved with the download', words: [] }])
+    mocks.automatic = async () => { throw new Error('API error: subsonic:network') }
+    playing(song)
+    const store = useCurrentLyricsStore()
+    store.acquire()
+    await flushPromises()
+
+    expect(texts(store)).toEqual(['saved with the download'])
+    expect(router.callsOf('load_local_lyrics')[0].args).toEqual({ audioPath: '/dl/song.flac' })
+
+    // 下载删掉后回到服务器的歌词，不能一直停在旧缓存上
+    mocks.cached = [() => lines('old copy')]
+    mocks.automatic = async () => ({ lines: lines('from the server'), source: 'subsonic' })
+    player.downloadedTrackForPlayback = () => null
+    player.currentTrack = null
+    await flushPromises()
+    playing(song)
+    await flushPromises()
+    expect(texts(store)).toEqual(['from the server'])
+  })
+
+  it('keeps cached server lyrics when only an online guess is available', async () => {
+    const song = track('subsonic:v1:11111111-1111-4111-8111-111111111111:QWJD')
+    rememberLyricSource(song, 'subsonic')
+    mocks.cached = [() => lines('from the server')]
+    mocks.automatic = async () => ({ lines: lines('a guess'), source: 'lrclib' })
+    playing(song)
+    const store = useCurrentLyricsStore()
+    store.acquire()
+    await flushPromises()
+
+    expect(texts(store)).toEqual(['from the server'])
+    expect(lyricSourceOf(song)).toBe('subsonic')
+    expect(mocks.saved).toEqual([])
+  })
+
+  it('asks the server again when the cache only holds an online match', async () => {
+    const song = track('subsonic:v1:11111111-1111-4111-8111-111111111111:QWJD')
+    rememberLyricSource(song, 'lrclib')
+    mocks.cached = [() => lines('matched while offline')]
+    mocks.automatic = async () => ({ lines: lines('another match'), source: 'lrclib' })
+    playing(song)
+    const store = useCurrentLyricsStore()
+    const release = store.acquire()
+    await flushPromises()
+    // 服务器仍然没有歌词：留着原来那份，也照样请用户核对
+    expect(texts(store)).toEqual(['matched while offline'])
+    expect(store.autoMatched).toBe(true)
+    release()
+
+    const reload = async (automatic: () => Promise<Fetched>) => {
+      mocks.cached = [() => lines('matched while offline')]
+      mocks.automatic = automatic
+      player.currentTrack = null
+      await flushPromises()
+      playing(song)
+      const done = store.acquire()
+      await flushPromises()
+      return done
+    }
+    // 完全断网时没有任何回答，结果也一样
+    const releaseOffline = await reload(async () => { throw new Error('API error: subsonic:network') })
+    expect(texts(store)).toEqual(['matched while offline'])
+    expect(store.autoMatched).toBe(true)
+    releaseOffline()
+
+    await reload(async () => ({ lines: lines('from the server'), source: 'subsonic' }))
+    expect(texts(store)).toEqual(['from the server'])
+    expect(store.autoMatched).toBe(false)
+    expect(lyricSourceOf(song)).toBe('subsonic')
+  })
+
   it('marks only automatically searched lyrics for the user to confirm', async () => {
     playing(track('bilibili:BV1', { source: 'bilibili', title: '【洛天依】《夜航星》翻唱' }))
     const store = useCurrentLyricsStore()
@@ -453,5 +603,34 @@ describe('currentLyrics store', () => {
     await flushPromises()
     expect(fetchSpy).toHaveBeenCalledTimes(3)
     expect(texts(store)).toEqual(['auto netease:3'])
+  })
+
+  it('lays word times over the lyrics they were made for, and never caches them', async () => {
+    playing(track('netease:1'))
+    const store = useCurrentLyricsStore()
+    expect(store.inUse).toBe(false)
+    const release = store.acquire()
+    expect(store.inUse).toBe(true)
+    await flushPromises()
+
+    const source = store.sourceLines
+    store.applyWordTimes(source, lines('timed'))
+    expect(texts(store)).toEqual(['timed'])
+    expect(store.sourceLines).toBe(source)
+    // 起播后才补上的时长不算换了歌词
+    player.currentTrack = { ...player.currentTrack!, durationMs: 200_000 }
+    await flushPromises()
+    expect(store.sourceLines).toBe(source)
+    expect(texts(store)).toEqual(['timed'])
+
+    store.applyWordTimes(source, null)
+    expect(texts(store)).toEqual(['auto netease:1'])
+    store.applyWordTimes(source, lines('timed'))
+    playing(track('netease:2'))
+    await flushPromises()
+    expect(texts(store)).toEqual(['auto netease:2'])
+    expect(mocks.saved.map(([, saved]) => saved)).toEqual([['auto netease:1'], ['auto netease:2']])
+    release()
+    expect(store.inUse).toBe(false)
   })
 })

@@ -5,8 +5,10 @@ mod decimate;
 mod features;
 mod lexicon;
 mod mood;
+mod network;
 mod tempo;
 mod tonality;
+mod weights;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -124,7 +126,10 @@ fn analyze(
 }
 
 /// 取前两个声道；单声道复制成两份
-fn next_pair(samples: &mut dyn Iterator<Item = f32>, channels: usize) -> Option<(f32, f32)> {
+pub(crate) fn next_pair(
+    samples: &mut dyn Iterator<Item = f32>,
+    channels: usize,
+) -> Option<(f32, f32)> {
     let left = samples.next()?;
     if channels == 1 {
         return Some((left, left));
@@ -144,7 +149,7 @@ fn conclude(
     if features.cells() < MIN_CELLS {
         return (Vec::new(), None);
     }
-    let Some(cues) = mood::read_cues(features) else {
+    let Some(cues) = network::read_cues(features) else {
         return (Vec::new(), None);
     };
     // 只有歌词缺失时才借用歌名，括号里的版本说明不参与判断

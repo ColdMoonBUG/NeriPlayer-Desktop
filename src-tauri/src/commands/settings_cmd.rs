@@ -980,10 +980,17 @@ pub fn get_linux_graphics_compat() -> LinuxGraphicsCompat {
     }
 }
 
-/// 前端挂载完、主窗口已显示：这次启动算成功，启动守护清掉未完成记录
+/// 前端挂载完、主窗口已显示：这次启动算成功，启动守护清掉未完成记录。
+/// `failed` 表示主脚本没跑起来、只显示了错误说明：没有页面能接手播放，托盘会话留在原生端
 #[tauri::command]
-pub fn startup_ready(app: AppHandle) {
+pub fn startup_ready(app: AppHandle, failed: Option<bool>) {
     startup::guard::mark_ready();
+    // 安装包的冒烟测试（scripts/smoke/launch-app.mjs）按这两句判断界面有没有起来
+    if failed == Some(true) {
+        log::error!(target: "startup", "interface failed to load");
+        return;
+    }
+    log::info!(target: "startup", "interface ready");
     tray_cmd::lightweight::ready(&app);
 }
 
@@ -1037,7 +1044,7 @@ pub fn set_graphics_mode(
     startup::guard::set_saved_mode(mode);
     log::info!(target: "startup", "graphics mode set to {mode:?} by the user (restart now: {restart})");
     if restart {
-        app.request_restart();
+        super::tray_cmd::quit::request_restart(&app);
     }
     startup::guard::status()
 }
@@ -1064,7 +1071,7 @@ pub fn set_high_refresh_enabled(
     crate::linux_high_refresh::set_saved_enabled(enabled)?;
     log::info!(target: "startup", "high refresh rate set to {enabled} by the user (restart now: {restart})");
     if restart {
-        app.request_restart();
+        super::tray_cmd::quit::request_restart(&app);
     }
     Ok(crate::linux_high_refresh::status())
 }

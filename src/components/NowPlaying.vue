@@ -24,11 +24,20 @@ import {
 } from '@/modules/lyrics/lyricsFormat'
 import { withUpdatedUserOffsetPayload } from '@/modules/lyrics/lyricOffset'
 import { useCurrentLyricsStore } from '@/stores/currentLyrics'
+import { useKaraokeStore } from '@/stores/neural/karaoke'
 import { isEditableTarget, isMacPlatform } from '@/modules/shortcuts/platform'
 import { persistTrackSyncPayload, recordLyricOverride } from '@/modules/lyrics/syncTrackPayload'
 import { useLyricOffsetStore } from '@/stores/lyricOffset'
 import HyperBackground from './background/HyperBackground.vue'
 import CoverBlurBackground from './background/CoverBlurBackground.vue'
+import {
+  accentOf, BACKGROUND_PATIENCE, BACKGROUND_PIXELS, COVER_PATIENCE, LAYER_PIXELS, ModCoverDeck, ModPlayerLayers,
+  type ModScene, ModShaderCanvas, useModVisuals,
+} from './mods/look/modVisuals'
+import ModBarButtons from './mods/places/ModBarButtons.vue'
+import { SLOT_BACKDROP, SLOT_OVERLAY } from '@/modules/mods/look/appearance'
+import { tunedColors } from '@/modules/mods/look/tuning'
+import { useModLookStore } from '@/stores/mods/look'
 import CommentsPanel from './CommentsPanel.vue'
 import { resolveCommentTarget } from '@/modules/playback/commentTarget'
 import WaveformSlider from './WaveformSlider.vue'
@@ -36,16 +45,18 @@ import LyricsView from './LyricsView.vue'
 import QueuePanel from './QueuePanel.vue'
 import AddToPlaylistDialog from './AddToPlaylistDialog.vue'
 import BiliVideoSkipDialog from './bilibili/BiliVideoSkipDialog.vue'
-import { resolveBiliVideoSkipBvid, resolveBiliVideoSkipCid } from '@/modules/playback/biliVideoSkip'
+import { resolveBiliVideoSkipBvid } from '@/modules/playback/biliVideoSkip'
+import { trackShareText } from '@/stores/mods/share'
 import ListenTogetherPanel from './ListenTogetherPanel.vue'
 import EditableRangeValue from './ui/EditableRangeValue.vue'
 import CoverPreview from './now-playing/CoverPreview.vue'
 import { getTrackCoverUrl } from '@/utils/trackCover'
 import AudioEffectsPanel from './AudioEffectsPanel.vue'
-import ContextMenu from './ui/ContextMenu.vue'
+import KaraokePanel from './now-playing/karaoke/KaraokePanel.vue'
+import ModContextMenu from './mods/app/ModContextMenu.vue'
 import NowPlayingMoreSheet from './now-playing/NowPlayingMoreSheet.vue'
 import LyricsAutoMatchPrompt from './now-playing/LyricsAutoMatchPrompt.vue'
-import { wheelAdjustedVolume } from '@/utils/volume'
+import { blurAfterDrag, wheelAdjustedVolume } from '@/utils/volume'
 import { useHoverPopover } from '@/composables/useHoverPopover'
 import { writeClipboardText } from '@/utils/clipboard'
 import { playbackSessionTrackKey } from '@/modules/playback/playbackRequest'
@@ -101,6 +112,8 @@ onBeforeUnmount(() => addToPlaylistAbort.abort())
 const showBiliVideoSkip = ref(false)
 const biliVideoSkipTrack = ref<TrackInfo | null>(null)
 const showAudioFxPanel = ref(false)
+const showKaraokePanel = ref(false)
+const karaoke = useKaraokeStore()
 const showComments = ref(false)
 const commentTarget = computed(() => resolveCommentTarget(player.currentTrack))
 const showSleepMenu = ref(false)
@@ -108,7 +121,7 @@ const volumeWrapRef = ref<HTMLDivElement>()
 const volumeHover = useHoverPopover(volumeWrapRef, {
   isOpen: () => showVolumeSlider.value,
   // 队列、睡眠定时、音效面板开着时不靠悬停把它们挤掉，仍可点按钮切换
-  canOpen: () => !showQueue.value && !showSleepMenu.value && !showAudioFxPanel.value && !showAddToPlaylist.value,
+  canOpen: () => !showQueue.value && !showSleepMenu.value && !showAudioFxPanel.value && !showKaraokePanel.value && !showAddToPlaylist.value,
   open: () => { closeToolbarPopovers('volume'); showVolumeSlider.value = true },
   close: () => { showVolumeSlider.value = false },
 })
@@ -202,7 +215,8 @@ function storedOrDisplayed(
 // 歌词编辑器（对齐 Android LyricsEditorSheet）三轨的初始文本
 function editableLyricsOfCurrentTrack(): EditableLyrics {
   const payload = player.currentTrack?.syncPayload
-  const lines = displayLyrics.value
+  // 编辑的是歌词本身，不把按歌声算出的逐字时间存进去
+  const lines = currentLyrics.sourceLines
   return {
     original: storedOrDisplayed(resolveStoredLyricStateFromPayload(payload), lines, toEditableLyricsText),
     translation: storedOrDisplayed(
@@ -297,7 +311,8 @@ const transitionStateClass = computed(() => props.transitionState ? `np-shell--$
 const favoriteVisualKey = computed(() => `${nowPlayingTrackKey.value}:${isFavorite.value ? 'favorite' : 'normal'}`)
 const headerAlbumKey = computed(() => `${nowPlayingTrackKey.value}:${albumName.value || 'album'}`)
 const coverTransitionName = computed(() => {
-  if (!isTrackSwitchAnimating.value) return 'np-cover-static'
+  // 模组接手换歌动画时，自己的就不播了
+  if (!isTrackSwitchAnimating.value || modDeckMotion.value) return 'np-cover-static'
   if (trackSwitchDirection.value === 'prev') return 'np-cover-flow-prev'
   if (trackSwitchDirection.value === 'next') return 'np-cover-flow-next'
   return 'np-cover-static'
@@ -316,22 +331,25 @@ const controlsPulseClass = computed(() => (
 const isVisualBeatActive = computed(() => isTrackSwitchAnimating.value)
 const cardCoverRef = ref<HTMLDivElement>()
 
-function closeToolbarPopovers(except?: 'queue' | 'sleep' | 'volume' | 'audiofx' | 'add') {
+function closeToolbarPopovers(except?: 'queue' | 'sleep' | 'volume' | 'audiofx' | 'karaoke' | 'add') {
   if (except !== 'queue') showQueue.value = false
   if (except !== 'sleep') showSleepMenu.value = false
   if (except !== 'volume') showVolumeSlider.value = false
   if (except !== 'audiofx') showAudioFxPanel.value = false
+  if (except !== 'karaoke') showKaraokePanel.value = false
   if (except !== 'add') showAddToPlaylist.value = false
 }
 
-function toggleToolbarPanel(panel: 'sleep' | 'volume' | 'audiofx' | 'add') {
+function toggleToolbarPanel(panel: 'sleep' | 'volume' | 'audiofx' | 'karaoke' | 'add') {
   const nextOpen = panel === 'sleep'
     ? !showSleepMenu.value
     : panel === 'volume'
       ? !showVolumeSlider.value
       : panel === 'audiofx'
         ? !showAudioFxPanel.value
-        : !showAddToPlaylist.value
+        : panel === 'karaoke'
+          ? !showKaraokePanel.value
+          : !showAddToPlaylist.value
 
   closeToolbarPopovers(nextOpen ? panel : undefined)
 
@@ -339,6 +357,7 @@ function toggleToolbarPanel(panel: 'sleep' | 'volume' | 'audiofx' | 'add') {
   if (panel === 'sleep') showSleepMenu.value = true
   else if (panel === 'volume') showVolumeSlider.value = true
   else if (panel === 'audiofx') showAudioFxPanel.value = true
+  else if (panel === 'karaoke') showKaraokePanel.value = true
   else openAddToPlaylist()
 }
 
@@ -394,6 +413,15 @@ function getCoverSnapshot(): CoverSnapshot | null {
   return snapshot && coverUrl.value ? { ...snapshot, src: coverUrl.value } : null
 }
 
+// 模组改的外观。没有模组时全是空的，页面和原来一模一样
+const modLook = useModLookStore()
+const modVisuals = useModVisuals()
+const modBackground = computed(() => (player.hasPlaybackSession ? modVisuals.background.value : null))
+const modLayers = computed(() => (player.hasPlaybackSession ? modVisuals.layers.value : []))
+const modDeckMotion = computed(() => (settings.coverStyle === 'card' ? modVisuals.coverMotion.value : null))
+const isModCoverShown = ref(false)
+const isModDeckMoving = ref(false)
+
 // 封面加载错误时重置
 watch(nowPlayingTrackKey, () => {
   coverLoadError.value = false
@@ -444,7 +472,7 @@ function handleEscapeLayered(event: KeyboardEvent) {
     event.preventDefault()
     return
   }
-  if (showQueue.value || showSleepMenu.value || showVolumeSlider.value || showAudioFxPanel.value) {
+  if (showQueue.value || showSleepMenu.value || showVolumeSlider.value || showAudioFxPanel.value || showKaraokePanel.value) {
     closeToolbarPopovers()
     event.preventDefault()
   }
@@ -466,6 +494,7 @@ defineExpose({
   toggleMore() {
     if (player.hasPlaybackSession) showMoreSheet.value = !showMoreSheet.value
   },
+  openQueue: handleOpenQueue,
   coverElement,
   getCoverSnapshot,
 })
@@ -570,24 +599,7 @@ function openListenTogetherFromMore() {
 async function shareSong() {
   const track = player.currentTrack
   if (!track) return
-  // 构建分享文本
-  let url = ''
-  if (track.id.startsWith('netease:')) {
-    const nid = track.id.replace('netease:', '')
-    url = `https://music.163.com/song?id=${nid}`
-  } else if (track.id.startsWith('bilibili:')) {
-    const bid = resolveBiliVideoSkipBvid(track)
-      || String(track.syncPayload?.audioId ?? track.syncPayload?.audio_id ?? track.id.replace(/^bilibili:/i, '')).split(':')[0]
-    const videoId = /^\d+$/.test(bid || '') ? `av${bid}` : bid
-    const cid = resolveBiliVideoSkipCid(track)
-    if (videoId) url = `https://www.bilibili.com/video/${videoId}${cid ? `?cid=${cid}` : ''}`
-  } else if (track.id.startsWith('youtube:')) {
-    const vid = track.id.replace('youtube:', '')
-    url = `https://music.youtube.com/watch?v=${vid}`
-  }
-  const text = url
-    ? `${track.title} - ${track.artist}\n${url}`
-    : `${track.title} - ${track.artist}`
+  const text = await trackShareText(track)
   try {
     await writeClipboardText(text)
     toast.success(t('player.share_copied'))
@@ -625,6 +637,19 @@ const dynamicColorVars = computed<DynamicColorVars>(() => {
 
 // 进度条与按钮共用强调色，避免再次压暗后在深色背景上看不清
 const sliderActiveColor = computed(() => dynamicColorVars.value['--np-primary'] || '#fff')
+
+// 模组可以调内置背景的速度、颜色和对音乐的反应
+const backgroundColors = computed(() => tunedColors(modLook.tuning, extractedColors.value))
+const readBackgroundLevel = () => readAudioLevel() * modLook.tuning.reactivity
+const readBackgroundBeat = () => readBeatImpulse() * modLook.tuning.reactivity
+const modScene = computed<ModScene>(() => ({
+  playing: player.isPlaying,
+  suspended: frameLoopSuspended.value,
+  coverUrl: coverLoadError.value ? '' : coverUrl.value,
+  accent: accentOf(sliderActiveColor.value),
+  level: readAudioLevel,
+  beat: readBeatImpulse,
+}))
 
 const sheetContext: NowPlayingSheetContext = {
   ipc: nowPlayingIpc,
@@ -679,9 +704,17 @@ const { canViewAlbum, albumLinkLabel, openCurrentAlbum } = useTrackNavigation(sh
   >
     <!-- AccentBackdrop 底色层（对齐 Android：主色降饱和+调暗） -->
     <div class="np-bg-solid" :style="accentBgStyle" />
-    <!-- 动态背景：封面模糊 OR WebGL 着色器，互斥 -->
+    <!-- 动态背景：模组的着色器 OR 封面模糊 OR WebGL 着色器，互斥 -->
+    <ModShaderCanvas
+      v-if="modBackground"
+      :key="modBackground.key"
+      :effect="modBackground"
+      :scene="modScene"
+      :patience="BACKGROUND_PATIENCE"
+      :pixels="BACKGROUND_PIXELS"
+    />
     <CoverBlurBackground
-      v-if="player.hasPlaybackSession && settings.coverBlurBg"
+      v-else-if="player.hasPlaybackSession && settings.coverBlurBg"
       :cover-url="coverUrl"
       :blur-amount="settings.coverBlurAmount * COVER_BLUR_PX_PER_UNIT"
       :darken-alpha="Math.min(Math.max(settings.coverBlurDarken, 0), 0.8)"
@@ -693,20 +726,27 @@ const { canViewAlbum, albumLinkLabel, openCurrentAlbum } = useTrackNavigation(sh
          the rendering changes. -->
     <Transition name="np-background" appear>
       <HyperBackground
-        v-if="!settings.coverBlurBg && shouldRenderDynamicBackground"
+        v-if="!modBackground && !settings.coverBlurBg && shouldRenderDynamicBackground"
         :playing="player.isPlaying"
         :low-performance="settings.lowPerformanceMode"
         :suspended="frameLoopSuspended"
-        :music-level="readAudioLevel"
-        :beat-impulse="readBeatImpulse"
-        :colors="extractedColors"
+        :music-level="readBackgroundLevel"
+        :beat-impulse="readBackgroundBeat"
+        :colors="backgroundColors"
         :is-dark="true"
-        :light-offset="paletteResult?.lightOffset ?? 0"
-        :saturate-offset="paletteResult?.saturateOffset ?? 0"
+        :light-offset="(paletteResult?.lightOffset ?? 0) + modLook.tuning.brightness"
+        :saturate-offset="(paletteResult?.saturateOffset ?? 0) + modLook.tuning.saturation"
+        :speed="modLook.tuning.speed"
       />
     </Transition>
     <div class="np-scrim" />
-    <div class="np-ambient-glow" />
+    <div v-if="!modBackground" class="np-ambient-glow" />
+    <ModPlayerLayers
+      v-if="modLayers.length" class="np-mod-backdrop" :place="SLOT_BACKDROP" :layers="modLayers" :scene="modScene"
+    />
+    <ModPlayerLayers
+      v-if="modLayers.length" class="np-mod-overlay" :place="SLOT_OVERLAY" :layers="modLayers" :scene="modScene"
+    />
 
     <!-- 顶栏（融合模式下由 TitleBar 接管） -->
     <header v-if="!props.hideHeader" class="np-header">
@@ -723,6 +763,7 @@ const { canViewAlbum, albumLinkLabel, openCurrentAlbum } = useTrackNavigation(sh
           </span>
         </transition>
       </div>
+      <ModBarButtons v-if="player.hasPlaybackSession" place="player.top" />
       <button v-if="player.hasPlaybackSession" class="np-icon-btn" @click="showMoreSheet = !showMoreSheet">
         <span class="material-symbols-rounded">more_vert</span>
       </button>
@@ -750,11 +791,21 @@ const { canViewAlbum, albumLinkLabel, openCurrentAlbum } = useTrackNavigation(sh
             'cover-wrap--disc': settings.coverStyle !== 'card',
             'cover-wrap--switching': isTrackSwitchAnimating,
             'cover-wrap--previewable': !!coverUrl,
+            'cover-wrap--mod-drawn': isModCoverShown,
+            'cover-wrap--mod-moving': isModDeckMoving,
           }"
           :title="coverUrl ? t('player.cover_preview') : undefined"
           @click="openCoverPreview"
           @contextmenu="openContextMenu($event, 'cover')"
         >
+          <ModCoverDeck
+            v-if="modDeckMotion"
+            :motion="modDeckMotion"
+            :song-key="nowPlayingTrackKey"
+            :cover-url="modScene.coverUrl"
+            :turn="trackSwitchDirection"
+            @moving="isModDeckMoving = $event"
+          />
           <!-- Card 模式（圆角矩形，对齐 Android） -->
           <div v-if="settings.coverStyle === 'card'" ref="cardCoverRef" class="cover-card">
             <transition :name="coverTransitionName">
@@ -773,6 +824,16 @@ const { canViewAlbum, albumLinkLabel, openCurrentAlbum } = useTrackNavigation(sh
                 class="material-symbols-rounded filled cover-card-placeholder"
               >music_note</span>
             </transition>
+            <ModShaderCanvas
+              v-if="modVisuals.cover.value"
+              :key="modVisuals.cover.value.key"
+              :effect="modVisuals.cover.value"
+              :scene="modScene"
+              :patience="COVER_PATIENCE"
+              :pixels="LAYER_PIXELS"
+              is-cover
+              @shown="isModCoverShown = $event"
+            />
           </div>
           <!-- Disc 模式（黑胶唱片） -->
           <div v-else class="cover-disc" :class="{ 'cover-disc--spinning': player.isPlaying }">
@@ -793,6 +854,16 @@ const { canViewAlbum, albumLinkLabel, openCurrentAlbum } = useTrackNavigation(sh
                   class="material-symbols-rounded filled cover-disc-placeholder"
                 >music_note</span>
               </transition>
+              <ModShaderCanvas
+                v-if="modVisuals.cover.value"
+                :key="modVisuals.cover.value.key"
+                :effect="modVisuals.cover.value"
+                :scene="modScene"
+                :patience="COVER_PATIENCE"
+                :pixels="LAYER_PIXELS"
+                is-cover
+                @shown="isModCoverShown = $event"
+              />
             </div>
           </div>
           <div v-if="settings.coverStyle !== 'card'" class="cover-disc-sheen" aria-hidden="true" />
@@ -1097,6 +1168,7 @@ const { canViewAlbum, albumLinkLabel, openCurrentAlbum } = useTrackNavigation(sh
                 class="volume-slider"
                 :style="{ '--volume-fill': `${Math.round(player.volume * 100)}%` }"
                 :aria-valuetext="`${Math.round(player.volume * 100)}%`"
+                @pointerdown="blurAfterDrag"
                 @input="player.setVolume(parseFloat(($event.target as HTMLInputElement).value))"
               />
               <span class="material-symbols-rounded volume-popover-icon" aria-hidden="true">{{ player.volume === 0 ? 'volume_off' : player.volume < 0.5 ? 'volume_down' : 'volume_up' }}</span>
@@ -1123,6 +1195,29 @@ const { canViewAlbum, albumLinkLabel, openCurrentAlbum } = useTrackNavigation(sh
                 :aria-label="t('player.audio_effects')"
               >
                 <AudioEffectsPanel @details="openAudioEffectsSettings" />
+              </div>
+            </Transition>
+          </div>
+          <!-- 面板开着时才发现运行库载入不了，留着让人看到原因 -->
+          <div v-if="karaoke.supported || showKaraokePanel" class="speed-wrap">
+            <button
+              class="tool-btn tool-btn--feedback"
+              :class="{ active: showKaraokePanel || karaoke.enabled }"
+              :title="t('karaoke.title')"
+              :aria-label="t('karaoke.title')"
+              :aria-expanded="showKaraokePanel"
+              @click="triggerControlFeedbackPulse(); toggleToolbarPanel('karaoke')"
+            >
+              <span class="material-symbols-rounded">mic_external_on</span>
+            </button>
+            <Transition name="np-popover">
+              <div
+                v-if="showKaraokePanel"
+                class="audiofx-popover np-floating-popover np-floating-popover--audiofx"
+                role="group"
+                :aria-label="t('karaoke.title')"
+              >
+                <KaraokePanel />
               </div>
             </Transition>
           </div>
@@ -1196,11 +1291,12 @@ const { canViewAlbum, albumLinkLabel, openCurrentAlbum } = useTrackNavigation(sh
       @save="saveCoverArt"
     />
 
-    <ContextMenu
+    <ModContextMenu
       :open="player.hasPlaybackSession && contextMenu.show"
       :x="contextMenu.x"
       :y="contextMenu.y"
       :items="contextMenuItems"
+      :track="contextMenu.type === 'title' ? player.currentTrack : null"
       @update:open="contextMenu.show = $event"
       @close="closeContextMenu"
       @click="handleContextMenuClick"

@@ -6,6 +6,7 @@ import i18n from '@/i18n'
 import { createLogger } from '@/utils/logger'
 import {
   desktopRepeatToWire,
+  isShareableChannel,
   type ConnectionState,
   type ListenTogetherControlResponse,
   type ListenTogetherEvent,
@@ -24,6 +25,7 @@ import {
 import { resolveExpectedPosition } from './playbackSync'
 import { MEMBER_REQUEST_TTL_MS, TRACKED_MEMBER_REQUESTS } from './watchdog'
 import type { LtSession } from './session'
+import { randomUuid } from '@/utils/compat/uuid'
 
 const log = createLogger('listen-together')
 
@@ -59,7 +61,7 @@ export function createLtOutbound(ctx: LtOutboundContext) {
   // 按意图只留最新一条，最多 8 条，重连后重放；队列类保存完整快照，重放时不依赖旧的版本基线
   const _outbox = new Map<string, { event: ListenTogetherEvent; queueSnapshot: boolean }>()
   // 出站事件排序字段：实例标识会话内生成一次，序号单调递增（对齐 Android EventFactory）
-  const _clientInstanceId = crypto.randomUUID()
+  const _clientInstanceId = randomUuid()
   let _clientSequence = 0
   let _queueEventSnapshot: ListenTogetherEvent | null = null
   let _queueEventPendingSince = 0
@@ -442,7 +444,7 @@ export function createLtOutbound(ctx: LtOutboundContext) {
     const player = usePlayerStore()
     const references = queueReferences(state.queue)
     const shareable = player.queue.map(track => ({ track, wire: trackInfoToLtTrack(track) }))
-      .filter(({ wire }) => wire.channelId !== 'local' && wire.channelId !== 'qqMusic')
+      .filter(({ wire }) => isShareableChannel(wire.channelId))
     const sameSequence = shareable.length === state.queue.length
       && shareable.every(({ wire }, index) => wire.stableKey === state.queue[index].stableKey)
     for (const [index, { track, wire }] of shareable.entries()) {
@@ -539,7 +541,7 @@ export function createLtOutbound(ctx: LtOutboundContext) {
     // 暂停期间可能已收到下一首的房态，迟到的结束通知只属于原曲目
     if (!finishedTrackId || player.currentTrack?.id !== finishedTrackId) return
     const finishedLtTrack = player.currentTrack ? trackInfoToLtTrack(player.currentTrack) : null
-    if (!finishedLtTrack || finishedLtTrack.channelId === 'local' || finishedLtTrack.channelId === 'qqMusic') return
+    if (!finishedLtTrack || !isShareableChannel(finishedLtTrack.channelId)) return
     sendEvent({
       type: 'TRACK_FINISHED',
       finishedTrackStableKey: finishedLtTrack.stableKey,

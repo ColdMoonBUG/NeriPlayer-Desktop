@@ -5,8 +5,10 @@ use parking_lot::Mutex;
 use tauri::{AppHandle, State};
 
 use crate::state::{AppState, TrackSource};
-use neri_common::error::AppResult;
-use neri_library::stats::{self, PlaybackSession, PlaybackStatsSummary, StatsPeriod};
+use neri_common::error::{AppError, AppResult};
+use neri_library::stats::{
+    self, PlaybackHistory, PlaybackSession, PlaybackStatsSummary, StatsPeriod,
+};
 use neri_library::sync::manager;
 
 pub mod moods;
@@ -117,11 +119,20 @@ async fn record_local_playlist_plays(device_id: String, playlist_ids: Vec<i64>, 
 fn to_session(input: &PlaybackSessionInput) -> PlaybackSession {
     let track = &input.track;
     // 对齐 Android：本地歌曲在统计里记下文件位置，统计页才能直接播放
-    let media_uri = (track.source == TrackSource::Local && !track.url.trim().is_empty())
-        .then(|| track.url.clone());
+    // 服务器歌曲带上完整引用和同一个数字编号，Android 才能从统计页找回是哪台服务器的哪首歌
+    let server = neri_model::ServerSongRef::from_track_id(&track.id);
+    let from_mod = neri_model::ModSongRef::from_track_id(&track.id);
+    let media_uri = match track.source {
+        TrackSource::Local => Some(track.url.clone()).filter(|url| !url.trim().is_empty()),
+        TrackSource::Mod => from_mod.as_ref().map(|song| song.media_uri()),
+        _ => server.as_ref().map(|song| song.media_uri()),
+    };
     PlaybackSession {
         identity_key: manager::playback_stats_identity_key_pub(track),
-        id: track.id.clone(),
+        id: server
+            .map(|song| song.numeric_id())
+            .or_else(|| from_mod.map(|song| song.numeric_id()))
+            .map_or_else(|| track.id.clone(), |id| id.to_string()),
         name: track.title.clone(),
         artist: track.artist.clone(),
         album: track.album.clone(),
@@ -213,6 +224,32 @@ pub async fn get_playback_stats_overview(
     .collect())
 }
 
+/// 一首歌的累计统计（对齐 Android 播放页「更多」里的播放统计）；没听过时返回 null
+#[tauri::command]
+pub async fn get_track_playback_stat(
+    track: crate::state::TrackInfo,
+    state: State<'_, AppState>,
+) -> AppResult<Option<neri_model::sync::models::SyncTrackStat>> {
+    let identity_key = manager::playback_stats_identity_key_pub(&track);
+    Ok(state.stats.lock().track_total(&identity_key).cloned())
+}
+
+/// 模组读收听记录用：头尾两天都算在内，写成 `2026-12-23`，空着表示不限
+#[tauri::command]
+pub async fn query_playback_history(
+    from_day: Option<String>,
+    to_day: Option<String>,
+    state: State<'_, AppState>,
+) -> AppResult<PlaybackHistory> {
+    let (from, to) = (parse_day(from_day)?, parse_day(to_day)?);
+    Ok(state.stats.lock().history(from, to))
+}
+
+fn parse_day(text: Option<String>) -> AppResult<Option<chrono::NaiveDate>> {
+    let day = text.map(|text| text.parse()).transpose();
+    day.map_err(|error| AppError::Other(format!("invalid day: {error}")))
+}
+
 #[tauri::command]
 pub async fn clear_playback_stats(state: State<'_, AppState>) -> AppResult<()> {
     let mut store = state.stats.lock();
@@ -248,6 +285,8 @@ fn stat_to_track(
             "qq" => TrackSource::Qq,
             "bilibili" => TrackSource::Bilibili,
             "youtube" => TrackSource::Youtube,
+            "subsonic" => TrackSource::Subsonic,
+            "mod" => TrackSource::Mod,
             "local" => TrackSource::Local,
             _ => return None,
         };
@@ -425,6 +464,33 @@ mod tests {
             to_session(&input).media_uri.as_deref(),
             Some("D:\\Music\\song.flac")
         );
+    }
+
+    #[test]
+    fn server_session_keeps_the_reference_android_needs_to_replay_it() {
+        const PROFILE: &str = "0f5a9f0e-3c52-4f0b-9a36-0b6c1b6f0c11";
+        let payload = serde_json::json!({
+            "track": {
+                "id": format!("subsonic:v1:{PROFILE}:QWJD"),
+                "title": "Song",
+                "artist": "Artist",
+                "album": "",
+                "duration_ms": 180_000,
+                "cover_url": null,
+                "url": "",
+                "source": "subsonic",
+            },
+            "listenedMs": 30_000,
+            "playCountIncrement": 1,
+        });
+        let input: PlaybackSessionInput = serde_json::from_value(payload).unwrap();
+        let session = to_session(&input);
+        assert_eq!(
+            session.media_uri,
+            Some(format!("neri-server://{PROFILE}/song/QWJD"))
+        );
+        let song = neri_model::ServerSongRef::from_track_id(&input.track.id).unwrap();
+        assert_eq!(session.id.parse(), Ok(song.numeric_id()));
     }
 
     /// 回归：前端曾直接上送 camelCase TrackInfo，反序列化失败被前端

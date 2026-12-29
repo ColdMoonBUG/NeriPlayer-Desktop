@@ -2,14 +2,11 @@ import { defineStore } from 'pinia'
 import { predictAudiblePosition } from '@/modules/playback/playbackClock'
 import { ref, shallowReactive } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
-import { useHistoryStore } from './history'
-import { useToastStore } from './toast'
 import { normalizePlaybackSpeed, normalizePlaybackPitch, useSettingsStore } from './settings'
 import { useListenTogetherStore } from './listenTogether'
 import { useBiliVideoSkipStore } from './biliVideoSkip'
-import i18n from '@/i18n'
 import {
-  getPlaybackSourceKind, isDirectStreamUrl, isRemotePlaybackTrack,
+  getPlaybackSourceKind, isDirectStreamUrl, isRemotePlaybackTrack, playbackUrlResolver,
 } from '@/modules/playback/playbackSource'
 import { PlaybackFailure } from '@/modules/playback/playbackFailure'
 import { shouldRefreshUrlBeforeResume, shouldRefreshUrlBeforeSeek } from '@/modules/playback/youtubeSeekRefreshPolicy'
@@ -40,6 +37,7 @@ import { createHeartbeat } from './player/heartbeat'
 import { createAudioLevel, createProgressDisplay, createSlowLoadingFlag } from './player/playbackIndicators'
 import { createPauseGuard } from './player/pauseGuard'
 import { createPlayerPersistence } from './player/persistence'
+import { createPositionFrames, easePosition, POSITION_SETTLED_MS } from './player/positionFrames'
 import { createPlaybackPrefetch } from './player/prefetch'
 import { createQueueEditing, createShuffleOrder } from './player/queueEditing'
 import { publishMediaMetadata } from './player/mediaMetadata'
@@ -47,6 +45,7 @@ import { createQueueNavigation } from './player/queueNavigation'
 import { createSleepTimer } from './player/sleepTimer'
 import {
   audioFilePathKey, claimPlaybackRequest, createPlaybackSourceLoader, downloadedTrackForPlayback, type AudioFileMutation,
+  showPlaybackNotice,
 } from './player/sourceLoader'
 import { createStreamShare } from './player/streamShare'
 import { tracePlaybackUi } from './player/trace'
@@ -54,6 +53,8 @@ import { lanTakeover } from './player/lanTakeover'
 import { createLanAdoption, createLanRouting, effectivePlaybackRate } from './player/lanRouting'
 import { createTrackEditing } from './player/trackEditing'
 import { sendPause, sendResume } from './player/transport'
+import { askBeforePlay, recordHistory, reportCompleted, reportFailed } from './mods/app/gates'
+import { hasHook } from '@/modules/mods/hooks'
 import { createTrayHandoff } from './player/trayHandoff'
 import type { PendingSeekState, PlaybackCommandSource, PlayerCoreState, SeekCommandSnapshot, SeekOptions } from './player/types'
 
@@ -78,11 +79,10 @@ let _interpBackendAdvancing = false
 let _interpDurationMs = 0       // 当前时长快照
 let _interpLoopStarted = false  // rAF 循环是否已启动
 let _interpLastTickTime = 0     // 上一帧 tick 的 performance.now()
+const _interpFrames = createPositionFrames() // 决定下一次 tick 是下一帧还是睡到画面会变时
 // 播放中后端位置与渲染值的偏差在此范围内只做平滑追赶，不硬跳；
 // 硬跳的毫秒数在短歌上对应的像素位移更大，会让进度条明显一顿一顿
 const POSITION_HARD_RESYNC_MS = 1500
-// 平滑追赶的时间常数：偏差约按 e^(-t/τ) 收敛
-const POSITION_SLEW_TAU_MS = 300
 const SEEK_EVENT_GUARD_MS = 900
 const SEEK_SETTLE_TIMEOUT_MS = 4500
 const SEEK_BACKWARD_TOLERANCE_MS = 600
@@ -110,6 +110,12 @@ const playbackStartupWatchdog = new PlaybackStartupWatchdog(pending => { playbac
 
 // 恢复后需重新加载标记
 let _needsReload = false
+/** 重新装载时要换新地址：暂停中跳转到旧地址读不了的位置 */
+let _reloadNeedsFreshUrl = false
+/** 选中的替代歌曲（见 queueSelectionNeedsPlayback）还没播就被拖到的起点；没拖过为 null */
+let _replacementStart: { trackKey: string; positionMs: number } | null = null
+// 装载收尾（应用加载中的拖动）时被暂停的那次请求；后端已经停下，收尾不能再把界面和看门狗当成播放中
+let _pausedWhileLoading = -1
 let _currentLoadedFromDownloadPath: string | null = null
 
 export const usePlayerStore = defineStore('player', () => {
@@ -168,7 +174,7 @@ export const usePlayerStore = defineStore('player', () => {
 
   // 睡眠定时器
   const {
-    sleepTimerMode, sleepRemainingSeconds,
+    sleepTimerMode, sleepTimerTotalMs, sleepRemainingSeconds,
     startSleepTimer, startSleepTimerEndOfTrack, startSleepTimerEndOfQueue, cancelSleepTimer,
   } = createSleepTimer(pause)
 
@@ -210,7 +216,7 @@ export const usePlayerStore = defineStore('player', () => {
     flushPlayerState, flushForTray, stateForReload, savePlayerState, loadPlayerState, maybePersistProgress,
     persistLongFormProgress, persistCurrentLongFormProgress, rememberedLongFormStart,
   } = createPlayerPersistence({
-    ...core, currentRenderedPosition, setRenderedPosition, rebuildShuffleBag,
+    ...core, currentRenderedPosition, selectedTrackPosition, setRenderedPosition, rebuildShuffleBag,
     markNeedsReload: needsReload => { _needsReload = needsReload },
   })
   const {
@@ -239,14 +245,14 @@ export const usePlayerStore = defineStore('player', () => {
   } = createQueueNavigation({
     ...core, play, pause, seekTo, markCommandSource, blockedByListenTogether, internalFollowUpSource,
     rebuildShuffleBag, shiftShuffleIndicesForPlayNext, shiftShuffleIndicesForRemove, savePlayerState,
-    currentRenderedPosition, isCurrentRequest, playbackStartupWatchdog,
+    currentRenderedPosition, renewStreamOnResume, isCurrentRequest, playbackStartupWatchdog,
   })
   const {
     queueDisplayIndices, queueDisplayCurrentIndex, createTrackCommit,
     toggleRepeatMode: toggleRepeatModeLocal, playMode, cyclePlayMode: cyclePlayModeLocal,
     applyListenTogetherPlaybackMode, localPlaylistIdFor, localPlaylistSourceAccess,
     playAll: replaceQueueAndPlay, shufflePlay: shuffleQueueAndPlay, playQueueItem: playQueueItemLocal,
-    addToQueueEnd: appendToQueue, moveQueueItem: moveQueueItemLocal,
+    addToQueueEnd: appendToQueue, moveQueueItem: moveQueueItemLocal, rearrangeQueue,
     removeFromQueue: removeQueueItem, clearQueue: clearQueueItems,
   } = createQueueEditing({
     ...core, play, pause, savePlayerState, maybePrefetchNext, blockedByListenTogether, blocksLocalSongInRoom,
@@ -274,7 +280,9 @@ export const usePlayerStore = defineStore('player', () => {
 
   function addToQueueNextLocal(track: TrackInfo) {
     releaseHeartbeatOwnership(track, { playNext: true })
+    const selected = currentTrack.value
     insertQueueNext(track)
+    if (currentTrack.value !== selected) showUnplayedSelection()
   }
 
   function addToQueueEndLocal(track: TrackInfo) {
@@ -285,7 +293,17 @@ export const usePlayerStore = defineStore('player', () => {
   function removeFromQueueLocal(index: number) {
     const track = queue.value[index]
     if (track) forgetHeartbeatTrack(track)
+    const selected = currentTrack.value
+    if (index === queueIndex.value) _replacementStart = null
     removeQueueItem(index)
+    if (currentTrack.value !== selected) showUnplayedSelection()
+  }
+
+  /** 选中的换成了还没播过的歌、后端又没装着上一首时，留下的进度和时长不属于任何歌 */
+  function showUnplayedSelection() {
+    if (!queueSelectionNeedsPlayback.value || !_needsReload || isPlaying.value) return
+    durationMs.value = currentTrack.value?.durationMs ?? 0
+    setRenderedPosition(0)
   }
 
   function clearQueueLocal() {
@@ -313,10 +331,10 @@ export const usePlayerStore = defineStore('player', () => {
     })
   }
   const {
-    updateCurrentTrackInfo, patchCurrentTrackSyncPayload, restoreOriginalTrackInfo, hasOriginalTrackInfo,
-  } = createTrackEditing(currentTrack, queue)
+    updateCurrentTrackInfo, saveCustomTrackInfo, patchCurrentTrackSyncPayload, restoreOriginalTrackInfo, hasOriginalTrackInfo, relabelTracks,
+  } = createTrackEditing(currentTrack, queue, queueIndex)
   const { loadPlaybackSource, replayWithQuality } = createPlaybackSourceLoader({
-    currentTrack, positionMs, isPlaying, play, pause,
+    currentTrack, positionMs, isPlaying, isLoadingAudio, queueSelectionNeedsPlayback, play, switchQualityOnResume,
     playError, audioInfo, isPlayingFromDownload, isPlayingFromCache, currentStreamUrl, audioFileMutations,
     setLoadedFromDownloadPath: path => { _currentLoadedFromDownloadPath = path },
     resetUrlResolveTime: () => { lastUrlResolveTime = 0 },
@@ -329,6 +347,7 @@ export const usePlayerStore = defineStore('player', () => {
     isLoadedRequest: token => token === loadedPlaybackRequestToken,
     lastCommandSequence: () => lastCommandSequence.value,
     markNeedsReload: () => { _needsReload = !!currentTrack.value },
+    isAwaitingFreshUrl: () => _reloadNeedsFreshUrl && !isPlaying.value,
     hasPendingSeek: () => pendingSeek !== null,
     isWithinSeekGuard: () => Date.now() < seekGuardUntil,
     isInterpolating: () => _interpIsPlaying,
@@ -352,8 +371,11 @@ export const usePlayerStore = defineStore('player', () => {
       durationMs.value = nextDurationMs
     }
 
+    _catchUpRenderedPosition()
     const renderedMs = clampPlaybackPosition(_interpRenderedMs)
     _interpBackendAdvancing = _interpIsPlaying && safePositionMs > positionMs.value
+    // 偏差大到要追赶、停住或硬跳时不能接着睡
+    if (Math.abs(safePositionMs - renderedMs) > POSITION_SETTLED_MS) _interpFrames.wake()
     // 后端位置比渲染值回退超过 30s 视为时钟跳变（睡眠唤醒后 performance.now 大跳
     // 把渲染值冲到曲末），此时必须强制重锚而非忽略，否则进度永久卡死
     const isClockJump = _interpIsPlaying && !forceRendered
@@ -380,7 +402,7 @@ export const usePlayerStore = defineStore('player', () => {
       interpolatedPositionMs.value = safePositionMs
     }
     // 播放中位置事件到达即确保插值循环在跑（停表后的兜底重启点）
-    if (_interpIsPlaying) _startInterpolationLoop()
+    if (_interpIsPlaying && !_interpLoopStarted) _startInterpolationLoop()
   }
 
   function clampPlaybackPosition(position: number, durationOverride?: number): number {
@@ -404,11 +426,24 @@ export const usePlayerStore = defineStore('player', () => {
   }
 
   function currentRenderedPosition(): number {
+    _wakeInterpolation()
     return clampPlaybackPosition(_interpRenderedMs || interpolatedPositionMs.value || positionMs.value)
+  }
+
+  /** 用户给替代歌曲拖的起点；「下一首播放」会把选中的换成别的歌，那时不能沿用 */
+  function replacementStartMs(): number | null {
+    const track = currentTrack.value
+    return track && _replacementStart?.trackKey === playbackTrackKey(track) ? _replacementStart.positionMs : null
+  }
+
+  /** 选中曲目自己的进度：正在播放的歌被移出队列后，显示的进度仍属于它，不属于选中的下一首 */
+  function selectedTrackPosition(): number {
+    return queueSelectionNeedsPlayback.value ? replacementStartMs() ?? 0 : currentRenderedPosition()
   }
 
   function setRenderedPosition(position: number, durationOverride?: number): number {
     _interpBackendAdvancing = false
+    _wakeInterpolation()
     const safePositionMs = clampPlaybackPosition(position, durationOverride)
     positionMs.value = safePositionMs
     _interpAnchorMs = safePositionMs
@@ -490,11 +525,32 @@ export const usePlayerStore = defineStore('player', () => {
     return _interpIsPlaying && !pendingSeek
   }
 
-  /** 按需启动 rAF 插值循环：暂停且无待确认 seek 时自动停表，状态恢复时重启 */
+  /** 循环睡着时渲染位置停在上一次 tick；读它之前先推进到现在 */
+  function _catchUpRenderedPosition(): void {
+    if (!_interpFrames.sleeping()) return
+    const now = performance.now()
+    if (_interpIsPlaying) {
+      const sleptMs = (now - _interpLastTickTime) * _interpSpeed
+      _interpRenderedMs = Math.min(_interpRenderedMs + sleptMs, Math.max(_interpRenderedMs, _interpDurationMs))
+    }
+    _interpLastTickTime = now
+  }
+
+  /** 改写渲染位置、锚点或速度之前调用：结清睡着的这段时间，并在下一帧重新安排 */
+  function _wakeInterpolation(): void {
+    _catchUpRenderedPosition()
+    _interpFrames.wake()
+  }
+
+  /** 按需启动插值循环：暂停且无待确认 seek 时自动停表，状态恢复时重启；睡着时立即唤醒 */
   function _startInterpolationLoop() {
-    if (_interpLoopStarted) return
+    if (_interpLoopStarted) {
+      _wakeInterpolation()
+      return
+    }
     _interpLoopStarted = true
     _interpLastTickTime = 0
+    let slept = false
 
     function tick() {
       // 空闲（未播放且无 pendingSeek）时渲染一次最终位置后停表，避免常驻逐帧唤醒
@@ -503,7 +559,6 @@ export const usePlayerStore = defineStore('player', () => {
         _interpLoopStarted = false
         return
       }
-      requestAnimationFrame(tick)
 
       const now = performance.now()
       const dt = _interpLastTickTime ? now - _interpLastTickTime : 0
@@ -515,21 +570,19 @@ export const usePlayerStore = defineStore('player', () => {
         _interpRenderedMs = pendingSeek.targetMs
         _interpAnchorMs = pendingSeek.targetMs
         _interpAnchorTime = now
+        requestAnimationFrame(tick)
         return
       }
 
       const clamped = predictAudiblePosition(_interpAnchorMs, now - _interpAnchorTime, _interpSpeed, _interpDurationMs, _interpBackendAdvancing)
 
-      // 按自然速度推进，同时把与后端预测值的偏差按指数平滑收敛：
-      // 落后时略快、超前时略慢（超前太多则停住等后端追上），从不往回拉
-      // 先扣除本帧自然推进量，避免后台恢复时把同一段经过时间重复算进校正
-      const naturalStep = dt * _interpSpeed
-      const error = clamped - (_interpRenderedMs + naturalStep)
-      const correction = error * Math.min(1, dt / POSITION_SLEW_TAU_MS)
-      const step = Math.max(0, naturalStep + correction)
-      _interpRenderedMs = Math.min(_interpRenderedMs + step, clamped)
+      const eased = easePosition(_interpRenderedMs, clamped, dt, _interpSpeed, slept)
+      _interpRenderedMs = Math.min(eased.positionMs, clamped)
 
       interpolatedPositionMs.value = Math.round(_interpRenderedMs)
+      if (eased.settled) _interpFrames.next(tick, _interpRenderedMs, _interpSpeed)
+      else requestAnimationFrame(tick)
+      slept = _interpFrames.sleeping()
     }
 
     requestAnimationFrame(tick)
@@ -657,6 +710,7 @@ export const usePlayerStore = defineStore('player', () => {
     markCommandSource(commandSource)
     const token = ++playbackRequestToken
     const isCurrent = () => token === playbackRequestToken
+    _reloadNeedsFreshUrl = false
     prepareBiliVideoSkipTrack(track, token)
     const requestStarted = performance.now()
     tracePlaybackUi(
@@ -751,13 +805,18 @@ export const usePlayerStore = defineStore('player', () => {
 
     try {
       if (token !== playbackRequestToken) return
+      // 模组可以不让放。跟着房间放的、断流后接着放的不问
+      if (hasHook('player.beforePlay') && commandSource !== 'remote_sync' && !forceResolve) {
+        await askBeforePlay(track)
+        if (token !== playbackRequestToken) return
+      }
 
       const loaded = await loadPlaybackSource({
         track, token, forceResolve, hadPlaybackSessionBeforeRequest, requestStarted,
         transitionFadeOutMs, transitionFadeInMs, currentLoadStartPlan, markLoadStartApplied, isCurrent,
       })
       if (!loaded) return
-      const { dur, playedFromPlaybackCache, playingPreviewClip } = loaded
+      const { dur, playedFromPlaybackCache } = loaded
 
       commitTrack()
       durationMs.value = dur || track.durationMs
@@ -795,6 +854,8 @@ export const usePlayerStore = defineStore('player', () => {
             log.warn('deferred seek failed after media load:', error)
           }
         }
+        // seek 失败也要等上几秒，期间可能已经换了歌
+        if (token !== playbackRequestToken) return
       }
       if (deferredPlaybackSeek?.requestGeneration === token) {
         deferredPlaybackSeek = null
@@ -812,7 +873,8 @@ export const usePlayerStore = defineStore('player', () => {
         seekGuardUntil = 0
         clearPauseGuard()
       }
-      isPlaying.value = true
+      const pausedWhileLoading = _pausedWhileLoading === token
+      isPlaying.value = !pausedWhileLoading
       hasPlaybackSession.value = true
       isLoadingAudio.value = false
       tracePlaybackUi(
@@ -823,19 +885,18 @@ export const usePlayerStore = defineStore('player', () => {
       )
 
       // 重置插值状态
+      _wakeInterpolation()
       _interpAnchorMs = startMs
       _interpAnchorTime = performance.now()
       _interpRenderedMs = startMs
       _interpSpeed = effectivePlaybackSpeed()
-      _interpIsPlaying = true
+      _interpIsPlaying = !pausedWhileLoading
       _interpDurationMs = durationMs.value
       _startInterpolationLoop()
 
       // 重置连续失败计数
       resetPlaybackFailures(track)
-      if (playingPreviewClip) {
-        useToastStore().show(i18n.global.t('player.playback_preview_only'), 'info')
-      }
+      showPlaybackNotice(loaded)
       // 记录 URL 解析时间（用于过期检测）
       if (playedFromPlaybackCache) {
         lastUrlResolveTime = 0
@@ -848,15 +909,12 @@ export const usePlayerStore = defineStore('player', () => {
 
       // 记录播放历史
       // 跟随房间的远端同步不记历史；用户操作和自动推进都记
-      if (commandSource !== 'remote_sync') {
-        const history = useHistoryStore()
-        history.record(track)
-      }
+      if (commandSource !== 'remote_sync') recordHistory(track)
 
       // 持久化状态 + 预热下一首
       savePlayerState()
       maybePrefetchNext()
-      schedulePlaybackStartupWatchdog(token, track, startMs, commandSource)
+      if (!pausedWhileLoading) schedulePlaybackStartupWatchdog(token, track, startMs, commandSource)
       maybeAutoSkipBiliVideoInterval(startMs, durationMs.value)
     } catch (e) {
       if (token !== playbackRequestToken) return // 竞态过期请求，静默忽略
@@ -907,8 +965,56 @@ export const usePlayerStore = defineStore('player', () => {
       }
       isLoadingAudio.value = false
 
-      await handlePlaybackFailure(e instanceof PlaybackFailure ? e.reason : null, msg, commandSource)
+      reportFailed(track, e, msg)
+      await handlePlaybackFailure(
+        e instanceof PlaybackFailure ? e.reason : null, msg, commandSource, e instanceof PlaybackFailure ? e.details : undefined)
     }
+  }
+
+  /** 后端没有装着当前曲目（或装着的地址已不可用）：从显示的位置重新装载 */
+  async function reloadCurrentTrack(track: TrackInfo, commandSource: PlaybackCommandSource) {
+    // 原来那首已被移出队列，选中的是还没播过的替代歌曲：进度和换地址都是原来那首的，只认用户给它拖的起点
+    if (queueSelectionNeedsPlayback.value) {
+      const startMs = replacementStartMs()
+      if (startMs === null) await play(track, commandSource)
+      else await play(track, commandSource, startMs, false, false)
+      return
+    }
+    const forceResolve = _reloadNeedsFreshUrl
+    _needsReload = false
+    await play(track, commandSource, positionMs.value, forceResolve, false)
+  }
+
+  /** 跳转要换新地址。正在播放就从目标位置重新起播；暂停中只记下目标，等用户继续时再装载，不能自己响起来 */
+  function seekWithFreshUrl(track: TrackInfo, commandSource: PlaybackCommandSource, targetMs: number) {
+    if (isPlaying.value || isLoadingAudio.value) {
+      void play(track, commandSource, targetMs, true)
+      return
+    }
+    renewStreamOnResume(track, targetMs)
+  }
+
+  /** 暂停中要换新地址：后端留着旧会话不动，用户继续时从 targetMs 重新装载 */
+  function renewStreamOnResume(track: TrackInfo, targetMs: number) {
+    _needsReload = true
+    _reloadNeedsFreshUrl = true
+    // 旧地址失效或音质不对，一起听的听众这时来要链接也不能给它，连同解析缓存里的一起作废
+    playbackUrlResolver.invalidate(track, playbackSourceSettings())
+    currentStreamUrl.value = null
+    setResolvedStreamUrls([])
+    pendingSeek = null
+    seekGuardUntil = 0
+    setRenderedPosition(targetMs)
+    savePlayerState()
+  }
+
+  function switchQualityOnResume(track: TrackInfo) {
+    // 局域网房间的音源由房间准备
+    if (lanTakeover()) return
+    renewStreamOnResume(track, positionMs.value)
+    // 旧音质的参数不再适用，只留可选的音质；没有实际音质时界面显示刚选的那一档
+    if (audioInfo.value) audioInfo.value = { source: audioInfo.value.source, qualityOptions: audioInfo.value.qualityOptions }
+    isPlayingFromCache.value = false
   }
 
   async function togglePlayPause(commandSource: PlaybackCommandSource = 'local') {
@@ -938,9 +1044,7 @@ export const usePlayerStore = defineStore('player', () => {
     }
     // 恢复后首次播放：需要重新加载曲目
     if (!isPlaying.value && currentTrack.value && _needsReload) {
-      _needsReload = false
-      const savedPos = positionMs.value
-      await play(currentTrack.value, commandSource, savedPos, false, false)
+      await reloadCurrentTrack(currentTrack.value, commandSource)
       return
     }
 
@@ -948,6 +1052,7 @@ export const usePlayerStore = defineStore('player', () => {
     const previousPlaying = isPlaying.value
     const optimistic = !isPlaying.value
     isPlaying.value = optimistic
+    _pausedWhileLoading = !optimistic && isLoadingAudio.value ? playbackRequestToken : -1
     if (optimistic) {
       startInterpolationFromRenderedPosition()
     } else {
@@ -1003,6 +1108,9 @@ export const usePlayerStore = defineStore('player', () => {
     )) {
       const cancellationToken = ++playbackRequestToken
       deferredPlaybackSeek = null
+      // 加载已取消，不会再有后端位置来确认加载中的拖动
+      pendingSeek = null
+      seekGuardUntil = 0
       isLoadingAudio.value = false
       hasPlaybackSession.value = false
       _needsReload = !!currentTrack.value
@@ -1024,6 +1132,8 @@ export const usePlayerStore = defineStore('player', () => {
       savePlayerState()
       return
     }
+    // 已经装好、还在应用加载中的拖动：装载收尾时据此保持暂停
+    if (isLoadingAudio.value) _pausedWhileLoading = playbackRequestToken
     try {
       await sendPause()
     } catch {
@@ -1053,9 +1163,7 @@ export const usePlayerStore = defineStore('player', () => {
     }
 
     if (_needsReload) {
-      _needsReload = false
-      const savedPos = positionMs.value
-      await play(currentTrack.value, commandSource, savedPos, false, false)
+      await reloadCurrentTrack(currentTrack.value, commandSource)
       return
     }
 
@@ -1074,6 +1182,7 @@ export const usePlayerStore = defineStore('player', () => {
     }
 
     // 乐观更新
+    _pausedWhileLoading = -1
     isPlaying.value = true
     startInterpolationFromRenderedPosition()
     try {
@@ -1102,6 +1211,9 @@ export const usePlayerStore = defineStore('player', () => {
       mutation.positionMs = safePosMs
       return
     }
+    if (queueSelectionNeedsPlayback.value && _needsReload && currentTrack.value) {
+      _replacementStart = { trackKey: playbackTrackKey(currentTrack.value), positionMs: safePosMs }
+    }
     persistLongFormProgress(currentTrack.value, safePosMs)
     const seekSeq = lastSeekCommand.value.seq
     const requestGeneration = playbackRequestToken
@@ -1112,6 +1224,13 @@ export const usePlayerStore = defineStore('player', () => {
         positionMs: safePosMs,
         seekSeq,
       }
+      // 没有在加载（刚启动、加载被取消）时不会有后端位置来确认，等着只会让进度时钟空转
+      if (!isLoadingAudio.value) pendingSeek = null
+      return
+    }
+    // 已经在等继续时换地址：后端还停在旧位置，只更新目标
+    if (_reloadNeedsFreshUrl && currentTrack.value) {
+      seekWithFreshUrl(currentTrack.value, commandSource, safePosMs)
       return
     }
 
@@ -1121,9 +1240,17 @@ export const usePlayerStore = defineStore('player', () => {
     if (refreshStream && seekTrack
       && shouldRefreshUrlBeforeSeek(getPlaybackSourceKind(seekTrack) === 'youtube', currentStreamUrl.value)) {
       log.info('Refreshing YouTube stream URL before seek')
-      void play(seekTrack, commandSource, safePosMs, true)
+      seekWithFreshUrl(seekTrack, commandSource, safePosMs)
       return
     }
+
+    // 跳转途中暂停着换了音质：继续时从目标位置重新装载，旧会话跳没跳成都不再影响显示的位置
+    const failureMatters = () => !_reloadNeedsFreshUrl && isPlaybackSeekCompletionCurrent(
+      requestGeneration,
+      playbackRequestToken,
+      seekSeq,
+      lastSeekCommand.value.seq,
+    )
 
     // Fire-and-forget：不阻塞 UI，后端异步执行 seek。失败后的重新解析、回滚都在下面的回调里，完成前不能释放页面
     void runPageWork(() => invoke('seek', { positionMs: safePosMs, requestGeneration }).then(() => {
@@ -1135,16 +1262,13 @@ export const usePlayerStore = defineStore('player', () => {
       )) return
       // 后端确认后才钉死目标位置；失败时 catch 会回滚
       setRenderedPosition(safePosMs)
+      // 暂停在开头时后端不推送位置，等不到确认，进度时钟会一直空转
+      if (!isPlaying.value && safePosMs === 0) pendingSeek = null
       seekGuardUntil = Math.max(seekGuardUntil, Date.now() + SEEK_EVENT_GUARD_MS)
       // 长时间停留后跳转，之前的下一首预取可能已过期：跳转成功后重新预热（对齐 Android STATE_READY 重新预取）
       maybePrefetchNext()
     }).catch((e) => {
-      if (!isPlaybackSeekCompletionCurrent(
-        requestGeneration,
-        playbackRequestToken,
-        seekSeq,
-        lastSeekCommand.value.seq,
-      )) return
+      if (!failureMatters()) return
       // 远端对目标区间返回 403（googlevideo 直链对远跳 range 的风控）：
       // 直链本身已不可用于该偏移，唯一出路是重新解析 URL 并从目标位置起播
       // （对齐 Android YouTubeSeekRefreshPolicy 的 seek 前刷新语义）
@@ -1152,7 +1276,7 @@ export const usePlayerStore = defineStore('player', () => {
       if (refreshStream && message.includes('remote range request forbidden')
         && currentTrack.value && isRemotePlaybackTrack(currentTrack.value)) {
         log.warn('Seek hit forbidden range, re-resolving stream URL:', message)
-        void play(currentTrack.value, commandSource, safePosMs, true)
+        seekWithFreshUrl(currentTrack.value, commandSource, safePosMs)
         return
       }
       pendingSeek = null
@@ -1166,12 +1290,7 @@ export const usePlayerStore = defineStore('player', () => {
         position_ms?: number
         duration_ms?: number
       }>('get_player_state').then((state) => {
-        if (!isPlaybackSeekCompletionCurrent(
-          requestGeneration,
-          playbackRequestToken,
-          seekSeq,
-          lastSeekCommand.value.seq,
-        )) return
+        if (!failureMatters()) return
         if (typeof state?.position_ms === 'number') {
           setRenderedPosition(state.position_ms, state.duration_ms)
         }
@@ -1212,6 +1331,7 @@ export const usePlayerStore = defineStore('player', () => {
     // 播完即清掉记住的位置
     const finishedTrack = currentTrack.value
     if (finishedTrack) persistLongFormProgress(finishedTrack, Math.max(finishedTrack.durationMs || 0, durationMs.value))
+    reportCompleted(finishedTrack, durationMs.value)
 
     // 一起听会话激活时听众不本地推进: 暂停并上报 TRACK_FINISHED, 由房主/服务端决定切歌,
     // 避免因流时长差异先于房主播完而反向拖动整个房间（LB-02/LT-08）。
@@ -1282,6 +1402,7 @@ export const usePlayerStore = defineStore('player', () => {
       if (generation <= playbackRequestToken) return
       playbackRequestToken = generation
       loadedPlaybackRequestToken = generation
+      _reloadNeedsFreshUrl = false
       loadedPlaybackTrackKey.value = trackKey
       // 上一代（本机播放）还没确认的 seek 不能拿来过滤房间推来的位置
       deferredPlaybackSeek = null
@@ -1514,6 +1635,11 @@ export const usePlayerStore = defineStore('player', () => {
     await applyNativeAudioEffects()
   }
 
+  /** 等正在改这个文件的操作做完；之后恢复播放可能要重新联网取流，不等 */
+  async function audioFileOperationFinished(filePath?: string): Promise<void> {
+    await audioFileMutations.get(audioFilePathKey(filePath))?.finished
+  }
+
   async function withReleasedAudioFile<T>(filePath: string, operation: () => Promise<T>): Promise<T> {
     const key = audioFilePathKey(filePath)
     if (audioFileMutations.has(key)) throw new Error('An operation on this audio file is already in progress')
@@ -1612,8 +1738,10 @@ export const usePlayerStore = defineStore('player', () => {
       token: () => playbackRequestToken,
       loadedToken: () => loadedPlaybackRequestToken,
       needsReload: () => _needsReload,
+      needsFreshUrl: () => _reloadNeedsFreshUrl,
       source: () => ({ downloadPath: _currentLoadedFromDownloadPath, resolvedAt: lastUrlResolveTime }),
       markNeedsReload: () => { _needsReload = true },
+      markNeedsFreshUrl: () => { _reloadNeedsFreshUrl = true },
       adopt: (generation, source) => {
         playbackRequestToken = generation
         loadedPlaybackRequestToken = generation
@@ -1627,7 +1755,8 @@ export const usePlayerStore = defineStore('player', () => {
       },
     },
     localPlaylistSource: localPlaylistSourceAccess,
-    currentRenderedPosition, setRenderedPosition, startInterpolationFromRenderedPosition, pendingReplayIndex,
+    currentRenderedPosition, selectedTrackPosition, setRenderedPosition, startInterpolationFromRenderedPosition,
+    pendingReplayIndex,
     insertQueueNext, heartbeatSession, restoreHeartbeatState,
     setResolvedStreamUrls, prepareBiliVideoSkipTrack, readPlaybackAudioInfo, applyPersistedSettings,
   })
@@ -1647,13 +1776,13 @@ export const usePlayerStore = defineStore('player', () => {
     audioLevel, beatImpulse, audioInfo, isPlayingFromDownload, isPlayingFromCache,
     lastCommandSource, lastCommandSequence, lastSeekCommand, isRemoteSyncGuardActive, nativeTrackEndCount, nativeTrackEndPositionMs,
     playbackSpeed, playbackPitch, vinylEffectEnabled, effectivePlaybackPitch, setVinylEffect, setAudioExclusiveMode,
-    currentStreamUrl, sleepTimerMode, sleepRemainingSeconds,
+    currentStreamUrl, sleepTimerMode, sleepTimerTotalMs, sleepRemainingSeconds,
     loudnessGainMb, equalizerEnabled, equalizerPresetId, equalizerBands, hasActiveEffects,
     audioEffects, audioEffectsProfile, audioEffectsOutputDevice, updateAudioEffects, updateAudioEffectsProfile,
     listeningTuning, setListeningTuning, resetListeningTuning,
     updateAudioEffectsSound, setAudioEffectsPreset, resetAudioEffectsSection, saveAudioEffectsPreset,
     deleteAudioEffectsPreset, exportAudioEffectsPreset, importAudioEffectsPreset, importAutoEq, refreshAudioEffectsStats,
-    progress, interpolatedPositionMs, interpolatedProgress, livePositionMs, isPlaybackClockAdvancing, effectivePlaybackSpeed,
+    progress, interpolatedPositionMs, interpolatedProgress, addPositionView: _interpFrames.addView, livePositionMs, isPlaybackClockAdvancing, effectivePlaybackSpeed,
     currentTimeFormatted, durationFormatted,
     initEvents, play, togglePlayPause, pause, resume, seekTo, next, previous, adoptLanPlayback,
     // 入房前交给后端对齐代际基线（见 lan_cmd）
@@ -1663,14 +1792,14 @@ export const usePlayerStore = defineStore('player', () => {
     flushPlayerState, flushForTray, stateForReload, trayPlaybackState, needsPageForPlayback,
     toggleRepeatMode, toggleShuffle, cyclePlayMode, applyListenTogetherPlaybackMode,
     playMode, setVolume, setSpeed, setPitch, setListenTogetherSyncPlaybackRate, getCurrentStreamUrl, getCurrentStreamUrls,
-    resolveShareableStreamUrls,
+    resolveShareableStreamUrls, playbackSourceSettings,
     localPlaylistIdFor,
     setLoudnessGain, setEqualizer, setEqualizerPreset, resetAudioEffects,
     applyPersistedSettings, decoderCapabilities,
     startSleepTimer, startSleepTimerEndOfTrack, startSleepTimerEndOfQueue, cancelSleepTimer,
-    playAll, shufflePlay, playQueueItem, addToQueueNext, addToQueueEnd, moveQueueItem, removeFromQueue, clearQueue,
+    playAll, shufflePlay, playQueueItem, addToQueueNext, addToQueueEnd, moveQueueItem, rearrangeQueue, removeFromQueue, clearQueue,
     prefetchPlaybackTracks, prefetchIntent, upcomingTrack: () => nextPrefetchTracks()[0] ?? null,
-    updateCurrentTrackInfo, patchCurrentTrackSyncPayload, restoreOriginalTrackInfo, hasOriginalTrackInfo,
-    handleDownloadedFileRemoved, withReleasedAudioFile, replayWithQuality, downloadedTrackForPlayback,
+    updateCurrentTrackInfo, saveCustomTrackInfo, patchCurrentTrackSyncPayload, restoreOriginalTrackInfo, hasOriginalTrackInfo, relabelTracks,
+    handleDownloadedFileRemoved, withReleasedAudioFile, audioFileOperationFinished, replayWithQuality, downloadedTrackForPlayback,
   }
 })

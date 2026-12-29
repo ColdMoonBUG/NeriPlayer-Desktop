@@ -1,11 +1,12 @@
 use crate::state::{AppState, TrackInfo, TrackSource};
 use neri_common::error::{AppError, AppResult};
 use neri_library::library::{
-    favorite_playlist,
+    favorite_playlist, lyric_offsets,
     playlist::{self, PlaylistStore},
-    scanner,
+    playlist_member, scanner,
 };
-use neri_library::sync::manager;
+use neri_library::sync::{edited_info, manager};
+use neri_model::mod_song::ModSongRef;
 use neri_model::sync::models::SyncCausalToken;
 use neri_model::sync::models::SyncFavoritePlaylist;
 use serde::{Deserialize, Serialize};
@@ -324,13 +325,17 @@ fn reorder_store_playlists(store: &mut PlaylistStore, ordered_ids: &[i64], now: 
 #[tauri::command]
 pub async fn get_playlist_tracks(
     id: PlaylistId,
-    without_lyrics: Option<bool>,
+    identity_only: Option<bool>,
 ) -> AppResult<tauri::ipc::Response> {
     let id = id.into_i64()?;
     let started = Instant::now();
     log::info!(target: "playlist-io", "tracks begin playlist_id={}", id);
     let (count, json) = tokio::task::spawn_blocking(move || {
-        playlist::playlist_tracks_json(id, without_lyrics.unwrap_or(false))
+        if identity_only.unwrap_or(false) {
+            playlist::playlist_identities_json(id)
+        } else {
+            playlist::playlist_tracks_json(id)
+        }
     })
     .await
     .map_err(|e| AppError::Other(e.to_string()))??;
@@ -347,42 +352,14 @@ pub async fn get_playlist_tracks(
 
 #[tauri::command]
 pub async fn add_to_playlist(app: AppHandle, playlist_id: i64, track: TrackInfo) -> AppResult<()> {
-    let added = PlaylistStore::update(|store| {
-        let added_at = {
-            let pl = store
-                .playlists
-                .iter()
-                .find(|p| p.id == playlist_id)
-                .ok_or_else(|| AppError::NotFound("Playlist not found".into()))?;
-            if pl
-                .tracks
-                .iter()
-                .any(|current| playlist_track_key(current) == playlist_track_key(&track))
-            {
-                return Ok((false, false));
-            }
-            next_track_added_at(&pl.tracks, 1)
-        };
+    let added = playlist_member::add_member(playlist_id, track, |mut track, added_at| {
+        lyric_offsets::forget_reset(std::slice::from_mut(&mut track))?;
         let token =
             manager::next_sync_causal_tokens_pub(&crate::sync_state::TauriSyncState(&app), 1)?
                 .into_iter()
                 .next()
                 .expect("one causal token must be allocated");
-        let stamped = stamp_track_for_playlist_insert(track, added_at, token);
-        let sync_song = manager::tracks_to_sync_songs_pub(std::slice::from_ref(&stamped))
-            .into_iter()
-            .next();
-        let pl = store
-            .playlists
-            .iter_mut()
-            .find(|p| p.id == playlist_id)
-            .ok_or_else(|| AppError::NotFound("Playlist not found".into()))?;
-        pl.tracks.insert(0, stamped);
-        pl.modified_at = added_at as u64;
-        if let Some(sync_song) = sync_song {
-            store.clear_playlist_song_deletion(&playlist_id.to_string(), &sync_song);
-        }
-        Ok((true, true))
+        Ok(stamp_track_for_playlist_insert(track, added_at, token))
     })?;
     if added {
         let _ = app.emit("playlists-changed", ());
@@ -394,9 +371,10 @@ pub async fn add_to_playlist(app: AppHandle, playlist_id: i64, track: TrackInfo)
 pub async fn add_tracks_to_playlist(
     app: AppHandle,
     playlist_id: i64,
-    tracks: Vec<TrackInfo>,
+    mut tracks: Vec<TrackInfo>,
 ) -> AppResult<usize> {
     let added = PlaylistStore::update(|store| {
+        lyric_offsets::forget_reset(&mut tracks)?;
         let added = insert_tracks(store, playlist_id, tracks, |count| sync_tokens(&app, count))?;
         Ok((added, added > 0))
     })?;
@@ -510,9 +488,8 @@ fn playlist_track_key(track: &TrackInfo) -> String {
 }
 
 fn next_track_added_at(tracks: &[TrackInfo], count: usize) -> i64 {
-    let now = chrono::Utc::now().timestamp_millis();
     let existing_max = tracks.iter().map(|track| track.added_at).max().unwrap_or(0);
-    now.max(existing_max.saturating_add(count as i64)).max(1)
+    playlist_member::next_added_at(existing_max, count)
 }
 
 /// 记一次歌单打开（对齐 Android PlaylistUsageRepository.recordOpen）：首页「继续播放」按它排序，
@@ -596,13 +573,17 @@ pub async fn record_lyric_override(track: TrackInfo) -> AppResult<()> {
 pub async fn update_playlist_track(
     app: AppHandle,
     playlist_id: Option<PlaylistId>,
-    track: TrackInfo,
+    track: serde_json::Value,
 ) -> AppResult<usize> {
     let playlist_id = playlist_id.map(PlaylistId::into_i64).transpose()?;
+    // 载荷要留着原文：解析后就分不清哪些项没带、哪些是有意清空的
+    let payload = track["sync_payload"].as_object().cloned();
+    let track: TrackInfo = serde_json::from_value(track)?;
     let now = chrono::Utc::now().timestamp_millis().max(1) as u64;
-    let updated = PlaylistStore::update(|store| {
-        let updated = apply_playlist_track_update(store, playlist_id, &track, now);
-        Ok((updated, updated > 0))
+    let updated = playlist_member::update_members(playlist_id, &track, now, |existing| {
+        let mut updated = updated_playlist_track(existing, &track, payload.as_ref())?;
+        lyric_offsets::forget_reset(std::slice::from_mut(&mut updated))?;
+        Ok(updated)
     })?;
     if updated > 0 {
         let _ = app.emit("playlists-changed", ());
@@ -610,52 +591,48 @@ pub async fn update_playlist_track(
     Ok(updated)
 }
 
-fn apply_playlist_track_update(
-    store: &mut PlaylistStore,
-    playlist_id: Option<i64>,
+/// 编辑不会换歌：id、专辑、加入时间和 playlist_key 保持不变，只覆盖展示字段与 sync_payload。
+/// 界面自己拼的载荷（没有 `addedAt`）没提到的名字和封面，照歌单里的留着：正在播放的那一份可能更旧
+fn updated_playlist_track(
+    existing: &TrackInfo,
     track: &TrackInfo,
-    now: u64,
-) -> usize {
-    let target_key = playlist_track_key(track);
-    let mut updated = 0usize;
-    for pl in store.playlists.iter_mut() {
-        if playlist_id.is_some_and(|pid| pl.id != pid) {
-            continue;
-        }
-        let mut touched = false;
-        for existing in pl.tracks.iter_mut() {
-            let same = playlist_track_key(existing) == target_key
-                || (!track.id.is_empty() && existing.id == track.id);
-            if !same {
-                continue;
-            }
-            // 保留歌单内加入时间与 playlist_key, 只覆盖展示字段与 sync_payload
-            let added_at = existing.added_at;
-            let playlist_key = existing.playlist_key.clone();
-            *existing = track.clone();
-            existing.added_at = added_at;
-            if existing.playlist_key.is_none() {
-                existing.playlist_key = playlist_key.or_else(|| Some(playlist_track_key(existing)));
-            }
-            // 确保上传载荷使用 CURRENT metadata version (对齐 Android fromSongItem)
-            // 注意: 此处不能调用 normalized_for_sync, 它会把有意清空的 "" 歌词剥成 None,
-            // 本地会丢失 CLEARED 语义并在下次播放时重新在线拉取
-            if let Some(payload) = existing.sync_payload.as_mut() {
-                if payload.sync_metadata_version
-                    < neri_model::sync::models::CURRENT_SYNC_METADATA_VERSION
-                {
-                    payload.sync_metadata_version =
-                        neri_model::sync::models::CURRENT_SYNC_METADATA_VERSION;
-                }
-            }
-            touched = true;
-            updated += 1;
-        }
-        if touched {
-            pl.modified_at = now;
-        }
+    payload: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> AppResult<TrackInfo> {
+    let mut updated = TrackInfo {
+        title: track.title.clone(),
+        artist: track.artist.clone(),
+        cover_url: track.cover_url.clone(),
+        duration_ms: track.duration_ms,
+        url: track.url.clone(),
+        ..existing.clone()
+    };
+    if updated.playlist_key.is_none() {
+        updated.playlist_key = Some(playlist_track_key(existing));
     }
-    updated
+    let Some(payload) = payload else {
+        return Ok(updated);
+    };
+    let song = manager::edited_sync_payload(existing, payload)?;
+    if payload.contains_key("addedAt") {
+        // 界面没带上的自定义名字和封面仍在载荷里，显示的内容要和它一致
+        let kept = |field: &str, value: &Option<String>| {
+            value.clone().filter(|_| !payload.contains_key(field))
+        };
+        if let Some(name) = kept("customName", &song.custom_name) {
+            updated.title = name;
+        }
+        if let Some(artist) = kept("customArtist", &song.custom_artist) {
+            updated.artist = artist;
+        }
+        if let Some(cover) = kept("customCoverUrl", &song.custom_cover_url) {
+            updated.cover_url = Some(cover);
+        }
+    } else {
+        (updated.title, updated.artist, updated.cover_url) =
+            edited_info::shown_after_edit(existing, payload, track);
+    }
+    updated.sync_payload = Some(song);
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -665,35 +642,12 @@ pub async fn remove_from_playlist(
     track_id: String,
 ) -> AppResult<()> {
     let playlist_id = playlist_id.into_i64()?;
-    let removed = PlaylistStore::update(|store| {
-        let pl = store
-            .playlists
-            .iter_mut()
-            .find(|p| p.id == playlist_id)
-            .ok_or_else(|| AppError::NotFound("Playlist not found".into()))?;
-        let uses_playlist_key = pl
-            .tracks
-            .iter()
-            .any(|track| playlist_track_key(track) == track_id);
-        let matches = |track: &TrackInfo| {
-            if uses_playlist_key {
-                playlist_track_key(track) == track_id
-            } else {
-                track.id == track_id
-            }
-        };
-        let Some(track) = pl.tracks.iter().find(|track| matches(track)).cloned() else {
-            return Ok((false, false));
-        };
-        pl.tracks.retain(|current| !matches(current));
-        pl.modified_at = chrono::Utc::now().timestamp_millis() as u64;
-        let deletion = manager::track_to_playlist_song_deletion_pub(
+    let removed = playlist_member::remove_member(playlist_id, &track_id, |track| {
+        manager::track_to_playlist_song_deletion_pub(
             playlist_id,
-            &track,
+            track,
             manager::get_or_create_device_id_pub(&crate::sync_state::TauriSyncState(&app)),
-        );
-        store.record_playlist_song_deletion(deletion);
-        Ok((true, true))
+        )
     })?;
     if removed {
         let _ = app.emit("playlists-changed", ());
@@ -914,6 +868,79 @@ mod tests {
     }
 
     #[test]
+    fn an_offset_edit_leaves_the_names_the_playlist_shows() {
+        let online = |title: &str| TrackInfo {
+            title: title.into(),
+            source: TrackSource::Netease,
+            ..track("netease:1", "Album", None)
+        };
+        let payload = |value: serde_json::Value| value.as_object().cloned().unwrap();
+        let mut stored = online("Mine");
+        stored.added_at = 5;
+        stored.sync_payload = serde_json::from_value(
+            serde_json::json!({ "id": 1, "name": "Song", "customName": "Mine" }),
+        )
+        .unwrap();
+        let played = online("Song");
+
+        let offset = payload(serde_json::json!({ "userLyricOffsetMs": 500 }));
+        let updated = updated_playlist_track(&stored, &played, Some(&offset)).unwrap();
+        assert_eq!((updated.title.as_str(), updated.added_at), ("Mine", 5));
+        let song = updated.sync_payload.unwrap();
+        assert_eq!(
+            (song.name.as_str(), song.user_lyric_offset_ms),
+            ("Song", 500)
+        );
+
+        let rename = payload(serde_json::json!({ "customName": "New" }));
+        let updated = updated_playlist_track(&stored, &online("New"), Some(&rename)).unwrap();
+        assert_eq!(updated.title, "New");
+
+        // 在编辑页清空名字：界面仍带着原来的自定义名字，显示的以界面为准
+        let blank = payload(serde_json::json!({ "customName": "Mine" }));
+        let updated = updated_playlist_track(&stored, &online(""), Some(&blank)).unwrap();
+        assert_eq!(updated.title, "");
+
+        // 还原信息时写成 null，歌单里存着的自定义名字也要清掉
+        let cleared = payload(serde_json::json!({ "customName": null, "originalName": null }));
+        let updated = updated_playlist_track(&stored, &played, Some(&cleared)).unwrap();
+        assert_eq!(updated.title, "Song");
+        assert_eq!(updated.sync_payload.unwrap().custom_name, None);
+
+        // 只改歌手：正在播放的那一份里旧的歌名不能写回来
+        let mut plain = online("Song");
+        plain.sync_payload = None;
+        let artist = payload(serde_json::json!({ "customArtist": "Me" }));
+        let mut played_before = online("Old name");
+        played_before.artist = "Me".into();
+        let updated = updated_playlist_track(&plain, &played_before, Some(&artist)).unwrap();
+        assert_eq!(
+            (updated.title.as_str(), updated.artist.as_str()),
+            ("Song", "Me")
+        );
+
+        // 完整载荷里没有自定义名字，就是已经改回原名
+        let restored = payload(serde_json::json!({ "id": 1, "name": "Song", "addedAt": 5 }));
+        let updated = updated_playlist_track(&stored, &played, Some(&restored)).unwrap();
+        assert_eq!(updated.title, "Song");
+    }
+
+    /// 收藏的是整集，播放时补上了当前分 P 的 cid，曲目 id 不变
+    #[test]
+    fn editing_while_a_part_plays_leaves_the_whole_video_as_it_was() {
+        let video = |album: &str| TrackInfo {
+            source: TrackSource::Bilibili,
+            ..track("bilibili:BV1", album, None)
+        };
+        let whole = video("");
+        let offset = serde_json::json!({ "userLyricOffsetMs": 500 });
+        let updated =
+            updated_playlist_track(&whole, &video("Bilibili|2|BV1"), offset.as_object()).unwrap();
+        assert_eq!(playlist_track_key(&updated), playlist_track_key(&whole));
+        assert_eq!(updated.sync_payload.unwrap().user_lyric_offset_ms, 500);
+    }
+
+    #[test]
     fn inserted_tracks_go_on_top_once_and_lift_only_their_own_legacy_deletions() {
         let online = |id: u32| TrackInfo {
             source: TrackSource::Netease,
@@ -1102,6 +1129,23 @@ pub async fn list_favorite_playlists() -> AppResult<Vec<FavoritePlaylistWithTrac
         .collect())
 }
 
+/// 模组音源的歌单、专辑和歌手也存在收藏里，来源写着归哪个模组，与 Android 的 `SavedSource` 一致
+fn mod_favorite(source: &str, browse_id: &str) -> Option<ModSongRef> {
+    const MAX_ID_CHARS: usize = 512;
+    let mod_id = ["mod-playlist:", "mod-album:", "mod-artist:"]
+        .iter()
+        .find_map(|prefix| source.strip_prefix(prefix))?;
+    if browse_id.chars().count() > MAX_ID_CHARS {
+        return None;
+    }
+    let target = ModSongRef {
+        mod_id: mod_id.to_owned(),
+        song_id: browse_id.to_owned(),
+    };
+    // 模组编号写错、内容编号空着的都还原不出来
+    ModSongRef::from_audio_id(&target.audio_id())
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArtistFavoriteInput {
@@ -1147,7 +1191,12 @@ impl ArtistFavoriteInput {
                 self.id = if id == 0 { 1 } else { id }.to_string();
                 self.browse_id = Some(browse_id.to_string());
             }
-            _ => return Err(AppError::Other("Unsupported artist source".into())),
+            source => {
+                let browse_id = self.browse_id.as_deref().unwrap_or_default();
+                let target = mod_favorite(source, browse_id)
+                    .ok_or_else(|| AppError::Other("Unsupported artist source".into()))?;
+                self.id = target.numeric_id().to_string();
+            }
         }
         self.track_count = self.track_count.max(0);
         Ok(self)
@@ -1156,7 +1205,12 @@ impl ArtistFavoriteInput {
     fn matches(&self, favorite: &SyncFavoritePlaylist) -> bool {
         favorite.source == self.source
             && (favorite.id == self.id
-                || (self.source == "youtubeMusicArtist" && favorite.browse_id == self.browse_id))
+                || (self.finds_by_browse_id() && favorite.browse_id == self.browse_id))
+    }
+
+    /// 数字编号由平台自己的编号算出来，认同一项以原来的编号为准
+    fn finds_by_browse_id(&self) -> bool {
+        self.source == "youtubeMusicArtist" || self.source.starts_with("mod-")
     }
 
     fn into_favorite(self, now: i64) -> SyncFavoritePlaylist {
@@ -1945,6 +1999,39 @@ mod artist_tests {
             i64::from_be_bytes(Sha256::digest(b"UCdemoCreator")[..8].try_into().unwrap());
         assert_eq!(normalized.id, expected.to_string());
         assert!(artist("0").normalized().is_err());
+    }
+
+    #[test]
+    fn mod_favorites_use_the_id_android_computes() {
+        let input = |source: &str, browse_id: Option<&str>| {
+            let mut input = artist("");
+            input.source = source.into();
+            input.browse_id = browse_id.map(String::from);
+            input
+        };
+        for source in [
+            "mod-playlist:com.example.a",
+            "mod-album:com.example.a",
+            "mod-artist:com.example.a",
+        ] {
+            let saved = input(source, Some("x")).normalized().unwrap();
+            assert_eq!(saved.id, "-7929072905583768619");
+            let mut favorite = saved.clone().into_favorite(1);
+            favorite.id = "1".into();
+            assert!(saved.matches(&favorite));
+            favorite.browse_id = Some("y".into());
+            assert!(!saved.matches(&favorite));
+        }
+        let long = "x".repeat(513);
+        for (source, browse_id) in [
+            ("mod-playlist:com.example.a", None),
+            ("mod-playlist:com.example.a", Some("")),
+            ("mod-playlist:com.example.a", Some(long.as_str())),
+            ("mod-playlist:", Some("x")),
+            ("mod-song:com.example.a", Some("x")),
+        ] {
+            assert!(input(source, browse_id).normalized().is_err());
+        }
     }
 
     #[test]

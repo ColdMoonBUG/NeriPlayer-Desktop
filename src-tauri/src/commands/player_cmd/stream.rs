@@ -1,5 +1,7 @@
 //! 取流请求头与下载：整段下载、临时文件与边下边播
 
+use neri_platform::api::subsonic::resource;
+
 use super::*;
 use neri_platform::api::qq::client as qq;
 
@@ -73,7 +75,10 @@ pub(crate) fn media_route(url: &str) -> Option<&'static str> {
 
 /// 取流、下载用的客户端：沿用解析这条直链的平台 API 实际走通的路由
 pub(crate) fn media_client(state: &AppState, url: &str) -> reqwest::Client {
-    state.media_http(media_route(url))
+    match resource::route(url) {
+        Some(server) => state.server_http(server),
+        None => state.media_http(media_route(url)),
+    }
 }
 
 // 通用桌面 Chrome UA (非 YouTube 直链使用)
@@ -100,13 +105,12 @@ pub(super) async fn download_url_bytes(
     let start = std::time::Instant::now();
     ensure_playback_request(state, request_generation)?;
     let download = async {
-        let resp = media_client(state, url)
-            .get(url)
-            .header("Referer", playback_referer(url))
-            .header("User-Agent", playback_user_agent(url))
-            .send()
-            .await
-            .map_err(AppError::Network)?;
+        let resp = resource::get(&media_client(state, url), url, |request| {
+            request
+                .header("Referer", playback_referer(url))
+                .header("User-Agent", playback_user_agent(url))
+        })
+        .await?;
 
         if !resp.status().is_success() {
             return Err(AppError::Api(format!(
@@ -115,7 +119,10 @@ pub(super) async fn download_url_bytes(
             )));
         }
 
-        let bytes = resp.bytes().await.map_err(AppError::Network)?;
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|error| AppError::Network(error.without_url()))?;
         if bytes.is_empty() {
             return Err(AppError::Audio("Empty audio data received".into()));
         }
@@ -137,7 +144,8 @@ pub(super) async fn download_url_bytes(
         bytes.len(),
         start.elapsed().as_millis()
     );
-    Ok(bytes.to_vec())
+    // 沿用下载时的那块内存；整曲可达上百 MB，不再复制一份
+    Ok(bytes.into())
 }
 
 /// 回收系统临时目录中遗留的 neri-playback-*.audio 孤儿文件（SR-09）
@@ -183,14 +191,23 @@ pub(super) async fn download_url_to_temp_audio(
     Ok(path.to_string_lossy().to_string())
 }
 
-fn write_temp_audio(data: &[u8]) -> AppResult<PathBuf> {
+fn temp_audio_file() -> AppResult<tempfile::NamedTempFile> {
     // 创建新临时文件前顺带回收上次会话遗留的同前缀孤儿文件
     sweep_orphaned_temp_audio();
-    let mut file = tempfile::Builder::new()
+    tempfile::Builder::new()
         .prefix("neri-playback-")
         .suffix(".audio")
         .tempfile()
-        .map_err(|e| AppError::Other(e.to_string()))?;
+        .map_err(|e| AppError::Other(e.to_string()))
+}
+
+/// 只在一次后台任务里用的空文件，释放时删除；异常退出留下的由下一次创建时回收
+pub(crate) fn new_temp_audio() -> AppResult<tempfile::TempPath> {
+    temp_audio_file().map(tempfile::NamedTempFile::into_temp_path)
+}
+
+fn write_temp_audio(data: &[u8]) -> AppResult<PathBuf> {
+    let mut file = temp_audio_file()?;
     file.write_all(data)
         .map_err(|e| AppError::Other(e.to_string()))?;
     let (_file, path) = file
@@ -249,20 +266,20 @@ pub(super) async fn start_streaming_download(
         cache.is_some(),
     );
     let referer = playback_referer(url);
-    let request = media_client(state, url)
-        .get(url)
-        .header("Referer", referer)
-        .header("User-Agent", playback_user_agent(url))
-        .send();
+    let client = media_client(state, url);
+    let request = resource::get(&client, url, |request| {
+        request
+            .header("Referer", referer)
+            .header("User-Agent", playback_user_agent(url))
+    });
     tokio::pin!(request);
     let resp = tokio::select! {
-        result = &mut request => result.map_err(|error| {
+        result = &mut request => result.inspect_err(|error| {
             log::error!(
                 target: tag,
                 "HTTP send error: {}",
-                summarize_playback_error(&error),
+                summarize_playback_error(error),
             );
-            AppError::Network(error)
         })?,
         () = wait_for_playback_superseded(
             &state.playback_generation,
@@ -322,6 +339,9 @@ pub(super) async fn start_streaming_download(
         }
         _ => None,
     };
+    if let (Some(cache), Some(_)) = (&cache, &cache_file) {
+        buffer.will_be_cached_as(cache);
+    }
 
     tauri::async_runtime::spawn(async move {
         let mut downloaded: usize = 0;
@@ -397,7 +417,7 @@ pub(super) async fn start_streaming_download(
                         "body stream error: {}",
                         summarize_playback_error(&e),
                     );
-                    writer.fail(e.to_string());
+                    writer.fail(e.without_url().to_string());
                     return;
                 }
             }

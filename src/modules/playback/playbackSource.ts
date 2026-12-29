@@ -1,7 +1,14 @@
 import { invoke } from '@tauri-apps/api/core'
 import type { TrackInfo } from '@/types/track'
+import { fetchServerAudioSource } from '@/modules/server/audioSource'
+import { isTransientServerError, serverErrorCode } from '@/modules/server/errors'
 import type { ResolvedBiliVideoTarget } from './biliVideoSkip'
 import { trustedInboundStreamUrls } from './streamTrust'
+import { modSongCacheKey } from '@/modules/mods/source/cacheKey'
+import { isModTrack } from '@/modules/mods/songRef'
+import {
+  modAudio, modQualityFor, modRescue, modRevisionFor, resolveModSong, withModReplacement, type ModUrlReason,
+} from './mods/modAudio'
 import {
   BILI_VIDEO_INFO_UNAVAILABLE,
   isRetryablePlaybackFailure,
@@ -9,11 +16,14 @@ import {
   poTokenUnavailableCode,
   retrySongUrlResolution,
   SONG_URL_RETRY_COUNT,
+  type PlaybackFailureDetails,
   type PlaybackFailureKind,
   type PlaybackFailureReason,
+  type PlaybackLimit,
 } from './playbackFailure'
+import type { ModAction } from '@/modules/mods/source/answers'
 
-export type PlaybackSourceKind = 'netease' | 'qq' | 'bilibili' | 'youtube'
+export type PlaybackSourceKind = 'netease' | 'qq' | 'bilibili' | 'youtube' | 'subsonic' | 'mod'
 export type PlaybackAudioSource = PlaybackSourceKind | 'local'
 
 export interface PlaybackSourceSettings {
@@ -25,15 +35,22 @@ export interface PlaybackSourceSettings {
   neteaseAutoSourceSwitch?: boolean
   qqAutoSourceSwitch?: boolean
   neteaseLocalSourceFallback?: boolean
+  /** 模组歌曲这一次指定的档位，优先于用户在模组里选的 */
+  modQuality?: string
+  /** 模组歌曲用下载时的音质 */
+  downloading?: boolean
 }
 
 export interface PlaybackQualityOption {
   key: string
   label: string
+  detail?: string
 }
 
 export interface PlaybackAudioInfo {
   source: PlaybackAudioSource
+  /** 模组的名字。内置平台的歌也可能由模组换了音源 */
+  sourceName?: string
   qualityKey?: string
   qualityLabel?: string
   qualityOptions?: PlaybackQualityOption[]
@@ -58,6 +75,12 @@ export interface ResolvedPlaybackSource {
   expectedContentLength?: number
   expectedContentMd5?: string
   isPreview?: boolean
+  /** 试听的说明，交给管这件事的模组 */
+  limit?: PlaybackLimit
+  /** 模组随地址说的话，可以带一个按钮 */
+  notice?: { text: string | null, action: ModAction | null }
+  /** 模组说这个地址还能用多久 */
+  expiresInMs?: number
   audioInfo?: PlaybackAudioInfo
   cacheKeyOverride?: string
   cacheKey: string
@@ -74,7 +97,7 @@ export type PlaybackResolution =
   | ResolvedPlaybackSource
   | { type: 'waiting_for_authoritative_stream' }
   | { type: 'requires_login'; message?: string }
-  | { type: 'failure'; message: string; retryable: boolean; reason?: PlaybackFailureReason; failureKind?: PlaybackFailureKind }
+  | { type: 'failure'; message: string; retryable: boolean; reason?: PlaybackFailureReason; failureKind?: PlaybackFailureKind; details?: PlaybackFailureDetails }
 
 export interface PlaybackResolveOptions {
   forceRefresh?: boolean
@@ -88,6 +111,12 @@ export interface PlaybackResolveOptions {
   shouldContinue?: (foreground?: boolean) => boolean
   /** 失败后最多再试几次，默认 SONG_URL_RETRY_COUNT；预取只给 1 次 */
   retryCount?: number
+  /** 为什么要地址，只有模组关心。下载时只要整首歌 */
+  purpose?: ModUrlReason
+  /** 让用户指定优先的模组先来，默认是。换来的音源放不出来时不再先问它 */
+  modsFirst?: boolean
+  /** 平台放不了时问模组，由解析器放进来 */
+  rescue?: () => Promise<ResolvedPlaybackSource | null>
 }
 
 export interface PlaybackCacheWriteOptions {
@@ -105,7 +134,7 @@ export interface PlaybackCacheReadCandidate {
 export interface PlaybackSourceAdapter {
   kind: PlaybackSourceKind
   matches(track: TrackInfo): boolean
-  qualityKey(settings: PlaybackSourceSettings): string
+  qualityKey(settings: PlaybackSourceSettings, track: TrackInfo): string
   resolve(
     track: TrackInfo,
     settings: PlaybackSourceSettings,
@@ -118,6 +147,8 @@ const REMOTE_SOURCE_KINDS: PlaybackSourceKind[] = [
   'qq',
   'bilibili',
   'youtube',
+  'subsonic',
+  'mod',
 ]
 
 const NETEASE_QUALITY_FALLBACK_ORDER = [
@@ -151,14 +182,22 @@ export function youtubeQualityFromBitrate(bitrate?: number | null): string | und
   return 'low'
 }
 
+/** 服务器歌曲只有原文件，没有音质档位 */
+const SERVER_QUALITY = 'raw'
+
 const RESOLUTION_TTL_MS = 90_000
 const YOUTUBE_RESOLUTION_TTL_MS = 8 * 60_000
 const SIGNED_URL_EXPIRY_MARGIN_MS = 90_000
+const MOD_URL_EXPIRY_MARGIN_MS = 10_000
 const MAX_RESOLUTION_CACHE_ENTRIES = 64
 
 export function playbackResolutionExpiresAt(result: ResolvedPlaybackSource, cachedAt = Date.now(), ttlMs?: number): number {
   const ttl = ttlMs ?? (result.source === 'youtube' ? YOUTUBE_RESOLUTION_TTL_MS : RESOLUTION_TTL_MS)
   let expiresAt = cachedAt + Math.max(0, ttl)
+  // 提前一点就当它失效，免得刚好在用的时候断掉
+  if (result.expiresInMs) {
+    expiresAt = Math.min(expiresAt, cachedAt + result.expiresInMs - Math.min(MOD_URL_EXPIRY_MARGIN_MS, result.expiresInMs / 2))
+  }
   if (result.source !== 'youtube') return expiresAt
   for (const url of [result.url, ...result.candidateUrls]) {
     try {
@@ -293,21 +332,35 @@ export function playbackCacheReadCandidates(
   if (!adapter) return []
   // 对齐 Android：缓存按「首选音质」建键，实际播放的流（含降级、候选）都写在这个键下，
   // 读取也只读这一个键；调高音质后键随之变化，不会继续命中旧的低音质副本
-  const qualityKey = preferredCacheQuality(adapter.kind, adapter.qualityKey(settings))
+  const qualityKey = preferredCacheQuality(adapter.kind, adapter.qualityKey(settings, track))
   const cacheKey = stablePlaybackCacheKey(track, adapter.kind, qualityKey)
   const keys = adapter.kind === 'youtube' ? [cacheKey, `${cacheKey}-hls`] : [cacheKey]
   return keys.map(key => ({ cacheKey: key, source: adapter.kind, qualityKey }))
 }
 
+/** 模组歌曲降过档的文件按真正的音质存着，取不到地址时放它总比放不了好 */
+export function modCacheFallbacks(track: TrackInfo, settings: PlaybackSourceSettings): PlaybackCacheReadCandidate[] {
+  if (!isModTrack(track)) return []
+  return (modAudio()?.otherQualities(track, modQualityFor(track, settings)) ?? [])
+    .map(qualityKey => ({ cacheKey: modSongCacheKey(track.id, qualityKey), source: 'mod' as const, qualityKey }))
+}
+
 function preferredCacheQuality(kind: PlaybackSourceKind, configured: string): string {
+  // 模组自己的档位编号分大小写
+  if (kind === 'mod') return configured
   return configured.trim().toLowerCase() || (kind === 'netease' ? 'exhigh' : 'default')
+}
+
+function modRevisionSuffix(track: TrackInfo): string {
+  const revision = modRevisionFor(track)
+  return revision && `|mods:${revision}`
 }
 
 export function playbackPrefetchCacheId(
   track: TrackInfo,
   settings: PlaybackSourceSettings,
 ): string {
-  const base = playbackQualityCachePrefix(track, settings) ?? track.id
+  const base = (playbackQualityCachePrefix(track, settings) ?? track.id) + modRevisionSuffix(track)
   const source = getPlaybackSourceKind(track)
   if (source === 'youtube' && settings.youtubePlaybackSource && settings.youtubePlaybackSource !== 'automatic') {
     return `${base}|youtube-source:${settings.youtubePlaybackSource}`
@@ -366,7 +419,7 @@ export class PlaybackUrlResolver {
     if (!options.forceRefresh && !options.avoidDirect && isDirectStreamUrl(track.audioUrl)) {
       const directUrl = track.audioUrl.trim()
       const candidates = trustedDirectStreamCandidates(track, adapter.kind, directUrl)
-      const qualityKey = adapter.qualityKey(resolvedSettings)
+      const qualityKey = adapter.qualityKey(resolvedSettings, track)
       const audioInfo = createAudioInfo(adapter.kind, qualityKey)
       return createSuccess(track, adapter.kind, resolvedSettings, {
         url: directUrl,
@@ -413,8 +466,10 @@ export class PlaybackUrlResolver {
     let retained = !options.shouldContinue
     const isActive = () => this.inFlight.get(cacheKey)?.promise === pending
       && options.shouldContinue?.(retained) !== false
+    const mods = { settings: resolvedSettings, whole: options.purpose === 'download', first: options.modsFirst !== false, isActive }
+    const rescue = asksMods(track, adapter.kind, options) ? modRescue(track, mods) : undefined
     const attempt = (): Promise<PlaybackResolution> => adapter.resolve(track, resolvedSettings, {
-      ...options, shouldContinue: isActive,
+      ...options, shouldContinue: isActive, rescue,
     })
       .then((result): PlaybackResolution => result ?? {
         type: 'failure',
@@ -424,11 +479,9 @@ export class PlaybackUrlResolver {
       })
       .catch(error => classifyPlaybackError(error))
     // 重试整体留在同一个 in-flight 条目里：并发请求共享结果，缓存被清空或强制刷新取代后停止
-    const pending: Promise<PlaybackResolution> = Promise.resolve().then(() => retrySongUrlResolution(attempt, {
-      retryCount,
-      delay: this.retryDelay,
-      shouldContinue: isActive,
-    }))
+    const platform = () => retrySongUrlResolution(attempt, { retryCount, delay: this.retryDelay, shouldContinue: isActive })
+    const pending: Promise<PlaybackResolution> = Promise.resolve()
+      .then(() => (rescue ? withModReplacement(track, { ...mods, rescue }, platform) : platform()))
       .then(result => {
         if (result.type === 'success' && isActive()) {
           if (!this.cache.has(cacheKey) && this.cache.size >= MAX_RESOLUTION_CACHE_ENTRIES) {
@@ -474,6 +527,12 @@ export class PlaybackUrlResolver {
   }
 }
 
+/** 分享给别人的链接、测试解析都不换源；下载和播放同一套规则 */
+function asksMods(track: TrackInfo, kind: PlaybackSourceKind, options: PlaybackResolveOptions): boolean {
+  if (kind === 'mod' || options.allowFallback === false && options.purpose !== 'download') return false
+  return modAudio()?.canReplace(track, true) ?? false
+}
+
 function trustedDirectStreamCandidates(
   track: TrackInfo,
   kind: PlaybackSourceKind,
@@ -505,15 +564,35 @@ export async function resolvePlaybackSource(
   return result.type === 'success' ? result : null
 }
 
-export async function resolveDownloadSource(track: TrackInfo, settings: PlaybackSourceSettings): Promise<ResolvedPlaybackSource> {
-  const result = await resolvePlaybackResult(track, settings, { forceRefresh: true, allowFallback: false, preferM4a: true })
-  if (result.type !== 'success') {
-    throw new Error('message' in result ? result.message || 'No downloadable stream' : 'No downloadable stream')
-  }
-  if (result.isPreview) throw new Error('Preview audio cannot be saved as a full download')
+function downloadFailure(result: Exclude<PlaybackResolution, ResolvedPlaybackSource>): Error {
+  const message = 'message' in result && result.message || 'No downloadable stream'
+  const reason = result.type === 'failure' ? result.reason : undefined
+  // 模组说了为什么不让下，留着给用户看
+  return reason?.startsWith('mod_') ? new PlaybackFailure(reason, message, 'definitive') : new Error(message)
+}
+
+const previewFailure = ({ source, notice }: ResolvedPlaybackSource): Error => source === 'mod'
+  ? new PlaybackFailure('mod_preview', notice?.text ?? '', 'definitive')
+  : new Error('Preview audio cannot be saved as a full download')
+
+/** `isWanted` 返回 false 后不再重试：限流时一次等待可以很长，取消了的下载不该继续占用请求额度 */
+export async function resolveDownloadSource(
+  track: TrackInfo,
+  settings: PlaybackSourceSettings,
+  isWanted: () => boolean = () => true,
+): Promise<ResolvedPlaybackSource> {
+  const result = await resolvePlaybackResult(track, settings, {
+    forceRefresh: true, allowFallback: false, preferM4a: true, purpose: 'download',
+    // 播放器也在等同一个结果时不能停
+    shouldContinue: retained => retained || isWanted(),
+  })
+  if (result.type !== 'success') throw downloadFailure(result)
+  if (result.isPreview) throw previewFailure(result)
   const candidates = uniqueUrls([result.url, ...result.candidateUrls])
     .map((_, index) => selectPlaybackCandidate(result, index))
-  const playable = candidates.find(candidate => !undownloadableCodec(candidate.codec ?? candidate.audioInfo?.codecLabel))
+  // 服务器只有原文件一种音质，没有别的可换；后端也能用 FFmpeg 校验它
+  const rejected = getPlaybackSourceKind(track) === 'subsonic' ? undecodableCodec : undownloadableCodec
+  const playable = candidates.find(candidate => !rejected(candidate.codec ?? candidate.audioInfo?.codecLabel))
   if (!playable) throw new Error('No downloadable stream has a supported audio codec')
   return playable
 }
@@ -567,6 +646,8 @@ function settingsWithQualityOverride(
   if (kind === 'netease') return { ...settings, neteaseQuality: qualityOverride }
   if (kind === 'qq') return { ...settings, qqMusicQuality: qualityOverride }
   if (kind === 'bilibili') return { ...settings, biliQuality: qualityOverride }
+  if (kind === 'subsonic') return settings
+  if (kind === 'mod') return { ...settings, modQuality: qualityOverride }
   return { ...settings, youtubeQuality: qualityOverride }
 }
 
@@ -607,6 +688,7 @@ function stablePlaybackCacheKey(
   kind: PlaybackSourceKind,
   quality: string,
 ): string {
+  if (kind === 'mod') return modSongCacheKey(`mod:${trackValue(track, kind)}`, quality)
   const normalizedQuality = quality.trim().toLowerCase() || 'default'
   if (kind === 'netease') {
     return `netease-${trackValue(track, kind)}-${normalizedQuality}`
@@ -616,6 +698,9 @@ function stablePlaybackCacheKey(
   }
   if (kind === 'youtube') {
     return `ytmusic-${trackValue(track, kind)}-${normalizedQuality}`
+  }
+  if (kind === 'subsonic') {
+    return `subsonic-${trackValue(track, kind)}-${normalizedQuality}`
   }
 
   const cid = bilibiliCid(track)
@@ -656,7 +741,7 @@ function bilibiliAlbumBvid(track: TrackInfo): string {
 /** 缺 cid 时后端核对分 P 用：Android 原始歌名，以及没有 audioId 的旧版打包 id 标记（对齐 Android resolveBiliSong） */
 function bilibiliSongHints(track: TrackInfo): { title: string, legacyId: boolean } {
   return {
-    title: syncPayloadString(track, 'name') ?? track.title,
+    title: syncPayloadString(track, 'name', 'originalName', 'original_name') ?? track.title,
     legacyId: !syncPayloadString(track, 'audioId', 'audio_id'),
   }
 }
@@ -685,7 +770,7 @@ function createSuccess(
     format?: string
   },
 ): ResolvedPlaybackSource {
-  const qualityKey = values.qualityKey ?? qualityForSource(source, settings)
+  const qualityKey = values.qualityKey ?? defaultQualityKey(track, source, settings)
   const cacheKey = values.cacheKey ?? stablePlaybackCacheKey(track, source, qualityKey)
   const audioInfo = values.audioInfo ?? createAudioInfo(
     source,
@@ -720,13 +805,17 @@ function createSuccess(
   }
 }
 
+const defaultQualityKey = (track: TrackInfo, source: PlaybackSourceKind, settings: PlaybackSourceSettings): string =>
+  source === 'mod' ? modQualityFor(track, settings) : qualityForSource(source, settings)
+
 function qualityForSource(
-  source: PlaybackSourceKind,
+  source: Exclude<PlaybackSourceKind, 'mod'>,
   settings: PlaybackSourceSettings,
 ): string {
   if (source === 'netease') return settings.neteaseQuality
   if (source === 'qq') return settings.qqMusicQuality
   if (source === 'bilibili') return settings.biliQuality
+  if (source === 'subsonic') return SERVER_QUALITY
   return settings.youtubeQuality
 }
 
@@ -833,8 +922,10 @@ function resolveNetease(
       }
       return resolved
     }
-    if (options.allowFallback !== false && (previewFallback || unavailable)) {
-      const fallback = await resolveNeteaseFallback(track, settings, options)
+    if (previewFallback || unavailable) {
+      const fallback = options.allowFallback === false
+        ? await options.rescue?.() ?? null
+        : await resolveNeteaseFallback(track, settings, options)
       if (fallback) return fallback
     }
     if (previewFallback) return previewFallback
@@ -906,6 +997,8 @@ async function resolveNeteaseFallback(
   ensurePlaybackResolutionActive(options)
   const local = await resolveNeteaseLocalFallback(track, settings, options)
   if (local) return local
+  const replaced = await options.rescue?.()
+  if (replaced) return replaced
   if (settings.neteaseAutoSourceSwitch) {
     return resolveBiliAutoSourceFallback(track, settings, options)
   }
@@ -1197,6 +1290,42 @@ function resolveYoutube(
     })
 }
 
+/** 后端用 null 表示服务器没给 */
+function given<T>(value: T | null): T | undefined {
+  return value ?? undefined
+}
+
+/** 地址是后端认得的占位地址，签名在发送时才补上；下载按最新的格式信息取 */
+async function resolveServerSong(
+  track: TrackInfo,
+  settings: PlaybackSourceSettings,
+  options: PlaybackResolveOptions,
+): Promise<ResolvedPlaybackSource | null> {
+  const { url, details } = await fetchServerAudioSource(`subsonic:${trackValue(track, 'subsonic')}`, options.preferM4a)
+  ensurePlaybackResolutionActive(options)
+  const mimeType = given(details.mimeType)
+  const codec = given(details.codecLabel)
+  const audioInfo: PlaybackAudioInfo = {
+    ...createAudioInfo('subsonic', SERVER_QUALITY, codec, mimeType),
+    // 单位已经明确是 kbps；高采样率 PCM 会超过一万，不能再按数值大小猜单位
+    bitrateKbps: details.bitrateKbps || undefined,
+    sampleRateHz: given(details.sampleRateHz),
+    bitDepth: given(details.bitDepth),
+    channelCount: given(details.channelCount),
+    specLabel: undefined,
+  }
+  return createSuccess(track, 'subsonic', settings, {
+    url,
+    durationMs: given(details.durationMs),
+    mimeType,
+    codec,
+    expectedContentLength: options.preferM4a ? given(details.size) : undefined,
+    format: given(details.suffix),
+    bitrate: audioInfo.bitrateKbps,
+    audioInfo,
+  })
+}
+
 type YoutubeQualityTier = 'low' | 'medium' | 'high' | 'very_high'
 
 /** 与 Android YouTubeMusicPlaybackQuality.fromSetting 一致 */
@@ -1365,7 +1494,7 @@ function ffmpegCodec(codec?: string): string | undefined {
 }
 
 /** 需要 FFmpeg 而当前解不了的编码 */
-function undecodableCodec(codec?: string): boolean {
+export function undecodableCodec(codec?: string): boolean {
   const name = ffmpegCodec(codec)
   return !!name && !decodableCodecs.has(name)
 }
@@ -1418,7 +1547,7 @@ function classifyPlaybackError(error: unknown): PlaybackResolution {
     if (error.reason === 'requires_login') return { type: 'requires_login', message }
     // 受限资源是平台的明确答复，重试不会成功；解析层标了类别时以类别为准
     const retryable = error.kind ? error.kind !== 'definitive' : error.reason !== 'no_permission'
-    return { type: 'failure', reason: error.reason, message, retryable, failureKind: error.kind }
+    return { type: 'failure', reason: error.reason, message, retryable, failureKind: error.kind, details: error.details }
   }
   // 只有网易云明确的「需要登录」才提示登录；YouTube 的 LOGIN_REQUIRED 是可重试的取流失败（对齐 Android）
   if (/\bPlayback requires login\b/i.test(message)) return { type: 'requires_login', message }
@@ -1426,6 +1555,10 @@ function classifyPlaybackError(error: unknown): PlaybackResolution {
     // 稿件不存在、已删、审核中、仅 UP 主可见是平台的明确答复，重试 5 次只会让自动跳过多等 4 秒
     const definitive = BILI_DEFINITIVE_UNAVAILABLE_CODE.test(message)
     return { type: 'failure', reason: 'video_info_unavailable', message, retryable: !definitive }
+  }
+  const serverCode = serverErrorCode(message)
+  if (serverCode) {
+    return { type: 'failure', reason: 'server_error', message, retryable: isTransientServerError(serverCode) }
   }
   // YouTube 只差 GVS PO token：单独提示，免得用户以为是网络或歌曲的问题；令牌可能稍后铸好，照常重试
   if (poTokenUnavailableCode(message)) return { type: 'failure', reason: 'po_token_unavailable', message, retryable: true }
@@ -1456,5 +1589,21 @@ const PLAYBACK_SOURCE_ADAPTERS: PlaybackSourceAdapter[] = [
     matches: track => getPlaybackSourceKind(track) === 'youtube',
     qualityKey: settings => settings.youtubeQuality,
     resolve: resolveYoutube,
+  },
+  {
+    kind: 'subsonic',
+    matches: track => getPlaybackSourceKind(track) === 'subsonic',
+    qualityKey: () => SERVER_QUALITY,
+    resolve: resolveServerSong,
+  },
+  {
+    kind: 'mod',
+    matches: track => getPlaybackSourceKind(track) === 'mod',
+    qualityKey: (settings, track) => modQualityFor(track, settings),
+    resolve: async (track, settings, options) => {
+      const resolved = await resolveModSong(track, modQualityFor(track, settings), options.purpose ?? 'play')
+      ensurePlaybackResolutionActive(options)
+      return resolved
+    },
   },
 ]

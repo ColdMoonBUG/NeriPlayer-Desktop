@@ -8,7 +8,7 @@ import { usePlayerStore, type TrackInfo } from '@/stores/player'
 import { useToastStore } from '@/stores/toast'
 import M3Dialog from '@/components/ui/M3Dialog.vue'
 import BilibiliCoverImage from '@/components/BilibiliCoverImage.vue'
-import ContextMenu from '@/components/ui/ContextMenu.vue'
+import ModContextMenu from '@/components/mods/app/ModContextMenu.vue'
 import {
   createContextMenuItem,
   createContextMenuSeparator,
@@ -23,6 +23,7 @@ import { useIncrementalList } from '@/composables/useIncrementalList'
 import { useTrackActivation } from '@/composables/useTrackActivation'
 import CustomSelect from '@/components/ui/CustomSelect.vue'
 import { displayAlbum } from '@/modules/library/albumDisplay'
+import { serverErrorCode, serverErrorMessageKey } from '@/modules/server/errors'
 
 const log = createLogger('downloads-view')
 
@@ -129,6 +130,12 @@ const downloadedDesc = computed(() => {
   return t('download.downloaded_desc', { count: filteredDownloads.value.length })
 })
 
+/** 菜单说的是哪首下载好的歌，正在下载的还没有 */
+const downloadMenuTrack = computed(() => {
+  const target = downloadContextMenuTarget.value
+  return target?.kind === 'downloaded' ? { ...target.track, coverUrl: target.track.coverUrl ?? '', audioUrl: '' } : null
+})
+
 const downloadContextMenuItems = computed<readonly ContextMenuItem[]>(() => {
   const target = downloadContextMenuTarget.value
   if (!target) return []
@@ -202,6 +209,8 @@ function sourceLabel(source?: string): string {
     case 'qq': return t('player.source_qq')
     case 'bilibili': return t('player.source_bilibili')
     case 'youtube': return t('player.source_youtube')
+    case 'subsonic': return t('player.source_server')
+    case 'mod': return t('mods.source')
     case 'local': return t('player.source_local')
     default: return source || '—'
   }
@@ -238,8 +247,9 @@ function activeDownloadProgressText(task: ActiveDownloadTask) {
     return activeDownloadStatusText(task.status)
   }
   if (task.status === 'error') {
-    return task.message
-      ? `${activeDownloadStatusText(task.status)} · ${task.message}`
+    const reason = serverErrorCode(task.message) ? t(serverErrorMessageKey(task.message)) : task.message
+    return reason
+      ? `${activeDownloadStatusText(task.status)} · ${reason}`
       : activeDownloadStatusText(task.status)
   }
 
@@ -614,11 +624,12 @@ function progressWidth(task: ActiveDownloadTask) {
       </div>
     </section>
 
-    <ContextMenu
+    <ModContextMenu
       v-model:open="downloadContextMenuOpen"
       :x="downloadContextMenuPosition.x"
       :y="downloadContextMenuPosition.y"
       :items="downloadContextMenuItems"
+      :track="downloadMenuTrack"
       @click="handleDownloadContextMenuClick"
       @close="closeDownloadContextMenu"
     />

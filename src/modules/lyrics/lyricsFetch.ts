@@ -1,4 +1,4 @@
-// 向后端取歌词：结果带上歌词实际来自哪个来源（netease、qq、kugou、lrclib、amll_ttml、youtube、local）
+// 向后端取歌词：结果带上歌词实际来自哪个来源（netease、qq、kugou、lrclib、amll_ttml、youtube、local、subsonic）
 import { invoke } from '@tauri-apps/api/core'
 import type { LyricLine } from '@/types/track'
 import type { DefaultLyricSource } from './lyricSourcePreference'
@@ -7,6 +7,10 @@ import { defaultLyricMatchKeyword, matchLyrics, type LyricMatchSource } from './
 import { hasWordTimedLyrics } from './lyricsRequest'
 import { lyricSearchTitles } from './lyricSearchTitle'
 import { isGuessedLyricSource } from './autoLyricConfirm'
+import { isServerTrack } from '@/modules/server/serverSong'
+import { lxSongRefOf } from '@/modules/mods/lx/platforms'
+import { isModTrack } from '@/modules/mods/songRef'
+import { modLyrics } from './modLyrics'
 
 export interface FetchedLyrics {
   /** 没找到歌词时为空 */
@@ -47,13 +51,20 @@ export async function fetchLyrics(args: FetchLyricsArgs): Promise<FetchedLyrics>
   return fromBackend(await invoke<BackendFetchedLyrics>('fetch_lyrics', { ...args }))
 }
 
-interface AutomaticLyricsTrack {
+export interface AutomaticLyricsTrack {
   id: string
   title: string
   artist: string
   album?: string | null
   durationMs?: number | null
   audioUrl?: string | null
+}
+
+function qqSongMidOf(id: string): string | null {
+  if (id.startsWith('qq:')) return id.slice('qq:'.length) || null
+  // 从洛雪音源搜到的 QQ 音乐歌曲
+  const ref = lxSongRefOf({ id })
+  return ref?.platform === 'tx' ? ref.id.songmid : null
 }
 
 export function fetchLyricsArgsFor(track: AutomaticLyricsTrack): FetchLyricsArgs {
@@ -66,10 +77,16 @@ export function fetchLyricsArgsFor(track: AutomaticLyricsTrack): FetchLyricsArgs
     durationSecs: Math.floor((track.durationMs || 0) / 1000),
     audioPath: track.audioUrl || null,
     neteaseId: Number.isFinite(neteaseId) && neteaseId > 0 ? neteaseId : null,
-    qqSongMid: track.id.startsWith('qq:') ? track.id.slice('qq:'.length) || null : null,
+    qqSongMid: qqSongMidOf(track.id),
     youtubeVideoId: track.id.startsWith('youtube:') ? track.id.slice('youtube:'.length) || null : null,
     album: track.album || null,
   }
+}
+
+/** 带平台 ID 的曲目按 ID 取词，标题就是正式歌名，不做书名号提取 */
+function titlesToSearch(track: AutomaticLyricsTrack): string[] {
+  const { neteaseId, qqSongMid } = fetchLyricsArgsFor(track)
+  return neteaseId !== null || qqSongMid ? [track.title] : lyricSearchTitles(track.title)
 }
 
 /**
@@ -81,11 +98,12 @@ export async function fetchAutomaticLyrics(
   playbackSource: string | null | undefined,
   preferWordTimed: boolean,
 ): Promise<FetchedLyrics> {
-  const args = fetchLyricsArgsFor(track)
-  // 带平台 ID 的曲目按 ID 取词，标题就是正式歌名，不做书名号提取
-  const titles = args.neteaseId !== null || args.qqSongMid ? [track.title] : lyricSearchTitles(track.title)
+  if (isServerTrack(track)) return { ...await fetchServerLyrics(track, preferWordTimed), searchTitle: null }
+  // 模组没有歌词时照歌名去找
+  const own = isModTrack(track) ? await modLyrics()?.fetch(track) : null
+  if (own) return { ...own, searchTitle: null }
   let result: FetchedLyrics = { source: null, lines: [] }
-  for (const title of titles) {
+  for (const title of titlesToSearch(track)) {
     result = await fetchAutomaticLyricsByTitle({ ...track, title }, playbackSource, preferWordTimed)
     if (result.lines.length) {
       // 按原标题搜到的、旁挂文件或视频自带的不必问
@@ -94,6 +112,18 @@ export async function fetchAutomaticLyrics(
     }
   }
   return { ...result, searchTitle: null }
+}
+
+/** 服务器自己的歌词优先，没有时后端再按歌名、歌手、时长匹配（对齐 Android ServerLyricsResolver） */
+async function fetchServerLyrics(track: AutomaticLyricsTrack, preferWordTimed: boolean): Promise<FetchedLyrics> {
+  return fromBackend(await invoke<BackendFetchedLyrics>('fetch_subsonic_lyrics', {
+    trackId: track.id,
+    title: track.title,
+    artist: track.artist,
+    album: track.album || null,
+    durationMs: Math.max(0, Math.round(track.durationMs || 0)),
+    preferWordTimed,
+  }))
 }
 
 async function fetchAutomaticLyricsByTitle(
@@ -126,7 +156,8 @@ export function preferredLyricMatchSource(
   playbackSource: string | null | undefined,
   preference: DefaultLyricSource,
 ): LyricMatchSource | null {
-  if (preference === 'automatic' || !playbackSource) return null
+  // 模组知道是哪一首歌，先用它给的
+  if (preference === 'automatic' || !playbackSource || playbackSource === 'mod') return null
   const source = PREFERRED_MATCH_SOURCES[preference]
   if (!source || (source === 'netease' && playbackSource === 'netease') || (source === 'qq' && playbackSource === 'qq')) {
     return null

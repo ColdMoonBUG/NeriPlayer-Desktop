@@ -14,6 +14,7 @@ import { useSettingsStore } from '@/stores/settings'
 import { useI18n } from 'vue-i18n'
 import { afterPageLeaves } from '@/modules/layout/afterPageLeaves'
 import { visibleLyricTranslation } from '@/modules/lyrics/lyricsFormat'
+import { LineSizes } from '@/modules/lyrics/lineSizes'
 import { writeText } from '@tauri-apps/plugin-clipboard-manager'
 import ContextMenu from '@/components/ui/ContextMenu.vue'
 import LyricShareDialog from '@/components/LyricShareDialog.vue'
@@ -51,12 +52,18 @@ const emit = defineEmits<{ seek: [timeMs: number] }>()
 /** 歌词分享弹窗：右键菜单打开，勾选要导出的句子 */
 const shareOpen = ref(false)
 const shareLineIndex = ref(-1)
-const shareLines = computed(() => props.lyrics.map((line, index) => ({ index, text: displayText(line) })))
+const shareLines = computed(() => props.lyrics.map((line, index) => ({
+  index,
+  text: displayText(line),
+  translation: visibleLyricTranslation(line),
+  roman: line.roman?.trim() || (line.words ?? []).map(word => (word as RichPlayerLyricWord).romanWord?.trim()).filter(Boolean).join(' '),
+})))
 
 const hostRef = ref<HTMLDivElement>()
 const isLayoutReady = ref(false)
 const displayControlsHidden = ref(false)
 let lyricPlayer: DomLyricPlayer | null = null
+let lineSizes = new LineSizes<DomLyricPlayer['currentLyricGroups'][number]>()
 let rafId = 0
 let layoutFrameId = 0
 let layoutSyncToken = 0
@@ -607,20 +614,10 @@ function syncMountedGroupSizes(refreshMasks = false): boolean {
   return changed
 }
 
-/// 没量过高度的行，AMLL 每帧都会去读一次 clientHeight 判断是否进入画面，等于每帧强制整页重算样式。
-/// 先按它排版时用的缺省行高（容器高度的 1/5）记上，挂载后由 ResizeObserver 换成真实高度
-function seedGroupSizes(player: DomLyricPlayer): void {
-  const estimated = player.size[1] / 5
-  if (estimated <= 0) return
-  for (const group of player.currentLyricGroups) {
-    if (!player.lyricGroupSize.has(group)) player.lyricGroupSize.set(group, [player.size[0], estimated])
-  }
-}
-
 function forceLayoutAtCurrentTime(refreshMasks = false): boolean {
   if (!lyricPlayer) return false
   const hasPlayerSize = syncPlayerElementSize()
-  seedGroupSizes(lyricPlayer)
+  lineSizes.estimate(lyricPlayer.currentLyricGroups, lyricPlayer.size)
   const time = Math.max(0, Math.round(amllTimeMs.value))
 
   lyricPlayer.setCurrentTime(time, true)
@@ -731,6 +728,8 @@ function mountLyricPlayer(): void {
   if (!hostRef.value || lyricPlayer) return
 
   lyricPlayer = new DomLyricPlayer()
+  lineSizes = new LineSizes()
+  lyricPlayer.lyricGroupSize = lineSizes
   // AMLL 默认把每行开始时间最多提前 600ms，行会在唱到之前就高亮滚动；
   // Android 按原始时间轴切行，偏移量也是按原始时间轴标定的
   lyricPlayer.setOptimizeOptions({ tryAdvanceStartTime: false })
@@ -899,6 +898,8 @@ watch(() => props.seekSeq, (seq, oldSeq) => {
 </template>
 
 <style scoped lang="scss">
+@use '@/styles/np-panel.scss' as np;
+
 .lyrics-view {
   // 页面缩放会缩小 CSS 视口，补回比例以让歌词跟随整页一起缩放
   --amll-lp-font-size: calc(max(5vh * var(--app-ui-scale, 1), 2.5vw * var(--app-ui-scale, 1), 12px) * var(--lyric-font-scale, 1));
@@ -921,12 +922,12 @@ watch(() => props.seekSeq, (seq, oldSeq) => {
   padding: 4px;
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 999px;
-  background: var(--np-panel);
   box-shadow: 0 4px 20px rgba(0, 0, 0, 0.12);
   opacity: 0;
   pointer-events: none;
   transform: translate(-50%, 6px);
   transition: opacity 180ms ease, transform 180ms ease;
+  @include np.panel;
 }
 
 .translation-notice {

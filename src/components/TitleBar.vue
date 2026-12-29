@@ -161,6 +161,9 @@ onUnmounted(() => {
       <!-- 固定宽度槽，避免 more 显隐时右侧跳动 -->
       <div class="tb-right-stack">
         <transition name="tb-arrow-fade">
+          <div v-if="nowPlaying && hasPlaybackSession" class="tb-np-extra"><slot name="actions" /></div>
+        </transition>
+        <transition name="tb-arrow-fade">
           <button
             v-if="nowPlaying && hasPlaybackSession"
             key="more"
@@ -371,6 +374,18 @@ onUnmounted(() => {
   transform: translateY(-50%);
 }
 
+/* 更多按钮左边，外面放进来的按钮 */
+.tb-np-extra {
+  position: absolute;
+  top: 50%;
+  right: 38px;
+  display: flex;
+  gap: 2px;
+  opacity: 0.8;
+  transform: translateY(-50%);
+  --mod-bar-ink: currentColor;
+}
+
 /* 普通模式 */
 .tb-brand {
   display: flex;
@@ -469,7 +484,7 @@ onUnmounted(() => {
   font-size: var(--fs-10);
   font-weight: 600;
   color: inherit;
-  opacity: 0.45;
+  opacity: 0.6;
   text-transform: uppercase;
   letter-spacing: 1.2px;
   line-height: 1.2;

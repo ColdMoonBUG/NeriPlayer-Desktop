@@ -1,4 +1,5 @@
-// 逐曲音乐情绪：播放时识别，统计页读取。结论只存在本机，不随云同步
+// 逐曲音乐情绪：播放时识别，统计页读取。结论跟着收听统计同步
+import { listen } from '@tauri-apps/api/event'
 import { defineStore } from 'pinia'
 import { shallowRef, watch } from 'vue'
 import { useSettingsStore } from '@/stores/settings'
@@ -22,6 +23,8 @@ export const useTrackMoodsStore = defineStore('trackMoods', () => {
   const moods = shallowRef<Record<string, TrackMood>>({})
   /** 统计页打开时是它的全部歌曲，按收听时长从多到少；关闭后为 null */
   const shownKeys = shallowRef<string[] | null>(null)
+  /** 每认出一首歌就加一，和统计页开没开无关 */
+  const learned = shallowRef(0)
   let reloadSequence = 0
   /** 每次打开统计页只补查一轮：听歌会不断刷新统计，断网时也不该跟着反复询问 */
   let backfilled = false
@@ -43,6 +46,11 @@ export const useTrackMoodsStore = defineStore('trackMoods', () => {
       // 情绪只是统计的补充，读取失败不影响其余统计
       log.warn('track moods not loaded:', summarizeLogError(error))
     }
+  }
+
+  function refresh() {
+    learned.value++
+    return reload()
   }
 
   const canBackfill = () => shownKeys.value !== null && settings.trackMoodEnabled && settings.trackInsightSource === 'netease'
@@ -68,7 +76,10 @@ export const useTrackMoodsStore = defineStore('trackMoods', () => {
     }
   }
 
+  /** 听歌时统计每隔一会儿重读一次，多半只是排序变了；歌没变就不用重新读取情绪 */
   function show(keys: string[]) {
+    const shown = new Set(shownKeys.value)
+    if (shownKeys.value && keys.length === shown.size && keys.every(key => shown.has(key))) return
     shownKeys.value = keys
   }
 
@@ -90,7 +101,7 @@ export const useTrackMoodsStore = defineStore('trackMoods', () => {
   async function recognize(track: TrackInfo, generation: number, loadLyrics: () => Promise<string[]>): Promise<void> {
     const attempt = async (name: string, request: () => Promise<boolean>) => {
       try {
-        if (await request()) await reload()
+        if (await request()) await refresh()
       } catch (error) {
         log.warn(`${name} mood recognition failed:`, summarizeLogError(error))
       }
@@ -101,5 +112,9 @@ export const useTrackMoodsStore = defineStore('trackMoods', () => {
     ])
   }
 
-  return { moods, show, hide, reload, recognize }
+  // 同步带来了其他设备认出的情绪。歌没变时统计刷新不会重读情绪，要单独通知
+  void listen('track-moods-changed', () => void refresh())
+    .catch(error => log.warn('listen track-moods-changed failed:', summarizeLogError(error)))
+
+  return { moods, learned, show, hide, reload, recognize }
 })

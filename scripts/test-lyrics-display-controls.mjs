@@ -3,8 +3,9 @@ import { readFile } from 'node:fs/promises'
 import * as vue from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import ts from 'typescript'
-import { format } from './bili-subtitle-test-loader.mjs'
+import { format, loadModule } from './bili-subtitle-test-loader.mjs'
 
+const lineSizes = loadModule('../src/modules/lyrics/lineSizes.ts')
 const source = await readFile(new URL('../src/components/LyricsView.vue', import.meta.url), 'utf8')
 const script = compileScript(parse(source).descriptor, {
   id: 'lyrics-display-controls-test', genDefaultAs: 'component', inlineTemplate: true,
@@ -102,6 +103,7 @@ async function mount({ lyrics = richLyrics, settingOverrides = {} } = {}) {
   const dependencies = {
     '@/modules/layout/afterPageLeaves': { afterPageLeaves: release => release() },
     '@/modules/lyrics/lyricsFormat': format,
+    '@/modules/lyrics/lineSizes': lineSizes,
     vue,
     '@amll-core/lyric-player/dom/index.ts': { DomLyricPlayer: FakeDomLyricPlayer },
     '@/stores/settings': { useSettingsStore: () => settings },
@@ -566,6 +568,7 @@ await test('select-lines menu action opens the share dialog on the right-clicked
     assert.equal(r.share.props.open, true)
     assert.equal(r.share.props.initialIndex, 1)
     assert.deepEqual(r.share.props.lines.map(line => line.index), [0, 1, 2])
+    assert.deepEqual(Object.keys(r.share.props.lines[0]).sort(), ['index', 'roman', 'text', 'translation'])
     assert.deepEqual(r.clipboardWrites, [], 'opening the picker must not touch the clipboard')
     assert.deepEqual(r.seekEvents, [], 'opening the picker must not seek')
     assert.equal(r.menu.props.open, false, 'the lyric menu closes after the action')

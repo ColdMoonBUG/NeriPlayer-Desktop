@@ -14,10 +14,14 @@ import { detectPlatform } from '@/utils/platform'
 import { shortcutRecording } from '@/modules/shortcuts/recording'
 import { closeDesktopLyricsWindow, desktopLyricsOpen, openDesktopLyricsWindow } from '@/modules/desktopLyrics/bridge'
 import { installDesktopLyricsBridge } from '@/integrations/desktopLyrics'
-import { installTrayBridge, quitApp } from '@/integrations/tray'
+import { installTrayBridge } from '@/integrations/tray'
 import { installTrackMoodRecognition } from '@/integrations/trackMood'
-import { installPlatformPlayHistorySync, playHistoryListenedMs, playHistoryNeedsPage } from '@/integrations/platformPlayHistory'
-import { closeHidesToTray } from '@/integrations/closeBehavior'
+import { installMods } from '@/integrations/mods'
+import { useWordAlignmentStore } from '@/stores/neural/wordAlignment'
+import {
+  installPlatformPlayHistorySync, playHistoryListenedMs, playHistoryNeedsPage, playHistoryStartedAtMs,
+} from '@/integrations/platformPlayHistory'
+import { closeHidesToTray, quitApp } from '@/integrations/closeBehavior'
 import { useLightweightMode } from '@/integrations/lightweightMode'
 import { finishPageReload, savePageReload } from '@/modules/persistence/pageReload'
 import { preloadedUserData } from '@/modules/persistence/userData'
@@ -43,7 +47,11 @@ import MiniPlayer from '@/components/MiniPlayer.vue'
 import MiniPlayerPanels from '@/components/player/MiniPlayerPanels.vue'
 import NowPlaying from '@/components/NowPlaying.vue'
 import SideNav from '@/components/SideNav.vue'
+import { animateSidebarShift } from '@/modules/layout/sidebarMotion'
 import AppToast from '@/components/AppToast.vue'
+import ModOverlays from '@/components/mods/ModOverlays.vue'
+import ModBarButtons from '@/components/mods/places/ModBarButtons.vue'
+import type { PlayerPage } from '@/stores/mods/screen/navigation'
 import BiliVideoPartsDialog from '@/components/bilibili/BiliVideoPartsDialog.vue'
 import UpdateDialog from '@/components/UpdateDialog.vue'
 import SyncUpgradeDialog from '@/components/SyncUpgradeDialog.vue'
@@ -101,6 +109,7 @@ autoSyncTimers.restore(trayRestore?.snapshot.syncDeadlines)
 const lightweightMode = useLightweightMode({
   view: () => ({ route: route.fullPath, nowPlaying: isNowPlayingOpen.value }),
   playHistoryListenedMs,
+  playHistoryStartedAtMs,
   syncDeadlines: () => autoSyncTimers.deadlines(),
   playHistoryNeedsPage,
 })
@@ -110,6 +119,7 @@ let uninstallHistoryNavigation: (() => void) | null = null
 let uninstallScrolledState: (() => void) | null = null
 let stopSystemShortcuts: (() => void) | null = null
 let uninstallDesktopLyrics: (() => void) | null = null
+let uninstallMods: Promise<() => void> | null = null
 const contentRef = ref<HTMLElement | null>(null)
 const miniPlayerRef = ref<InstanceType<typeof MiniPlayer> | null>(null)
 const miniPlayerPanelsRef = ref<InstanceType<typeof MiniPlayerPanels> | null>(null)
@@ -217,6 +227,12 @@ async function closeNowPlaying() {
   flyCover(from, source, () => miniPlayerRef.value?.coverElement())
   await nextTick()
   requestAnimationFrame(() => { skipMiniEnter.value = false })
+}
+
+/** 模组要看播放页的某一处。封面和歌词在同一页里；播放页没开时，队列用迷你播放器的那一个 */
+async function showPlayerPage(page: PlayerPage) {
+  if (page === 'queue') (isNowPlayingOpen.value ? nowPlayingRef : miniPlayerPanelsRef).value?.openQueue()
+  else if (!isNowPlayingOpen.value) await openNowPlaying()
 }
 
 const miniCoverFallbackSrc = computed(() => {
@@ -403,6 +419,16 @@ function restoreContentScroll() {
   contentRef.value?.scrollTo({ top: pendingScrollTop, left: 0 })
 }
 
+// 侧栏收放或改宽度：布局已经切到新宽度，这里补上过渡。NVIDIA 兼容模式不动画整页，直接到位
+function onSidebarShift(nav: HTMLElement, from: number, instant: boolean) {
+  const content = contentRef.value
+  if (!content) return
+  animateSidebarShift(
+    { from, to: content.offsetLeft, nav, content, miniPlayer: miniPlayerRef.value?.$el as HTMLElement | undefined },
+    instant || nvidiaCompat.value || window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+  )
+}
+
 // 动态取色：跟随封面主题色。解析当前深浅色，供令牌生成使用
 function resolveDynamicIsDark(): boolean {
   const mode = settingsStore.darkMode
@@ -508,8 +534,12 @@ onMounted(async () => {
   finishPageReload()
   uninstallPlayHistorySync = installPlatformPlayHistorySync(
     trayPlayHistoryResumeMs(trayRestore, player.loadedPlaybackTrackKey),
+    trayRestore?.snapshot.playHistoryStartedAtMs,
   )
   uninstallTrackMood = installTrackMoodRecognition()
+  uninstallMods = installMods()
+  // 自己跟着当前歌词和播放状态走，没有界面显示歌词时什么都不做
+  useWordAlignmentStore()
   if (isTauri()) player.initEvents()
   // 启动后稍等再检查更新，不和首屏加载、恢复播放抢网络；从托盘重建页面不是新的启动
   if (isTauri() && !trayRestore) updateCheckTimer = setTimeout(() => void useUpdateStore().checkOnLaunch(), 8_000)
@@ -581,7 +611,7 @@ onMounted(async () => {
     onShortcut: (action, pressedAt) => {
       if (!pressReachedPageShortcuts(pressedAt)) runShortcutAction(action, shortcutActions)
     },
-    flushBeforeQuit: flushBeforeExit,
+    quit: () => quitApp(flushBeforeExit),
   })
   try {
     unlistenCloseRequested = await getCurrentWindow().onCloseRequested(handleCloseRequested)
@@ -667,6 +697,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   if (updateCheckTimer) clearTimeout(updateCheckTimer)
+  void uninstallMods?.then(stop => stop())
   uninstallDesktopLyrics?.()
   uninstallDesktopLyrics = null
   void player.flushPlayerState()
@@ -711,7 +742,7 @@ onUnmounted(() => {
       :opacity="settingsStore.backgroundImageAlpha"
       :dim="settingsStore.backgroundImageDim"
     />
-    <SideNav class="app-side-nav" :class="{ covered: isPageCovered }" :inert="isPageCovered || undefined" />
+    <SideNav class="app-side-nav" :class="{ covered: isPageCovered }" :inert="isPageCovered || undefined" @shift="onSidebarShift" />
     <main
       ref="contentRef"
       class="content"
@@ -776,7 +807,9 @@ onUnmounted(() => {
       :transition-state="nowPlayingMotionState"
       @collapse="closeNowPlaying()"
       @toggle-more="nowPlayingRef?.toggleMore?.()"
-    />
+    >
+      <template #actions><ModBarButtons place="player.top" /></template>
+    </TitleBar>
 
     <M3Dialog
       :open="linuxNoticeOpen"
@@ -788,6 +821,7 @@ onUnmounted(() => {
       @confirm="linuxNoticeOpen = false"
     >{{ t('settings.linux_notice_body') }}</M3Dialog>
 
+    <ModOverlays @show-player="showPlayerPage" @leave-player="closeNowPlaying()" />
     <AppToast />
     <BiliVideoPartsDialog />
     <UpdateDialog />
@@ -807,7 +841,6 @@ onUnmounted(() => {
 }
 
 .app-side-nav {
-  position: relative;
   z-index: 2;
 }
 
@@ -818,6 +851,7 @@ onUnmounted(() => {
 .content {
   flex: 1;
   min-width: 0;
+  /* 侧栏是绝对定位的，让出它宽度的 margin-left 在 global.scss 里随收放切换 */
   /* 内容区也铺到窗口顶边：顶栏这一行留给页面自己的吸顶栏（返回、搜索），
      没有吸顶栏的页面由 padding 让出这一行，再由 .content-drag-strip 提供拖动窗口的区域 */
   padding-top: var(--titlebar-height, 36px);

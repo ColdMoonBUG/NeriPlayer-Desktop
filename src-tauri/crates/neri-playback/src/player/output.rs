@@ -324,6 +324,7 @@ pub(super) fn plan_output(profile: &OutputDeviceProfile, source_rate: u32) -> Ou
         // 默认设备也按名字找：名字就是 cpal 取的端点友好名称，与当前默认端点一致
         match PendingExclusiveStream::open(
             Some(profile.name.clone()),
+            profile.follows_default,
             exclusive_sample_rates(source_rate, mix_rate),
             profile.config.channels,
         ) {
@@ -435,6 +436,21 @@ pub(super) fn shared_buffer_ms(via_sound_server: bool) -> Option<u32> {
     }
 }
 
+/// cpal 在 ALSA 上给固定大小的缓冲划分的周期数
+const ALSA_PERIODS_PER_BUFFER: u32 = 4;
+
+/// 指定缓冲时长对应的帧数。cpal 在 ALSA 上把周期设为缓冲的 1/4（向下取整），再要求缓冲正好等于
+/// 请求值；声音服务器的 ALSA 插件只接受整数个周期，除不尽就报 EINVAL。22050 Hz 的 200 ms 是
+/// 4410 帧，每次开流都先失败一次再退回默认缓冲（#175），所以 Linux 上取成 4 的倍数
+fn shared_buffer_frames(sample_rate: u32, ms: u32) -> u32 {
+    let frames = sample_rate.max(1) * ms / 1_000;
+    if cfg!(target_os = "linux") {
+        frames - frames % ALSA_PERIODS_PER_BUFFER
+    } else {
+        frames
+    }
+}
+
 /// 共享流的实际参数：会话采样率，按平台和输出路径再要一块更大的设备缓冲
 pub(super) fn shared_stream_config(
     base: &StreamConfig,
@@ -442,7 +458,7 @@ pub(super) fn shared_stream_config(
     via_sound_server: bool,
 ) -> StreamConfig {
     let buffer_size = match shared_buffer_ms(via_sound_server) {
-        Some(ms) => cpal::BufferSize::Fixed(sample_rate.max(1) * ms / 1_000),
+        Some(ms) => cpal::BufferSize::Fixed(shared_buffer_frames(sample_rate, ms)),
         None => base.buffer_size,
     };
     StreamConfig {
@@ -631,6 +647,7 @@ where
 
 /// 输出回调独占的处理状态，建流时一次分配，回调里只复用
 pub(super) struct OutputChain {
+    vocals: VocalMixer,
     stretcher: PitchShifter,
     effects: EffectsProcessor,
     dsp: DspProcessor,
@@ -648,6 +665,7 @@ impl OutputChain {
     pub(super) fn new(shared: &PlaybackShared) -> Self {
         let channels = shared.channels.max(1);
         Self {
+            vocals: shared.effects.karaoke.mixer(&shared.vocals),
             stretcher: PitchShifter::new(
                 channels,
                 shared.sample_rate,
@@ -695,11 +713,14 @@ pub(super) fn render_output<T>(
         shared.sample_rate,
         shared.finished.load(Ordering::Acquire),
     );
+    let silence = T::from_sample(0.0);
+    // 直接写静音，不交给 render_music：它会再读一次 paused，恰好在两次之间放行的话会绕过下面的起播闸门
     if shared.paused.load(Ordering::Acquire) {
-        render_music(shared, output, chain, counters);
+        output.fill(silence);
+        chain.applied_gain = None;
+        counters.record_callback(0, 0, false, 0);
         return;
     }
-    let silence = T::from_sample(0.0);
     let frames = output.len() / channels;
     // 定时起播：闸门放行前只写静音，时钟不走，首个音乐样本落在计划的那一帧
     let prefix =
@@ -738,6 +759,7 @@ fn skip_frames(shared: &PlaybackShared, chain: &mut OutputChain, frames: usize) 
         if popped == 0 {
             break;
         }
+        chain.vocals.skip(popped);
         skipped += popped;
         left -= popped.min(left);
     }
@@ -783,6 +805,7 @@ fn render_music<T>(
     T: SizedSample + FromSample<f32>,
 {
     let OutputChain {
+        vocals,
         stretcher,
         effects,
         dsp,
@@ -826,7 +849,11 @@ fn render_music<T>(
     );
     *applied_gain = Some(target_gain);
     let mut frame_offset = 0usize;
-    let mut pull = |target: &mut [f32]| shared.ring.pop_frames(target, channels);
+    let mut pull = |target: &mut [f32]| {
+        let frames = shared.ring.pop_frames(target, channels);
+        vocals.process(&mut target[..frames * channels], channels);
+        frames
+    };
     let mut rendered_frames = 0usize;
     let mut media_frames = 0.0f64;
     let mut silent_frames = 0usize;
